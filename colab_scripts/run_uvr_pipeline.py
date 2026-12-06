@@ -11,17 +11,23 @@ Google Drive structure:
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 UVR_VENV = Path("/content/uvr_venv")
 UVR_PYTHON = UVR_VENV / "bin" / "python"
 UVR_READY = UVR_VENV / ".ready_v1"
 WORKER_PATH = Path("/tmp/_uvr_pipeline_worker.py")
+WORKER_PID_FILE = Path("/tmp/_uvr_worker.pid")
+_UNSET = object()
 
 WORKER_SOURCE = r'''
 from __future__ import annotations
@@ -43,9 +49,10 @@ AUDIO_EXTS = {
     ".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac", ".opus", ".wma", ".mp4", ".mkv", ".webm",
 }
 MODEL_DIR = Path("/tmp/uvr_models")
+TMP_IN_BASE = Path("/tmp/uvr_stage_in")
 TMP_OUT_BASE = Path("/tmp/uvr_stage_out")
-MAX_OUT_UTF8_BYTES = 185
-MAX_OUT_CHARS = 160
+MAX_OUT_UTF8_BYTES = 165
+MAX_OUT_CHARS = 145
 PRIOR_TAG_RE = re.compile(
     r"_\((?:vocals?|instrumental|backing|other|noreverb|no reverb|reverb|dry)\)(?:_.*)?$",
     re.IGNORECASE,
@@ -61,6 +68,14 @@ def copy_to_drive(src: Path, dst: Path) -> None:
     except Exception:
         tmp_dst.unlink(missing_ok=True)
         raise
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fp:
+        while chunk := fp.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def log(msg: str) -> None:
@@ -178,6 +193,7 @@ def run_stage(
     stage_idx: int,
     stage_title: str,
     model_filename: str,
+    drive_root: Path,
     input_dir: Path,
     outer_output_dir: Path,
     batch_output_dir: Path,
@@ -212,7 +228,14 @@ def run_stage(
 
     if not todo:
         log(f"[阶段 {stage_idx}] 全部 {len(inputs)} 首已完成，直接进入下一阶段。")
-        return {"processed": 0, "skipped": skipped, "failed": 0, "failed_files": [], "total": len(inputs)}
+        return {
+            "processed": 0,
+            "skipped": skipped,
+            "failed": 0,
+            "failed_files": [],
+            "total": len(inputs),
+            "written_files": [],
+        }
 
     tmp_stage_dir = TMP_OUT_BASE / f"stage_{stage_idx}"
     if tmp_stage_dir.exists():
@@ -232,6 +255,7 @@ def run_stage(
 
     processed = 0
     failed_files: list[str] = []
+    written_files: list[dict] = []
     for idx, audio_path in enumerate(todo, start=1):
         st = time.time()
         log(f"  [{idx}/{len(todo)}] 正在处理: {audio_path.name}")
@@ -240,6 +264,7 @@ def run_stage(
             if old.is_file():
                 old.unlink()
 
+        work_input: Path | None = None
         try:
             existing_before = (
                 find_existing_outputs(audio_path.stem, check_dirs, primary_tokens, stage_idx)
@@ -247,28 +272,51 @@ def run_stage(
                 else []
             )
             grouped_hit = next((p for p in existing_before if p.parent in extra_dirs), None)
-            produced = separator.separate(str(audio_path))
+            sep_input = audio_path
+            if len(audio_path.stem.encode("utf-8")) > 130:
+                TMP_IN_BASE.mkdir(parents=True, exist_ok=True)
+                work_input = TMP_IN_BASE / f"_in_s{stage_idx}_{idx}{audio_path.suffix}"
+                work_input.unlink(missing_ok=True)
+                work_input.symlink_to(audio_path.resolve())
+                sep_input = work_input
+
+            sep_stem = work_input.stem if work_input is not None else audio_path.stem
+            produced = separator.separate(str(sep_input))
             moved_primary = 0
             moved_primary_paths: list[Path] = []
+            song_written_primary: list[dict] = []
             for raw_out in produced:
                 out_path = Path(raw_out)
                 if not out_path.is_absolute():
                     out_path = tmp_stage_dir / out_path.name
                 if not out_path.exists() or out_path.stat().st_size == 0:
                     continue
-                is_prim = is_primary_target(out_path.name, audio_path.stem, primary_tokens)
+                is_prim = is_primary_target(out_path.name, sep_stem, primary_tokens)
+                if work_input is not None and out_path.name.startswith(work_input.stem):
+                    logical_name = f"{audio_path.stem}{out_path.name[len(work_input.stem):]}"
+                else:
+                    logical_name = out_path.name
                 target_name = safe_target_filename(
-                    out_path.name, audio_path.stem, stage_idx, primary_tokens, is_prim
+                    logical_name, audio_path.stem, stage_idx, primary_tokens, is_prim
                 )
-                if target_name != out_path.name:
+                if target_name != logical_name:
                     log(f"    [防超长] 自动精简输出文件名 -> {target_name}")
                 if is_prim:
                     target_dir = grouped_hit.parent if (overwrite and grouped_hit is not None) else batch_output_dir
                     dst = target_dir / target_name
+                    file_size = int(out_path.stat().st_size)
+                    file_md5 = _file_md5(out_path)
                     copy_to_drive(out_path, dst)
                     out_path.unlink(missing_ok=True)
                     moved_primary += 1
                     moved_primary_paths.append(dst.resolve())
+                    song_written_primary.append(
+                        {
+                            "rel_path": dst.relative_to(drive_root).as_posix(),
+                            "size": file_size,
+                            "md5": file_md5,
+                        }
+                    )
                     tag_label = "覆盖更新已分组干音" if target_dir in extra_dirs else "批次人声/干音"
                     log(f"    -> [{tag_label}] {dst.parent.name}/{dst.name}")
                 else:
@@ -279,6 +327,7 @@ def run_stage(
 
             if moved_primary == 0:
                 raise RuntimeError(f"未识别到主目标干声标签 {primary_tokens}")
+            written_files.extend(song_written_primary)
             if overwrite and existing_before:
                 for old_file in existing_before:
                     if old_file.exists() and old_file.resolve() not in moved_primary_paths:
@@ -288,6 +337,9 @@ def run_stage(
         except Exception as exc:
             failed_files.append(audio_path.name)
             log(f"  [失败] {audio_path.name}: {type(exc).__name__}: {exc}")
+        finally:
+            if work_input is not None:
+                work_input.unlink(missing_ok=True)
 
     del separator
     gc.collect()
@@ -303,10 +355,11 @@ def run_stage(
         "failed": len(failed_files),
         "failed_files": failed_files,
         "total": len(inputs),
+        "written_files": written_files,
     }
 
 
-def main() -> None:
+def _run_main() -> None:
     cfg = json.loads(Path("/tmp/_uvr_job_config.json").read_text(encoding="utf-8"))
     folders = cfg["folders"]
     uvr = cfg["uvr"]
@@ -335,6 +388,7 @@ def main() -> None:
             stage_idx=1,
             stage_title="人声 / 伴奏分离 (BS-Roformer-Viperx-1297)",
             model_filename=uvr["stage1_vocal_model"],
+            drive_root=root,
             input_dir=music_batch,
             outer_output_dir=vocal_outer,
             batch_output_dir=vocal_batch,
@@ -348,6 +402,7 @@ def main() -> None:
             stage_idx=2,
             stage_title="去和声 (BS Roformer Karaoke by Anvuew)",
             model_filename=uvr["stage2_karaoke_model"],
+            drive_root=root,
             input_dir=vocal_batch,
             outer_output_dir=deharm_outer,
             batch_output_dir=deharm_batch,
@@ -361,6 +416,7 @@ def main() -> None:
             stage_idx=3,
             stage_title="去混响 (MelBand Roformer De-Reverb by Anvuew)",
             model_filename=uvr["stage3_dereverb_model"],
+            drive_root=root,
             input_dir=deharm_batch,
             outer_output_dir=derev_outer,
             batch_output_dir=derev_batch,
@@ -371,9 +427,11 @@ def main() -> None:
         )
 
     all_failed_files: list[str] = []
+    all_written_files: list[dict] = []
     any_processed = False
     for st_res in summary.values():
         all_failed_files.extend(st_res.get("failed_files") or [])
+        all_written_files.extend(st_res.get("written_files") or [])
         if st_res.get("processed", 0) > 0:
             any_processed = True
 
@@ -389,6 +447,7 @@ def main() -> None:
                 "ok": True,
                 "batch_name": batch_name,
                 "summary": summary,
+                "written_files": all_written_files,
                 "partial_failure": bool(all_failed_files),
                 "failed_count": len(all_failed_files),
                 "failed_files": all_failed_files,
@@ -400,24 +459,107 @@ def main() -> None:
     print("___JSON_END___", flush=True)
 
 
+def main() -> None:
+    try:
+        _run_main()
+    except Exception as exc:
+        print("___JSON_START___", flush=True)
+        print(
+            json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+            flush=True,
+        )
+        print("___JSON_END___", flush=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
 '''
 
 
-def run_cmd(cmd: list[str], *, check: bool = True) -> int:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-    rc = proc.wait()
+def _set_pdeathsig() -> None:
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _cleanup_stale_pid(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    try:
+        old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except Exception:
+        old_pid = 0
+    if old_pid > 0 and old_pid != os.getpid():
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(old_pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            else:
+                os.kill(old_pid, signal.SIGKILL)
+                try:
+                    os.waitpid(old_pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                time.sleep(0.2)
+        except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+            pass
+    try:
+        pid_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def run_cmd(cmd: list[str], *, check: bool = True, pid_file: Any = _UNSET) -> int:
+    target_pid_file: Path | None = WORKER_PID_FILE if pid_file is _UNSET else pid_file
+    if target_pid_file is not None:
+        _cleanup_stale_pid(target_pid_file)
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "bufsize": 1,
+    }
+    if sys.platform.startswith("linux"):
+        popen_kwargs["preexec_fn"] = _set_pdeathsig
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    if target_pid_file is not None:
+        try:
+            target_pid_file.parent.mkdir(parents=True, exist_ok=True)
+            target_pid_file.write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
+    saw_json_block = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.strip() == "___JSON_START___":
+                saw_json_block = True
+            print(line, end="", flush=True)
+        rc = proc.wait()
+    except BaseException:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise
+    finally:
+        if target_pid_file is not None:
+            try:
+                target_pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass
     if check and rc != 0:
+        if saw_json_block:
+            sys.exit(rc)
         raise RuntimeError(f"命令失败 (exit={rc}): {' '.join(cmd)}")
     return rc
 
@@ -469,7 +611,7 @@ def main() -> None:
         )
         ensure_uvr_env()
         WORKER_PATH.write_text(WORKER_SOURCE, encoding="utf-8")
-        run_cmd([str(UVR_PYTHON), "-u", str(WORKER_PATH)])
+        run_cmd([str(UVR_PYTHON), "-u", str(WORKER_PATH)], pid_file=WORKER_PID_FILE)
     except Exception as exc:
         print("___JSON_START___", flush=True)
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), flush=True)

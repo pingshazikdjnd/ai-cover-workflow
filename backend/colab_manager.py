@@ -6,13 +6,13 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 from backend.config import AppConfig, COLAB_SCRIPTS_DIR
 from backend.jobs import LogHub
+from backend.proc_utils import kill_proc_tree_async, wait_proc_safe
 
 URL_RE = re.compile(r"https://accounts\.google\.com/\S+")
 JSON_BLOCK_RE = re.compile(r"___JSON_START___\s*(.*?)\s*___JSON_END___", re.DOTALL)
@@ -126,22 +126,27 @@ class ColabManager:
         self.drive_mounted: bool = False
         self._mount_in_progress: bool = False
         self._status_cache: Optional[tuple[float, dict[str, Any]]] = None
+        self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
+        self._auth_reader_task: Optional[asyncio.Task[Any]] = None
 
     def invalidate_status_cache(self) -> None:
         self._status_cache = None
+        self._last_failed_status = None
 
     def is_installed(self) -> bool:
         if shutil.which("colab"):
             return True
-        fallback = Path.home() / ".local" / "bin" / "colab.exe"
+        bin_name = "colab.exe" if os.name == "nt" else "colab"
+        fallback = Path.home() / ".local" / "bin" / bin_name
         return fallback.exists()
 
     def _resolve_colab_bin(self) -> str:
         found = shutil.which("colab")
         if found:
             return found
-        fallback = Path.home() / ".local" / "bin" / "colab.exe"
+        bin_name = "colab.exe" if os.name == "nt" else "colab"
+        fallback = Path.home() / ".local" / "bin" / bin_name
         if fallback.exists():
             return str(fallback)
         raise FileNotFoundError(
@@ -152,9 +157,10 @@ class ColabManager:
         found = shutil.which("uv")
         if found:
             return found
+        bin_name = "uv.exe" if os.name == "nt" else "uv"
         for candidate in (
-            Path.home() / ".local" / "bin" / "uv.exe",
-            Path.home() / ".cargo" / "bin" / "uv.exe",
+            Path.home() / ".local" / "bin" / bin_name,
+            Path.home() / ".cargo" / "bin" / bin_name,
         ):
             if candidate.exists():
                 return str(candidate)
@@ -185,20 +191,12 @@ class ColabManager:
                 lines.append(text)
                 if text.strip():
                     self.hub.log(text, job_id=job_id)
-            rc = await proc.wait()
+            rc = await self._wait_proc_safe(proc)
         except asyncio.CancelledError:
-            self._kill_proc_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
+            await self._kill_proc_tree_async(proc)
             raise
         except asyncio.TimeoutError:
-            self._kill_proc_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
+            await self._kill_proc_tree_async(proc)
             raise TimeoutError("安装 google-colab-cli 超时，请检查网络连接或本地 HTTP 代理。")
         finally:
             if self._active_proc is proc:
@@ -207,7 +205,8 @@ class ColabManager:
         if rc != 0:
             raise RuntimeError(f"安装 google-colab-cli 失败 (exit={rc}): {' '.join(lines[-4:])}")
         if not self.is_installed():
-            raise RuntimeError("uv 安装完成但未找到 colab.exe，请重启控制台或检查 PATH。")
+            exe_hint = "colab.exe" if os.name == "nt" else "colab"
+            raise RuntimeError(f"uv 安装完成但未找到 {exe_hint}，请重启控制台或检查 PATH。")
         self.invalidate_status_cache()
         self.hub.log("google-colab-cli 安装完成！现在可以登录 Google 账号使用 Colab T4 GPU。", level="success", job_id=job_id)
         self.hub.emit_event("status_refresh", {})
@@ -321,49 +320,39 @@ class ColabManager:
                     # "RuntimeError: Connection was lost." due to lingering non-daemon threads.
                     fatal_disconnect = True
                     await asyncio.sleep(1.0)
-                    self._kill_proc_tree(proc)
+                    await self._kill_proc_tree_async(proc)
                     break
-            rc = await proc.wait()
+            rc = await self._wait_proc_safe(proc)
             if fatal_disconnect and rc == 0:
                 rc = 1
             return rc, "\n".join(lines)
         except asyncio.CancelledError:
-            self._kill_proc_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
+            await self._kill_proc_tree_async(proc)
             raise
         except asyncio.TimeoutError:
-            self._kill_proc_tree(proc)
-            await proc.wait()
+            await self._kill_proc_tree_async(proc)
             if not saw_any_line and first_line_timeout is not None:
                 return 1, "Connection was lost: remote kernel handshake timed out with no output"
-            raise TimeoutError(f"命令超时: colab {' '.join(args)}")
+            raise TimeoutError(f"命令超时: colab {' '.join(args[:4])}")
         finally:
             if track_as_job and self._active_proc is proc:
                 self._active_proc = None
 
-    def _kill_proc_tree(self, proc: Optional[asyncio.subprocess.Process]) -> bool:
-        if proc is None or proc.returncode is not None:
-            return False
-        try:
-            if os.name == "nt" and proc.pid:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
-            else:
-                proc.terminate()
-            return True
-        except Exception:
-            try:
-                proc.kill()
-                return True
-            except Exception:
-                return False
+    async def _wait_proc_safe(
+        self,
+        proc: Optional[asyncio.subprocess.Process],
+        *,
+        timeout: float = 5.0,
+    ) -> int:
+        return await wait_proc_safe(proc, hub=self.hub, timeout=timeout)
+
+    async def _kill_proc_tree_async(
+        self,
+        proc: Optional[asyncio.subprocess.Process],
+        *,
+        timeout: float = 5.0,
+    ) -> bool:
+        return await kill_proc_tree_async(proc, hub=self.hub, timeout=timeout)
 
     async def _restart_kernel_best_effort(
         self,
@@ -376,7 +365,7 @@ class ColabManager:
             rc_rk, _ = await self._run_simple(
                 cfg,
                 ["restart-kernel", "-s", session_name],
-                timeout=25.0,
+                timeout=15.0,
                 stream_logs=False,
             )
             return rc_rk == 0
@@ -384,18 +373,37 @@ class ColabManager:
             self.hub.log(f"Colab 重启内核未成功（{exc}）", level="warn", job_id=job_id)
             return False
 
-    async def cancel_active(self, cfg: Optional[AppConfig] = None) -> bool:
+    async def cancel_auth(self) -> bool:
+        """Cancels only interactive OAuth login without disrupting active mount or execution jobs."""
+        proc = self._auth_proc
         killed = False
-        exec_session = self._active_exec_session
-        for proc in (self._active_proc, self._auth_proc):
-            if self._kill_proc_tree(proc):
-                killed = True
+        if proc is not None and proc is not self._active_proc and not self._mount_in_progress:
+            killed = await self._kill_proc_tree_async(proc)
+            if self._auth_proc is proc:
+                self._auth_proc = None
+        if not self._mount_in_progress and (self.pending_auth or {}).get("kind") != "drive":
+            self._set_pending_auth(None)
+        return killed
+
+    async def cancel_active(
+        self,
+        cfg: Optional[AppConfig] = None,
+        exec_session: Optional[str] = None,
+    ) -> bool:
+        proc_active = self._active_proc
+        proc_auth = self._auth_proc
+        target_session = exec_session or self._active_exec_session
+        tasks = [self._kill_proc_tree_async(proc_active)]
+        if proc_auth is not None and proc_auth is not proc_active:
+            tasks.append(self._kill_proc_tree_async(proc_auth))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        killed = any(r is True for r in results)
         self._set_pending_auth(None)
         if killed:
             self.hub.log("已发送终止信号给当前正在执行的 Colab 任务。", level="warn")
-        if killed and exec_session and cfg is not None:
-            self.hub.log(f"正在重启 Colab 内核（{exec_session}）以终止远端执行并释放显存...", level="warn")
-            ok = await self._restart_kernel_best_effort(cfg, exec_session)
+        if target_session and cfg is not None:
+            self.hub.log(f"正在重启 Colab 内核（{target_session}）以终止远端执行并释放显存...", level="warn")
+            ok = await self._restart_kernel_best_effort(cfg, target_session)
             if ok:
                 self.hub.log("Colab 远端内核已重置，显存已清理。", level="info")
         return killed
@@ -409,6 +417,7 @@ class ColabManager:
     ) -> dict[str, Any]:
         if not self.is_installed():
             self._status_cache = None
+            self._last_failed_status = None
             return {
                 "installed": False,
                 "logged_in": False,
@@ -432,14 +441,39 @@ class ColabManager:
             cached["pending_auth"] = self.pending_auth
             return cached
 
+        if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
+            failed_cached = dict(self._last_failed_status[1])
+            failed_cached["checking"] = False
+            failed_cached["drive_mounted"] = False
+            failed_cached["pending_auth"] = self.pending_auth
+            return failed_cached
+
         if fast and not force:
             if self._bg_status_task is None or self._bg_status_task.done():
                 async def _warm_colab() -> None:
                     try:
                         await self.get_account_status(cfg, force=True, fast=False)
+                    except Exception as exc:
+                        err_res = {
+                            "installed": True,
+                            "logged_in": False,
+                            "checking": False,
+                            "email": None,
+                            "expires_in": None,
+                            "usage": "",
+                            "session_name": cfg.session_name,
+                            "session_active": False,
+                            "session_info": "",
+                            "session_hardware": "",
+                            "drive_mounted": False,
+                            "pending_auth": self.pending_auth,
+                            "raw_whoami": "",
+                            "error": str(exc),
+                        }
+                        self._last_failed_status = (time.time(), err_res)
+                        self.hub.log(f"后台检测 Colab 状态失败：{exc}", level="warn")
+                    finally:
                         self.hub.emit_event("status_refresh", {})
-                    except Exception:
-                        pass
 
                 self._bg_status_task = asyncio.create_task(_warm_colab())
             return {
@@ -458,10 +492,32 @@ class ColabManager:
                 "raw_whoami": "",
             }
 
-        (rc, out), (rc_s, sessions_text) = await asyncio.gather(
+        whoami_res, sessions_res = await asyncio.gather(
             self._run_simple(cfg, ["whoami"], timeout=20.0),
             self._run_simple(cfg, ["sessions"], timeout=20.0),
+            return_exceptions=True,
         )
+        if isinstance(whoami_res, Exception):
+            err_res = {
+                "installed": True,
+                "logged_in": False,
+                "checking": False,
+                "email": None,
+                "expires_in": None,
+                "usage": "",
+                "session_name": cfg.session_name,
+                "session_active": False,
+                "session_info": "",
+                "session_hardware": "",
+                "drive_mounted": False,
+                "pending_auth": self.pending_auth,
+                "raw_whoami": "",
+                "error": str(whoami_res),
+            }
+            self._last_failed_status = (time.time(), err_res)
+            return err_res
+
+        rc, out = whoami_res
         email = None
         expires_in = None
         logged_in = False
@@ -473,9 +529,52 @@ class ColabManager:
                 elif line.startswith("Expires in:"):
                     expires_in = line.split(":", 1)[1].strip()
 
+        if isinstance(sessions_res, Exception):
+            if logged_in and self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
+                prev = self._status_cache[1]
+                session_active = bool(prev.get("session_active"))
+                return {
+                    "installed": True,
+                    "logged_in": True,
+                    "checking": False,
+                    "email": email,
+                    "expires_in": expires_in,
+                    "usage": "",
+                    "session_name": cfg.session_name,
+                    "session_active": session_active,
+                    "session_info": prev.get("session_info", ""),
+                    "session_hardware": prev.get("session_hardware", ""),
+                    "drive_mounted": self.drive_mounted and session_active,
+                    "pending_auth": self.pending_auth,
+                    "raw_whoami": "",
+                    "warning": str(sessions_res),
+                }
+            err_res = {
+                "installed": True,
+                "logged_in": False,
+                "checking": False,
+                "email": None,
+                "expires_in": None,
+                "usage": "",
+                "session_name": cfg.session_name,
+                "session_active": False,
+                "session_info": "",
+                "session_hardware": "",
+                "drive_mounted": False,
+                "pending_auth": self.pending_auth,
+                "raw_whoami": "",
+                "error": str(sessions_res),
+            }
+            self._last_failed_status = (time.time(), err_res)
+            return err_res
+
+        rc_s, sessions_text = sessions_res
         session_active = False
         session_line = ""
         session_hardware = ""
+        warning: Optional[str] = None
+        sessions_failed = logged_in and rc_s != 0
+
         if logged_in and rc_s == 0:
             name_pat = re.compile(rf"(?:^|[\s\[|]){re.escape(cfg.session_name)}(?:$|[\s\]|])")
             for line in sessions_text.splitlines():
@@ -488,8 +587,16 @@ class ColabManager:
                     break
             if not session_active:
                 self.drive_mounted = False
+        elif sessions_failed:
+            if self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
+                prev = self._status_cache[1]
+                session_active = bool(prev.get("session_active"))
+                session_line = prev.get("session_info", "")
+                session_hardware = prev.get("session_hardware", "")
+            tail_s = (sessions_text or "").strip()[-200:]
+            warning = f"查询 Colab 会话状态失败 (exit={rc_s})" + (f": {tail_s}" if tail_s else "")
 
-        res = {
+        res: dict[str, Any] = {
             "installed": True,
             "logged_in": logged_in,
             "checking": False,
@@ -504,14 +611,17 @@ class ColabManager:
             "pending_auth": self.pending_auth,
             "raw_whoami": out if not logged_in else "",
         }
-        self._status_cache = (time.time(), res)
+        if warning:
+            res["warning"] = warning
+        else:
+            self._status_cache = (time.time(), res)
+            self._last_failed_status = None
         return res
 
-    async def start_oauth_login(self, cfg: AppConfig) -> dict[str, Any]:
+    async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
         """Launches interactive `colab whoami` and captures the OAuth URL for the UI."""
         if self._auth_proc and self._auth_proc.returncode is None:
-            self._kill_proc_tree(self._auth_proc)
-            await self._auth_proc.wait()
+            await self._kill_proc_tree_async(self._auth_proc)
 
         colab_bin = self._resolve_colab_bin()
         self.hub.log("正在启动 Google OAuth2 登录流程...", level="info")
@@ -533,7 +643,7 @@ class ColabManager:
             collected: list[str] = []
             try:
                 assert proc.stdout is not None
-                async for text in _iter_stream_lines(proc.stdout):
+                async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
                     collected.append(text)
                     if text.strip():
                         self.hub.log(text)
@@ -548,7 +658,7 @@ class ColabManager:
                             }
                         )
                         url_found.set()
-                rc = await proc.wait()
+                rc = await self._wait_proc_safe(proc)
                 is_current = self._auth_proc is proc
                 captured_url["done"] = f"exit={rc}"
                 if rc == 0:
@@ -557,16 +667,22 @@ class ColabManager:
                     self.hub.emit_event("status_refresh", {})
                 elif is_current:
                     self.hub.log(f"登录流程结束（退出码 {rc}）", level="warn")
+            except asyncio.TimeoutError:
+                self.hub.log(f"Colab OAuth 登录等待超时（{timeout:.0f}s），已终止登录进程。", level="warn")
+                await self._kill_proc_tree_async(proc)
+            except asyncio.CancelledError:
+                await self._kill_proc_tree_async(proc)
+                raise
             except Exception as exc:
                 self.hub.log(f"Colab OAuth 登录监听异常：{exc}", level="error")
-                self._kill_proc_tree(proc)
+                await self._kill_proc_tree_async(proc)
             finally:
                 if self._auth_proc is proc:
                     self._auth_proc = None
                     self._set_pending_auth(None)
                 url_found.set()
 
-        asyncio.create_task(_reader())
+        self._auth_reader_task = asyncio.create_task(_reader())
         try:
             await asyncio.wait_for(url_found.wait(), timeout=20.0)
         except asyncio.TimeoutError:
@@ -642,6 +758,7 @@ class ColabManager:
         *,
         job_id: Optional[str] = None,
         retry_on_timeout: bool = True,
+        timeout: float = 300.0,
     ) -> dict[str, Any]:
         """Mounts Google Drive on the active Colab session, supporting interactive first-time OAuth."""
         if self._mount_in_progress:
@@ -670,7 +787,7 @@ class ColabManager:
 
         try:
             assert proc.stdout is not None
-            async for text in _iter_stream_lines(proc.stdout):
+            async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
                 lines.append(text)
                 if text.strip():
                     self.hub.log(text, job_id=job_id)
@@ -693,16 +810,20 @@ class ColabManager:
                 if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
                     saw_mount_failed = True
                     await asyncio.sleep(1.0)
-                    self._kill_proc_tree(proc)
+                    await self._kill_proc_tree_async(proc)
                     break
-            rc = await proc.wait()
+            rc = await self._wait_proc_safe(proc)
         except asyncio.CancelledError:
-            self._kill_proc_tree(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
+            await self._kill_proc_tree_async(proc)
             raise
+        except asyncio.TimeoutError:
+            await self._kill_proc_tree_async(proc)
+            self.hub.log(
+                f"Google Drive 挂载等待超时（超过 {timeout:.0f}s 无输出），已终止挂载进程。",
+                level="error",
+                job_id=job_id,
+            )
+            raise TimeoutError("Google Drive 挂载等待超时，请重试并及时在浏览器完成授权。")
         finally:
             self._mount_in_progress = False
             self._set_pending_auth(None)
@@ -801,6 +922,7 @@ class ColabManager:
         max_attempts: int = 3,
         cli_timeout: int = 0,
         proc_timeout: Optional[float] = None,
+        idle_timeout: float = 900.0,
     ) -> dict[str, Any]:
         b64 = base64.b64encode(
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -823,15 +945,21 @@ class ColabManager:
             for attempt in range(1, max_attempts + 1):
                 if self.hub.is_cancelled(job_id):
                     raise asyncio.CancelledError()
-                rc, out = await self._run_simple(
-                    cfg,
-                    args,
-                    timeout=proc_timeout,
-                    first_line_timeout=45.0 if proc_timeout is None else None,
-                    stream_logs=stream_logs,
-                    job_id=job_id,
-                    track_as_job=True,
-                )
+                effective_timeout = proc_timeout if proc_timeout is not None else idle_timeout
+                try:
+                    rc, out = await self._run_simple(
+                        cfg,
+                        args,
+                        timeout=effective_timeout,
+                        first_line_timeout=45.0 if proc_timeout is None else None,
+                        stream_logs=stream_logs,
+                        job_id=job_id,
+                        track_as_job=True,
+                    )
+                except TimeoutError as exc:
+                    if proc_timeout is not None:
+                        raise
+                    rc, out = 1, f"Connection was lost: {exc}"
                 if self.hub.is_cancelled(job_id):
                     raise asyncio.CancelledError()
                 m = JSON_BLOCK_RE.search(out)

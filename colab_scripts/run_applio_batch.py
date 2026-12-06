@@ -8,18 +8,24 @@ each human-confirmed group (female / male) into `MyDrive/推理后音频/<batch_
 from __future__ import annotations
 
 import base64
+import ctypes
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 APPLIO_DIR = Path("/content/Applio")
 APPLIO_VENV = APPLIO_DIR / ".venv"
 APPLIO_PYTHON = APPLIO_VENV / "bin" / "python"
 APPLIO_READY = APPLIO_VENV / ".ready_v1"
 WORKER_PATH = Path("/tmp/_applio_batch_worker.py")
+WORKER_PID_FILE = Path("/tmp/_applio_worker.pid")
+_UNSET = object()
 
 WORKER_SOURCE = r'''
 from __future__ import annotations
@@ -63,6 +69,14 @@ def copy_to_drive(src: Path, dst: Path) -> None:
         raise
 
 
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fp:
+        while chunk := fp.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def list_audio(folder: Path) -> list[Path]:
     if not folder.exists() or not folder.is_dir():
         return []
@@ -92,7 +106,7 @@ def safe_applio_wav_name(audio_stem: str, model_tag: str, append_model_name: boo
     return f"{s.rstrip(' _-.')}{tail}"
 
 
-def main() -> None:
+def _run_main() -> None:
     cfg = json.loads(Path("/tmp/_applio_job_config.json").read_text(encoding="utf-8"))
     folders = cfg["folders"]
     batch_name = cfg["batch_name"].strip("/")
@@ -111,6 +125,7 @@ def main() -> None:
     TMP_OUT_BASE.mkdir(parents=True, exist_ok=True)
 
     results = []
+    written_files: list[dict] = []
     total_inputs = 0
     total_done = 0
     total_skipped = 0
@@ -203,10 +218,15 @@ def main() -> None:
                 )
                 if not stage_ext_file.exists() or stage_ext_file.stat().st_size <= 1024:
                     raise RuntimeError(f"推理完成但未检测到有效成品文件: {actual_ext_file.name}")
+                written_size = int(stage_ext_file.stat().st_size)
+                written_md5 = _file_md5(stage_ext_file)
                 copy_to_drive(stage_ext_file, actual_ext_file)
                 stage_ext_file.unlink(missing_ok=True)
                 if not actual_ext_file.exists() or actual_ext_file.stat().st_size <= 1024:
                     raise RuntimeError(f"写入 Google Drive 失败或文件为空: {actual_ext_file.name}")
+                written_files.append(
+                    {"rel_path": actual_ext_file.name, "size": written_size, "md5": written_md5}
+                )
                 done_count += 1
                 log(f"  完成 [{idx}/{len(audio_files)}] ({time.time() - t0:.1f}s)")
             except Exception as exc:
@@ -246,6 +266,7 @@ def main() -> None:
                 "batch_name": batch_name,
                 "output_dir": str(out_batch),
                 "results": results,
+                "written_files": written_files,
                 "partial_failure": total_failed > 0,
                 "failed_count": total_failed,
                 "failed_files": failed_files,
@@ -257,25 +278,108 @@ def main() -> None:
     print("___JSON_END___", flush=True)
 
 
+def main() -> None:
+    try:
+        _run_main()
+    except Exception as exc:
+        print("___JSON_START___", flush=True)
+        print(
+            json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+            flush=True,
+        )
+        print("___JSON_END___", flush=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     main()
 '''
 
 
-def run_cmd(cmd: list[str], *, cwd: str | None = None, check: bool = True) -> int:
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-    rc = proc.wait()
+def _set_pdeathsig() -> None:
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _cleanup_stale_pid(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    try:
+        old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except Exception:
+        old_pid = 0
+    if old_pid > 0 and old_pid != os.getpid():
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(old_pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            else:
+                os.kill(old_pid, signal.SIGKILL)
+                try:
+                    os.waitpid(old_pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                time.sleep(0.2)
+        except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+            pass
+    try:
+        pid_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def run_cmd(cmd: list[str], *, cwd: str | None = None, check: bool = True, pid_file: Any = _UNSET) -> int:
+    target_pid_file: Path | None = WORKER_PID_FILE if pid_file is _UNSET else pid_file
+    if target_pid_file is not None:
+        _cleanup_stale_pid(target_pid_file)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "bufsize": 1,
+    }
+    if sys.platform.startswith("linux"):
+        popen_kwargs["preexec_fn"] = _set_pdeathsig
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    if target_pid_file is not None:
+        try:
+            target_pid_file.parent.mkdir(parents=True, exist_ok=True)
+            target_pid_file.write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
+    saw_json_block = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.strip() == "___JSON_START___":
+                saw_json_block = True
+            print(line, end="", flush=True)
+        rc = proc.wait()
+    except BaseException:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise
+    finally:
+        if target_pid_file is not None:
+            try:
+                target_pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass
     if check and rc != 0:
+        if saw_json_block:
+            sys.exit(rc)
         raise RuntimeError(f"命令失败 (exit={rc}): {' '.join(cmd)}")
     return rc
 
@@ -355,7 +459,7 @@ def main() -> None:
         backup_dir = Path(folders["drive_root"]) / folders["applio_backup_dir"].strip("/")
         ensure_applio_env(backup_dir)
         WORKER_PATH.write_text(WORKER_SOURCE, encoding="utf-8")
-        run_cmd([str(APPLIO_PYTHON), "-u", str(WORKER_PATH)], cwd=str(APPLIO_DIR))
+        run_cmd([str(APPLIO_PYTHON), "-u", str(WORKER_PATH)], cwd=str(APPLIO_DIR), pid_file=WORKER_PID_FILE)
     except Exception as exc:
         print("___JSON_START___", flush=True)
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), flush=True)

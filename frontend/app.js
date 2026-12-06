@@ -1,5 +1,6 @@
 const state = {
   config: null,
+  hasRcloneClientSecret: false,
   applioPresets: {},
   formantPresets: {},
   uvrChoices: {},
@@ -16,6 +17,7 @@ const state = {
   batches: [],
   dryVocals: [],
   genderAssignments: {},
+  prevGroupCounts: { female: null, male: null },
   applioModels: [],
   modelsLoadedOnce: false,
   hfInspect: null,
@@ -26,9 +28,12 @@ const state = {
   outputs: [],
   autoLoadedOnce: false,
   sseConnectedOnce: false,
+  syncedSucceededJobs: new Set(),
+  pendingApplioAutoStopSave: null,
 };
 
 const $ = (id) => document.getElementById(id);
+const dryKey = (f) => f.rel_path || f.filename;
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -70,7 +75,9 @@ function toast(msg, kind = "ok") {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const headers = new Headers(opts.headers || {});
+  headers.set("X-Requested-With", "ai-cover-console");
+  const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || data.error || `请求失败 (${res.status})`);
   return data;
@@ -294,7 +301,7 @@ function getBatchObj() {
 function countAssigned() {
   let female = 0, male = 0, skip = 0;
   for (const f of state.dryVocals) {
-    const g = state.genderAssignments[f.filename] || "unassigned";
+    const g = state.genderAssignments[dryKey(f)] || "unassigned";
     if (g === "female") female++;
     else if (g === "male") male++;
     else skip++;
@@ -396,6 +403,16 @@ function updateGuideAndFocus() {
     title.textContent = "云盘已就绪，还缺少 google-colab-cli（Colab GPU 算力组件）";
     desc.textContent = "点击右侧按钮将通过 uv 一键安装 google-colab-cli + pysocks，装完即可登录 Google 账号使用 T4 GPU。";
     addGuideBtn("一键安装 colab-cli", "btn-primary", installColabTool);
+    return;
+  }
+
+  if (!st?.checking && !st?.logged_in && st?.error) {
+    badge.textContent = "连接异常";
+    title.textContent = "Colab 连接失败（请检查代理或网络）";
+    desc.textContent = st.error;
+    addGuideBtn("⚙ 检查代理", "btn-primary", () => $("settingsModal").classList.remove("hidden"));
+    addGuideBtn("重试连接", "btn-secondary", () => refreshStatus(true));
+    addGuideBtn("重新登录", "btn-ghost", () => $("btnLogin").click());
     return;
   }
 
@@ -581,7 +598,42 @@ function renderAuthBanner(pending) {
   }
 }
 
+async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
+  if (!job || job.status !== "succeeded" || !job.id) return;
+  if (state.syncedSucceededJobs.has(job.id)) return;
+  state.syncedSucceededJobs.add(job.id);
+  if (showToast) {
+    const partial = !!job.result?.partial_failure;
+    toast(
+      partial ? `部分完成：${job.title}（请查看日志）` : `完成：${job.title}`,
+      partial ? "err" : "ok"
+    );
+  }
+  let st = statusObj;
+  if (!st?.gdrive?.connected) {
+    st = await refreshStatus(!!st?.gdrive?.checking);
+    if (st?.gdrive?.checking) {
+      st = await refreshStatus(true);
+    }
+  }
+  if (st?.gdrive?.connected) {
+    if (job.kind === "upload" && job.result?.batch_name) {
+      state.activeBatch = job.result.batch_name;
+    }
+    if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
+      await refreshBatches(true);
+      if (state.activeBatch) await onSelectBatch(state.activeBatch, true);
+    }
+    if (job.kind === "hf_import" || job.kind === "upload_model") {
+      const importedFolder = job.result?.folder_name || "";
+      await loadApplioModels(true, true, importedFolder);
+    }
+  }
+}
+
 function renderStatus(status, activeJob, recentJobs = null) {
+  const prevStatus = state.activeJob?.status;
+  const nextStatus = activeJob?.status;
   state.status = status;
   if (activeJob) {
     if (!state.activeJob || state.activeJob.id !== activeJob.id) {
@@ -616,6 +668,7 @@ function renderStatus(status, activeJob, recentJobs = null) {
 
   const colabInstalled = status?.installed !== false;
   const colabChecking = colabInstalled && !!status?.checking;
+  const colabErr = colabInstalled && !colabChecking && !status?.logged_in && !!status?.error;
   $("accountDot").className = status?.logged_in
     ? "dot dot-ok"
     : colabChecking
@@ -627,7 +680,9 @@ function renderStatus(status, activeJob, recentJobs = null) {
       ? (status.email || "Colab 已登录")
       : colabChecking
         ? "检测 Colab..."
-        : "Colab 未登录";
+        : colabErr
+          ? "Colab 连接失败"
+          : "Colab 未登录";
 
   const hw = (status?.session_hardware || "").toUpperCase();
   if (status?.session_active) {
@@ -678,11 +733,20 @@ function renderStatus(status, activeJob, recentJobs = null) {
 
   updateGuideAndFocus();
 
+  let triggeredAutoLoad = false;
   if (driveOk && !state.autoLoadedOnce && !running) {
     state.autoLoadedOnce = true;
+    triggeredAutoLoad = true;
     autoLoadWorkspaceData();
   } else if (!driveOk && !state.batches.length) {
     renderBatches();
+  }
+  if (prevStatus === "running" && nextStatus === "succeeded" && activeJob) {
+    if (triggeredAutoLoad) {
+      state.syncedSucceededJobs.add(activeJob.id);
+    } else {
+      syncAfterJobSucceeded(activeJob, status, true);
+    }
   }
 }
 
@@ -777,7 +841,12 @@ function renderStageStrip() {
 
 async function onSelectBatch(name, silent = false) {
   const seq = ++state.selectSeq;
-  state.activeBatch = name || "";
+  const prevBatch = state.activeBatch;
+  const nextBatch = name || "";
+  state.activeBatch = nextBatch;
+  if (nextBatch !== prevBatch) {
+    state.prevGroupCounts = { female: null, male: null };
+  }
   state.dryVocals = [];
   state.genderAssignments = {};
   state.outputs = [];
@@ -800,7 +869,7 @@ async function onSelectBatch(name, silent = false) {
       if (idx >= 0) state.batches[idx] = detail.batch;
       state.dryVocals = detail.dry_vocals || [];
       state.genderAssignments = {};
-      for (const f of state.dryVocals) state.genderAssignments[f.filename] = f.group || "unassigned";
+      for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
       state.outputs = detail.outputs || [];
       $("outputsPathHint").textContent = `${detail.output_dir}（共 ${state.outputs.length} 首）`;
     } catch (err) {
@@ -834,6 +903,7 @@ async function refreshBatches(silent = false) {
     state.batches = nextBatches;
     if (state.activeBatch && !getBatchObj()) {
       state.activeBatch = "";
+      state.prevGroupCounts = { female: null, male: null };
       state.dryVocals = [];
       state.genderAssignments = {};
       state.outputs = [];
@@ -858,7 +928,7 @@ function syncUnsavedGroupingUI() {
   let dirty = false;
   for (const f of state.dryVocals) {
     const saved = f.group || "unassigned";
-    const cur = state.genderAssignments[f.filename] || "unassigned";
+    const cur = state.genderAssignments[dryKey(f)] || "unassigned";
     if (saved !== cur) {
       dirty = true;
       break;
@@ -876,10 +946,22 @@ function updateGenderCountsUI() {
   const { female, male } = countAssigned();
   $("femaleCountBadge").textContent = `${female} 首`;
   $("maleCountBadge").textContent = `${male} 首`;
-  $("femaleEnabled").checked = female > 0;
-  $("maleEnabled").checked = male > 0;
-  $("femaleCard").classList.toggle("dimmed", female === 0);
-  $("maleCard").classList.toggle("dimmed", male === 0);
+  if (!state.loadingBatchDetail) {
+    for (const [key, count] of [["female", female], ["male", male]]) {
+      const prev = state.prevGroupCounts[key];
+      const cb = $(`${key}Enabled`);
+      if (prev === null) {
+        cb.checked = count > 0;
+      } else if (prev === 0 && count > 0) {
+        cb.checked = true;
+      } else if (prev > 0 && count === 0) {
+        cb.checked = false;
+      }
+      state.prevGroupCounts[key] = count;
+    }
+  }
+  $("femaleCard").classList.toggle("dimmed", female === 0 || !$("femaleEnabled").checked);
+  $("maleCard").classList.toggle("dimmed", male === 0 || !$("maleEnabled").checked);
   syncUnsavedGroupingUI();
 }
 
@@ -899,7 +981,8 @@ function renderDryVocals() {
   }
   list.innerHTML = "";
   for (const item of state.dryVocals) {
-    const cur = state.genderAssignments[item.filename] || "unassigned";
+    const key = dryKey(item);
+    const cur = state.genderAssignments[key] || "unassigned";
     const title = extractSongTitle(item.filename);
     const row = document.createElement("div");
     row.className = "dry-item";
@@ -917,7 +1000,7 @@ function renderDryVocals() {
       btn.className = `seg-btn ${cur === opt.key ? `active-${opt.key}` : ""}`;
       btn.textContent = opt.label;
       btn.onclick = () => {
-        state.genderAssignments[item.filename] = opt.key;
+        state.genderAssignments[key] = opt.key;
         renderDryVocals();
       };
       seg.appendChild(btn);
@@ -935,7 +1018,7 @@ async function loadDryVocals(silent = false) {
     const data = await api(`/api/drive/dry-vocals?batch_name=${encodeURIComponent(state.activeBatch)}`);
     state.dryVocals = data.files || [];
     state.genderAssignments = {};
-    for (const f of state.dryVocals) state.genderAssignments[f.filename] = f.group || "unassigned";
+    for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
     renderDryVocals();
   } catch (err) {
     if (!silent) toast(err.message, "err");
@@ -967,7 +1050,7 @@ async function saveGenderGrouping() {
     if (state.activeBatch === reqBatch) {
       state.dryVocals = data.files || [];
       state.genderAssignments = {};
-      for (const f of state.dryVocals) state.genderAssignments[f.filename] = f.group || "unassigned";
+      for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
       renderDryVocals();
     }
     renderBatches();
@@ -1365,6 +1448,33 @@ function collectApplioGroup(group) {
   };
 }
 
+async function saveApplioAutoStopConfig() {
+  if (!state.config) return;
+  const nextVal = $("chkApplioAutoStop").checked;
+  const payload = structuredClone(state.config);
+  payload.auto_stop_after_applio = nextVal;
+  const savePromise = api("/api/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then((res) => {
+    if (res?.config) {
+      state.config = res.config;
+      state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
+    } else if (state.config) {
+      state.config.auto_stop_after_applio = nextVal;
+    }
+  });
+  state.pendingApplioAutoStopSave = savePromise;
+  try {
+    await savePromise;
+  } finally {
+    if (state.pendingApplioAutoStopSave === savePromise) {
+      state.pendingApplioAutoStopSave = null;
+    }
+  }
+}
+
 async function runApplio() {
   if (state.inFlightAction) return;
   if (!state.activeBatch) return toast("请先在第 1 步选中批次", "err");
@@ -1378,6 +1488,12 @@ async function runApplio() {
   }
   state.inFlightAction = true;
   try {
+    if (state.pendingApplioAutoStopSave) {
+      await state.pendingApplioAutoStopSave.catch(() => {});
+    }
+    if (state.config && state.config.auto_stop_after_applio !== $("chkApplioAutoStop").checked) {
+      await saveApplioAutoStopConfig();
+    }
     if (state.hasUnsavedGrouping) {
       toast("检测到第 3 步分组尚未保存，正在自动同步到 Google 云盘...");
       const savedOk = await saveGenderGrouping();
@@ -1549,7 +1665,8 @@ function syncConfigToUI(isInitial = false) {
     $("hfRepoUrl").value = cfg.hf_model_repo;
   }
   $("cfgClientId").value = cfg.rclone_client_id || "";
-  $("cfgClientSecret").value = cfg.rclone_client_secret || "";
+  $("cfgClientSecret").value = "";
+  $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
 
   if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
 }
@@ -1614,21 +1731,7 @@ function connectSSE() {
             partial ? `部分完成：${msg.payload.title}（请查看日志）` : `完成：${msg.payload.title}`,
             partial ? "err" : "ok"
           );
-          refreshStatus().then(async (st) => {
-            if (st?.gdrive?.connected) {
-              if (msg.payload.kind === "upload" && msg.payload.result?.batch_name) {
-                state.activeBatch = msg.payload.result.batch_name;
-              }
-              if (msg.payload.kind === "upload" || msg.payload.kind === "uvr" || msg.payload.kind === "applio") {
-                await refreshBatches(true);
-                if (state.activeBatch) await onSelectBatch(state.activeBatch, true);
-              }
-              if (msg.payload.kind === "hf_import" || msg.payload.kind === "upload_model") {
-                const importedFolder = msg.payload.result?.folder_name || "";
-                await loadApplioModels(true, true, importedFolder);
-              }
-            }
-          });
+          syncAfterJobSucceeded(msg.payload);
         } else if (msg.payload.status === "failed") {
           toast(`失败：${msg.payload.error || msg.payload.title}`, "err");
           refreshStatus();
@@ -1723,7 +1826,7 @@ function bindEvents() {
   };
 
   $("btnCancelAuth").onclick = async () => {
-    await api("/api/jobs/cancel", { method: "POST" }).catch(() => {});
+    await api("/api/auth/cancel", { method: "POST" }).catch(() => {});
     if (state.status) state.status.pending_auth = null;
     renderAuthBanner(null);
     updateGuideAndFocus();
@@ -1839,13 +1942,16 @@ function bindEvents() {
   $("btnPickCfgDownloadDir").onclick = () => pickLocalFolder("cfgDownloadDir");
 
   $("btnAllFemale").onclick = () => {
-    for (const f of state.dryVocals) state.genderAssignments[f.filename] = "female";
+    for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = "female";
     renderDryVocals();
   };
   $("btnAllMale").onclick = () => {
-    for (const f of state.dryVocals) state.genderAssignments[f.filename] = "male";
+    for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = "male";
     renderDryVocals();
   };
+  $("chkApplioAutoStop").addEventListener("change", () => {
+    saveApplioAutoStopConfig().catch((err) => toast(err.message, "err"));
+  });
 
   for (const g of ["female", "male"]) {
     $(`${g}Enabled`).addEventListener("change", (e) => {
@@ -1921,6 +2027,7 @@ function bindEvents() {
         body: JSON.stringify(cfg),
       });
       state.config = res.config;
+      state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
       syncConfigToUI(false);
       closeModal();
       toast("设置已保存");
@@ -1940,6 +2047,7 @@ async function init() {
       api("/api/logs/recent?limit=200"),
     ]);
     state.config = cfgData.config;
+    state.hasRcloneClientSecret = Boolean(cfgData.has_rclone_client_secret);
     state.applioPresets = cfgData.applio_presets || {};
     state.formantPresets = cfgData.formant_presets || {};
     state.uvrChoices = cfgData.uvr_model_choices || {};

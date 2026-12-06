@@ -2,20 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import configparser
+import datetime
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
 from backend.config import AppConfig, PROJECT_ROOT, RCLONE_BIN, RCLONE_CONF
 from backend.jobs import LogHub
+from backend.proc_utils import kill_proc_tree_async, wait_proc_safe
 
 AUDIO_EXTS = {
     ".wav",
@@ -51,6 +55,60 @@ def _is_audio_name(name: str) -> bool:
     return Path(name).suffix.lower() in AUDIO_EXTS
 
 
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_INVALID_WIN_TAIL_CHARS = set(':*?"<>|')
+_WIN_RESERVED_SEGMENTS = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def validate_local_target_dir(raw_dir: str | Path) -> Path:
+    """Validates a local output directory, rejecting UNC shares, schemes, and path traversal."""
+    raw = str(raw_dir).strip()
+    if not raw or any(ord(ch) < 32 for ch in raw):
+        raise ValueError("本地保存目录不能为空或包含非法控制字符。")
+    if raw.startswith(("\\\\", "//", "\\??\\")) or "://" in raw:
+        raise ValueError(f"不允许使用 UNC 网络路径或协议路径作为本地保存目录：{raw}")
+    segments = [seg for seg in re.split(r"[\\/]+", raw) if seg]
+    if ".." in segments:
+        raise ValueError(f"本地保存目录不能包含越界路径段 (..)：{raw}")
+
+    is_win_drive = bool(_WIN_DRIVE_PREFIX_RE.match(raw))
+    if is_win_drive:
+        if len(raw) < 3 or raw[2] not in ("\\", "/"):
+            raise ValueError(f"不允许使用缺少根目录分隔符的盘符相对路径：{raw}")
+        tail = raw[2:]
+        check_segments = segments[1:]
+    else:
+        if raw.startswith("\\"):
+            raise ValueError(f"不允许使用未指定盘符的根反斜杠路径：{raw}")
+        tail = raw
+        check_segments = segments
+
+    if any(ch in _INVALID_WIN_TAIL_CHARS for ch in tail):
+        raise ValueError(f"本地保存目录包含非法路径字符：{raw}")
+    for seg in check_segments:
+        base_seg = seg.rstrip(" .").split(".")[0].upper()
+        if base_seg in _WIN_RESERVED_SEGMENTS:
+            raise ValueError(f"本地保存目录包含系统保留名称 ({seg})：{raw}")
+
+    p = Path(raw)
+    is_abs = is_win_drive or raw.startswith("/")
+    if not is_abs:
+        project_root = PROJECT_ROOT.resolve()
+        resolved = (project_root / p).resolve()
+        if not resolved.is_relative_to(project_root):
+            raise ValueError(f"相对保存目录超出项目根目录范围：{raw}")
+    else:
+        resolved = p.resolve()
+
+    if str(resolved).startswith("\\\\") or str(resolved).startswith("//"):
+        raise ValueError(f"解析后的本地保存目录指向 UNC 网络路径：{raw}")
+    return resolved
+
+
 class DriveManager:
     """Direct Google Drive operations powered by bundled project-local rclone.exe (0 GPU required)."""
 
@@ -63,30 +121,54 @@ class DriveManager:
         self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
         self._models_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
+        self._auth_reader_task: Optional[asyncio.Task[Any]] = None
+        self._token_refresh_lock = asyncio.Lock()
+        self._last_token_refresh_fail_ts: float = 0.0
+
+    def _preferred_rclone_bin(self) -> Path:
+        bin_name = "rclone.exe" if platform.system() == "Windows" else "rclone"
+        return RCLONE_BIN.with_name(bin_name)
 
     def is_installed(self) -> bool:
-        return RCLONE_BIN.exists() or bool(shutil.which("rclone"))
+        preferred = self._preferred_rclone_bin()
+        return preferred.exists() or RCLONE_BIN.exists() or bool(shutil.which("rclone"))
 
     def _resolve_rclone(self) -> str:
+        preferred = self._preferred_rclone_bin()
+        if preferred.exists():
+            return str(preferred)
         if RCLONE_BIN.exists():
             return str(RCLONE_BIN)
         found = shutil.which("rclone")
         if found:
             return found
         raise FileNotFoundError(
-            f"未找到 rclone.exe（期望路径：{RCLONE_BIN}）。请点击顶部【一键下载官方 rclone】或手动放入 bin 目录。"
+            f"未找到 {preferred.name}（期望路径：{preferred}）。请点击顶部【一键下载官方 rclone】或手动放入 bin 目录。"
         )
 
     async def install_rclone(self, cfg: AppConfig, *, job_id: Optional[str] = None) -> dict[str, Any]:
-        """Downloads official rclone Windows binary into project bin/rclone.exe with live progress."""
-        arch = "arm64" if "arm" in platform.machine().lower() else "amd64"
-        url = f"https://downloads.rclone.org/rclone-current-windows-{arch}.zip"
+        """Downloads official rclone binary for the current OS into project bin/ with live progress."""
+        sys_name = platform.system()
+        platform_map = {
+            "Windows": ("windows", "rclone.exe"),
+            "Darwin": ("osx", "rclone"),
+            "Linux": ("linux", "rclone"),
+        }
+        if sys_name not in platform_map:
+            raise RuntimeError(
+                f"当前系统 ({sys_name or os.name}) 暂不支持自动下载 rclone，请通过 brew install rclone 或系统包管理器安装。"
+            )
+        os_slug, bin_name = platform_map[sys_name]
+        machine = platform.machine().lower()
+        arch = "arm64" if ("arm" in machine or "aarch64" in machine) else "amd64"
+        url = f"https://downloads.rclone.org/rclone-current-{os_slug}-{arch}.zip"
+        target_bin = RCLONE_BIN.with_name(bin_name)
         proxy = (cfg.proxy_url or "").strip()
         if proxy and not proxy.lower().startswith(("http://", "https://")):
             raise RuntimeError("自动下载仅支持 HTTP/HTTPS 代理（如 http://127.0.0.1:7897），请先在右上角 ⚙ 设置中修改代理。")
 
-        self.hub.log(f"正在从官方源下载 rclone ({arch})：{url}", job_id=job_id)
-        RCLONE_BIN.parent.mkdir(parents=True, exist_ok=True)
+        self.hub.log(f"正在从官方源下载 rclone ({os_slug}/{arch})：{url}", job_id=job_id)
+        target_bin.parent.mkdir(parents=True, exist_ok=True)
         loop = asyncio.get_running_loop()
 
         def _download_and_extract() -> str:
@@ -129,24 +211,31 @@ class DriveManager:
                             )
 
                 loop.call_soon_threadsafe(
-                    lambda: self.hub.emit_progress(job_id, percent=96, detail="正在解压 rclone.exe 到 bin 目录...")
+                    lambda: self.hub.emit_progress(job_id, percent=96, detail=f"正在解压 {bin_name} 到 bin 目录...")
                 )
                 with zipfile.ZipFile(zip_path, "r") as zf:
+                    suffix = f"/{bin_name.lower()}"
                     exe_entry = next(
-                        (n for n in zf.namelist() if n.lower().endswith("/rclone.exe") or n.lower() == "rclone.exe"),
+                        (
+                            n
+                            for n in zf.namelist()
+                            if not n.endswith("/") and (n.lower().endswith(suffix) or n.lower() == bin_name.lower())
+                        ),
                         None,
                     )
                     if not exe_entry:
-                        raise RuntimeError("官方压缩包中未找到 rclone.exe")
-                    tmp_exe = RCLONE_BIN.with_suffix(".exe.tmp")
+                        raise RuntimeError(f"官方压缩包中未找到 {bin_name}")
+                    tmp_exe = target_bin.with_name(f".{bin_name}.tmp")
                     try:
                         with zf.open(exe_entry) as src_fp, tmp_exe.open("wb") as dst_fp:
                             shutil.copyfileobj(src_fp, dst_fp)
-                        tmp_exe.replace(RCLONE_BIN)
+                        if bin_name != "rclone.exe":
+                            os.chmod(tmp_exe, 0o755)
+                        tmp_exe.replace(target_bin)
                     except Exception:
                         tmp_exe.unlink(missing_ok=True)
                         raise
-            return str(RCLONE_BIN)
+            return str(target_bin)
 
         exe_path = await asyncio.to_thread(_download_and_extract)
         self.invalidate_cache()
@@ -206,16 +295,128 @@ class DriveManager:
         cp.set(section, "scope", "drive")
         cp.set(section, "token", token_json.strip())
         cp.set(section, "team_drive", "")
-        if cfg.rclone_client_id.strip():
-            cp.set(section, "client_id", cfg.rclone_client_id.strip())
-        if cfg.rclone_client_secret.strip():
-            cp.set(section, "client_secret", cfg.rclone_client_secret.strip())
-        with RCLONE_CONF.open("w", encoding="utf-8") as fp:
-            cp.write(fp)
+        client_id = (cfg.rclone_client_id or "").strip()
+        client_secret = (cfg.rclone_client_secret or "").strip()
+        if client_id and client_secret:
+            cp.set(section, "client_id", client_id)
+            cp.set(section, "client_secret", client_secret)
+        else:
+            cp.remove_option(section, "client_id")
+            cp.remove_option(section, "client_secret")
+
+        RCLONE_CONF.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(RCLONE_CONF.parent),
+            prefix=f".{RCLONE_CONF.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                cp.write(fp)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, RCLONE_CONF)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         self._status_cache = None
         self._last_failed_status = None
+        self._last_token_refresh_fail_ts = 0.0
+
+    def _token_needs_refresh(self, remote: str, leeway_sec: float = 120.0) -> bool:
+        if not RCLONE_CONF.exists():
+            return False
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(RCLONE_CONF, encoding="utf-8")
+            raw_token = cp.get(remote, "token", fallback="").strip()
+            if not raw_token:
+                return False
+            token_data = json.loads(raw_token)
+            expiry_raw = str(token_data.get("expiry") or "").strip()
+            if not expiry_raw:
+                return False
+            m_exp = re.match(
+                r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$",
+                expiry_raw,
+            )
+            if not m_exp:
+                return False
+            base_part, frac_part, tz_part = m_exp.groups()
+            iso_str = base_part
+            if frac_part:
+                iso_str += "." + frac_part[:6]
+            if tz_part == "Z" or not tz_part:
+                iso_str += "+00:00"
+            else:
+                if len(tz_part) == 5 and ":" not in tz_part:
+                    tz_part = f"{tz_part[:3]}:{tz_part[3:]}"
+                iso_str += tz_part
+            exp_dt = datetime.datetime.fromisoformat(iso_str)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+            remaining = (exp_dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            return remaining < leeway_sec
+        except Exception:
+            return False
+
+    async def _ensure_fresh_token(self, cfg: AppConfig, *, cooldown_sec: float = 20.0) -> None:
+        remote = cfg.rclone_remote or "gdrive"
+        if (
+            self._last_token_refresh_fail_ts > 0
+            and (time.monotonic() - self._last_token_refresh_fail_ts) < cooldown_sec
+        ):
+            return
+        if not self._token_needs_refresh(remote):
+            return
+        async with self._token_refresh_lock:
+            if (
+                self._last_token_refresh_fail_ts > 0
+                and (time.monotonic() - self._last_token_refresh_fail_ts) < cooldown_sec
+            ):
+                return
+            if not self._token_needs_refresh(remote):
+                return
+            try:
+                rc, _out, err = await self._exec_rclone(
+                    cfg, ["about", f"{remote}:", "--json"], timeout=35.0
+                )
+                if rc != 0:
+                    self._last_token_refresh_fail_ts = time.monotonic()
+                else:
+                    self._last_token_refresh_fail_ts = 0.0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._last_token_refresh_fail_ts = time.monotonic()
 
     async def _run_rclone(
+        self,
+        cfg: AppConfig,
+        extra_args: list[str],
+        *,
+        timeout: Optional[float] = 60.0,
+        stream_stderr: bool = False,
+        job_id: Optional[str] = None,
+        track_as_job: bool = False,
+        progress_range: Optional[tuple[int, int]] = None,
+        progress_prefix: str = "",
+    ) -> tuple[int, str, str]:
+        if extra_args and extra_args[0] not in ("version", "authorize", "config", "about"):
+            await self._ensure_fresh_token(cfg)
+        return await self._exec_rclone(
+            cfg,
+            extra_args,
+            timeout=timeout,
+            stream_stderr=stream_stderr,
+            job_id=job_id,
+            track_as_job=track_as_job,
+            progress_range=progress_range,
+            progress_prefix=progress_prefix,
+        )
+
+    async def _exec_rclone(
         self,
         cfg: AppConfig,
         extra_args: list[str],
@@ -285,32 +486,36 @@ class DriveManager:
                 await asyncio.wait_for(task, timeout=timeout)
             else:
                 await task
-            rc = await proc.wait()
+            rc = await wait_proc_safe(proc, hub=self.hub)
             return rc, b"".join(stdout_chunks).decode("utf-8", errors="replace"), "\n".join(stderr_lines)
         except asyncio.CancelledError:
-            try:
-                proc.kill()
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except Exception:
-                pass
+            await kill_proc_tree_async(proc, hub=self.hub)
             raise
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await kill_proc_tree_async(proc, hub=self.hub)
             raise TimeoutError(f"rclone 命令超时: {' '.join(extra_args[:4])}")
         finally:
             if track_as_job and self._active_proc is proc:
                 self._active_proc = None
 
-    async def cancel_active(self) -> bool:
+    async def cancel_auth(self) -> bool:
+        """Cancels only the interactive rclone authorize process without touching active transfer jobs."""
+        proc = self._auth_proc
         killed = False
-        for proc in (self._active_proc, self._auth_proc):
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.terminate()
-                    killed = True
-                except ProcessLookupError:
-                    pass
+        if proc is not None and proc is not self._active_proc:
+            killed = await kill_proc_tree_async(proc, hub=self.hub)
+            if self._auth_proc is proc:
+                self._auth_proc = None
+        self.pending_auth = None
+        self.hub.emit_event("auth_prompt", None)
+        return killed
+
+    async def cancel_active(self) -> bool:
+        tasks = [kill_proc_tree_async(self._active_proc, hub=self.hub)]
+        if self._auth_proc is not None and self._auth_proc is not self._active_proc:
+            tasks.append(kill_proc_tree_async(self._auth_proc, hub=self.hub))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        killed = any(r is True for r in results)
         self.pending_auth = None
         self.hub.emit_event("auth_prompt", None)
         return killed
@@ -319,6 +524,7 @@ class DriveManager:
         self._status_cache = None
         self._last_failed_status = None
         self._models_cache = None
+        self._last_token_refresh_fail_ts = 0.0
 
     async def get_status(
         self,
@@ -437,11 +643,10 @@ class DriveManager:
             self._last_failed_status = (time.time(), err_res)
             return err_res
 
-    async def start_auth(self, cfg: AppConfig) -> dict[str, Any]:
+    async def start_auth(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
         """Launches `rclone authorize drive` so the user clicks Allow once in browser (no copy-paste)."""
         if self._auth_proc and self._auth_proc.returncode is None:
-            self._auth_proc.kill()
-            await self._auth_proc.wait()
+            await kill_proc_tree_async(self._auth_proc, hub=self.hub)
 
         cmd = [self._resolve_rclone(), "authorize", "drive"]
         if cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip():
@@ -465,7 +670,7 @@ class DriveManager:
             try:
                 assert proc.stdout is not None
                 while True:
-                    raw = await proc.stdout.readline()
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
                     if not raw:
                         break
                     text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -480,7 +685,7 @@ class DriveManager:
                         }
                         self.hub.emit_event("auth_prompt", self.pending_auth)
                         url_event.set()
-                rc = await proc.wait()
+                rc = await wait_proc_safe(proc, hub=self.hub)
                 full = "\n".join(collected)
                 is_current = self._auth_proc is proc
                 if rc == 0:
@@ -497,14 +702,15 @@ class DriveManager:
                         f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
                         level="warn",
                     )
+            except asyncio.TimeoutError:
+                self.hub.log(f"Google Drive 授权等待超时（{timeout:.0f}s），已终止授权进程。", level="warn")
+                await kill_proc_tree_async(proc, hub=self.hub)
+            except asyncio.CancelledError:
+                await kill_proc_tree_async(proc, hub=self.hub)
+                raise
             except Exception as exc:
                 self.hub.log(f"Google Drive 授权监听异常：{exc}", level="error")
-                try:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
-                except Exception:
-                    pass
+                await kill_proc_tree_async(proc, hub=self.hub)
             finally:
                 if self._auth_proc is proc:
                     self._auth_proc = None
@@ -512,7 +718,7 @@ class DriveManager:
                     self.hub.emit_event("auth_prompt", None)
                 url_event.set()
 
-        asyncio.create_task(_reader())
+        self._auth_reader_task = asyncio.create_task(_reader())
         try:
             await asyncio.wait_for(url_event.wait(), timeout=15.0)
         except asyncio.TimeoutError:
@@ -762,35 +968,86 @@ class DriveManager:
         remote = cfg.rclone_remote or "gdrive"
         base = f"{cfg.folders.dereverb_dir.strip('/')}/{batch_name.strip('/')}"
         cur = await self.list_dry_vocals(cfg, batch_name)
-        cur_map = {f["filename"]: f["rel_path"] for f in cur["files"]}
+        by_rel = {f["rel_path"]: f for f in cur["files"]}
+        by_filename: dict[str, list[dict[str, Any]]] = {}
+        for f in cur["files"]:
+            by_filename.setdefault(f["filename"], []).append(f)
 
-        move_tasks: list[tuple[str, str]] = []
-        for filename, target_group in assignments.items():
-            if filename not in cur_map:
-                continue
-            src_rel = cur_map[filename]
+        desired: dict[str, str] = {}
+        for key, target_group in assignments.items():
+            item = by_rel.get(key)
+            if item is None:
+                matches = by_filename.get(key) or []
+                if len(matches) == 1:
+                    item = matches[0]
+                elif len(matches) > 1:
+                    raise ValueError(f"存在多个同名干音文件 ({key})，请使用完整相对路径 rel_path 指定分组。")
+                else:
+                    continue
+            src_rel = item["rel_path"]
+            filename = item["filename"]
             if target_group == "male":
                 dst_rel = f"男声/{filename}"
             elif target_group == "female":
                 dst_rel = f"女声/{filename}"
             else:
                 dst_rel = filename
+            desired[src_rel] = dst_rel
+
+        pending_moves: list[tuple[str, str]] = []
+        moving_srcs: set[str] = set()
+        for src_rel, dst_rel in desired.items():
             if src_rel != dst_rel:
-                move_tasks.append((f"{remote}:{base}/{src_rel}", f"{remote}:{base}/{dst_rel}"))
+                pending_moves.append((src_rel, dst_rel))
+                moving_srcs.add(src_rel)
 
-        # Limit concurrent rclone processes to 2 to avoid Drive rate limits and rclone.conf token-refresh races
-        sem = asyncio.Semaphore(2)
+        # Prevent silent overwrites if destination already holds a stationary file or another move's target
+        occupied = {rel for rel in by_rel if rel not in moving_srcs}
+        seen_dsts: set[str] = set()
+        for _src_rel, dst_rel in pending_moves:
+            if dst_rel in occupied or dst_rel in seen_dsts:
+                raise RuntimeError(f"目标分组已存在同名干音，为防止覆盖已中止移动：{dst_rel}")
+            seen_dsts.add(dst_rel)
 
-        async def _do_move(src: str, dst: str) -> None:
-            async with sem:
-                rc, _, err = await self._run_rclone(
-                    cfg, ["moveto", src, dst, "--retries", "3"], timeout=60.0
-                )
-                if rc != 0:
-                    raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {err[-300:]}")
+        # Order moves so freeing a source slot runs before another file moves into it; break cycles via .tmp
+        ordered_moves: list[tuple[str, str]] = []
+        remaining = list(pending_moves)
+        while remaining:
+            active_srcs = {s for s, _d in remaining}
+            progressed = False
+            next_remaining: list[tuple[str, str]] = []
+            for s, d in remaining:
+                if d not in active_srcs:
+                    ordered_moves.append((s, d))
+                    progressed = True
+                else:
+                    next_remaining.append((s, d))
+            if not progressed:
+                s0, d0 = remaining[0]
+                parent = posixpath.dirname(s0)
+                base_name = Path(s0).name
+                while True:
+                    tmp_name = f"._swap_{uuid.uuid4().hex[:8]}_{base_name}.tmp"
+                    temp_rel = f"{parent}/{tmp_name}" if parent else tmp_name
+                    if temp_rel not in occupied and temp_rel not in active_srcs and temp_rel not in seen_dsts:
+                        break
+                ordered_moves.append((s0, temp_rel))
+                remaining[0] = (temp_rel, d0)
+                continue
+            remaining = next_remaining
 
-        if move_tasks:
-            await asyncio.gather(*[_do_move(s, d) for s, d in move_tasks])
+        move_tasks = [
+            (f"{remote}:{base}/{src_rel}", f"{remote}:{base}/{dst_rel}")
+            for src_rel, dst_rel in ordered_moves
+        ]
+
+        # Execute strictly sequentially so any failure stops immediately without orphan follow-up moves
+        for src, dst in move_tasks:
+            rc, _, err = await self._run_rclone(
+                cfg, ["moveto", src, dst, "--retries", "3"], timeout=60.0
+            )
+            if rc != 0:
+                raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {err[-300:]}")
 
         updated = await self.list_dry_vocals(cfg, batch_name)
         counts = {
@@ -814,10 +1071,12 @@ class DriveManager:
             max_depth=3,
             files_only=True,
             extra_flags=[
-                "--exclude", "mute*/**",
-                "--exclude", "reference/**",
-                "--include", "*.pth",
-                "--include", "*.index",
+                "--ignore-case",
+                "--filter", "- mute*/**",
+                "--filter", "- reference/**",
+                "--filter", "+ *.pth",
+                "--filter", "+ *.index",
+                "--filter", "- **",
             ],
         )
         by_folder: dict[str, list[dict[str, Any]]] = {}
@@ -825,7 +1084,7 @@ class DriveManager:
             rel = it.get("Path", it["Name"])
             parts = rel.split("/")
             dir_parts = parts[:-1]
-            if any(seg in SKIP_MODEL_DIRS or seg.startswith(".") for seg in dir_parts):
+            if any(seg.lower() in SKIP_MODEL_DIRS or seg.startswith(".") for seg in dir_parts):
                 continue
             folder = "/".join(dir_parts)
             by_folder.setdefault(folder, []).append(it)
@@ -849,6 +1108,11 @@ class DriveManager:
                     idx_name_low = x["Name"].lower()
                     idx_stem_low = Path(x["Name"]).stem.lower()
                     if base_low in idx_name_low or idx_stem_low in base_low:
+                        return f"{drive_root}/{backup_name}/{x['Path']}"
+            if "__" in stem_low:
+                parent_prefix = stem_low.split("__", 1)[0] + "__"
+                for x in indexes:
+                    if x["Name"].lower().startswith(parent_prefix):
                         return f"{drive_root}/{backup_name}/{x['Path']}"
             if is_root:
                 return ""
@@ -920,6 +1184,125 @@ class DriveManager:
             "files": files,
         }
 
+    async def wait_for_remote_files(
+        self,
+        cfg: AppConfig,
+        remote_dir: str,
+        expected_files: list[dict[str, Any]],
+        *,
+        timeout: float = 90.0,
+        interval: float = 3.0,
+        job_id: Optional[str] = None,
+    ) -> bool:
+        """Polls `rclone lsjson` until every newly written file is visible on Drive with matching size (and md5)."""
+        expected_map: dict[str, tuple[Optional[int], str]] = {}
+        for item in expected_files or []:
+            rel = str(item.get("rel_path") or "").replace("\\", "/").strip("/")
+            if not rel:
+                continue
+            raw_size = item.get("size")
+            exp_size = int(raw_size) if raw_size is not None else None
+            exp_md5 = str(item.get("md5") or "").strip().lower()
+            expected_map[rel] = (exp_size, exp_md5)
+        if not expected_map:
+            return True
+
+        clean_remote_dir = remote_dir.strip("/")
+        deadline = time.monotonic() + max(0.0, timeout)
+        attempt = 0
+
+        def _extract_md5(it: dict[str, Any]) -> str:
+            hashes = it.get("Hashes")
+            if not isinstance(hashes, dict):
+                return ""
+            raw_md5 = hashes.get("md5")
+            if raw_md5 is None:
+                raw_md5 = hashes.get("MD5")
+            return str(raw_md5 or "").strip().lower()
+
+        async def _scan_seen() -> dict[str, tuple[int, str]]:
+            seen: dict[str, tuple[int, str]] = {}
+            if clean_remote_dir:
+                items = await self._lsjson(
+                    cfg,
+                    clean_remote_dir,
+                    recursive=True,
+                    files_only=True,
+                    extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
+                )
+                for it in items:
+                    if it.get("IsDir"):
+                        continue
+                    rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
+                    if rel:
+                        seen[rel] = (int(it.get("Size", -1)), _extract_md5(it))
+                return seen
+
+            grouped_dirs: dict[str, bool] = {}
+            for rel in expected_map:
+                parent = posixpath.dirname(rel).strip("/")
+                grouped_dirs[parent] = bool(parent)
+            for sub_dir, _has_sub in grouped_dirs.items():
+                items = await self._lsjson(
+                    cfg,
+                    sub_dir,
+                    recursive=False,
+                    files_only=True,
+                    extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
+                )
+                for it in items:
+                    if it.get("IsDir"):
+                        continue
+                    item_rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
+                    if not item_rel:
+                        continue
+                    full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
+                    seen[full_rel] = (int(it.get("Size", -1)), _extract_md5(it))
+            return seen
+
+        while True:
+            if self.hub.is_cancelled(job_id):
+                raise asyncio.CancelledError()
+            attempt += 1
+            all_matched = False
+            try:
+                seen = await _scan_seen()
+                all_matched = True
+                for exp_rel, (exp_size, exp_md5) in expected_map.items():
+                    entry = seen.get(exp_rel)
+                    if entry is None:
+                        all_matched = False
+                        break
+                    got_size, got_md5 = entry
+                    if exp_size is not None and exp_size >= 0:
+                        if got_size != exp_size:
+                            all_matched = False
+                            break
+                    elif got_size <= 0:
+                        all_matched = False
+                        break
+                    if exp_md5 and got_md5 != exp_md5:
+                        all_matched = False
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt == 1:
+                    self.hub.log(f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...", level="warn", job_id=job_id)
+
+            if all_matched:
+                return True
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if attempt == 1:
+                self.hub.log(
+                    f"等待 Google Drive 服务端完成落盘同步（{len(expected_map)} 个新文件）...",
+                    job_id=job_id,
+                )
+            await asyncio.sleep(min(max(0.0, interval), remaining))
+
     async def download_outputs(
         self,
         cfg: AppConfig,
@@ -928,6 +1311,7 @@ class DriveManager:
         *,
         job_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        dest_dir = validate_local_target_dir(dest_dir)
         remote = cfg.rclone_remote or "gdrive"
         out_name = cfg.folders.output_dir.strip("/")
         clean_batch = batch_name.strip("/")
@@ -946,18 +1330,23 @@ class DriveManager:
             cfg,
             [
                 "copy",
-                src,
-                str(dest_dir),
                 "--max-depth",
                 "1",
                 "--transfers",
                 "4",
                 "--retries",
                 "3",
+                "--exclude",
+                "*.part",
+                "--exclude",
+                ".*.part",
                 "--stats",
                 "2s",
                 "--stats-one-line",
                 "-v",
+                "--",
+                src,
+                str(dest_dir),
             ],
             timeout=None,
             stream_stderr=True,

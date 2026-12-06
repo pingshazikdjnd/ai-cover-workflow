@@ -6,13 +6,17 @@ Executed via `colab exec -s <session> -f hf_download.py --env JOB_CONFIG_B64=...
 from __future__ import annotations
 
 import base64
+from collections import Counter
+import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -48,6 +52,14 @@ def copy_to_drive(src: Path, dst: Path) -> None:
     except Exception:
         tmp_dst.unlink(missing_ok=True)
         raise
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fp:
+        while chunk := fp.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def download_hf_file(
@@ -99,17 +111,58 @@ def download_hf_file(
                     emit_progress(lo, f"[{idx}/{total_files}] 下载 {filename} · {mb_done:.1f} MB · {speed_mb:.1f} MB/s")
 
 
+def _sanitize_prefix_part(part: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", part).strip(" .")
+    return cleaned or "dir"
+
+
+def _build_parent_prefix(parent_parts: list[str]) -> str:
+    if not parent_parts:
+        return ""
+    return "_".join(_sanitize_prefix_part(p) for p in parent_parts)
+
+
+def _allocate_unique_name(
+    base_name: str,
+    parent_parts: list[str],
+    force_prefix: bool,
+    used_names: set[str],
+    fallback_prefix: str = "",
+) -> str:
+    parent_prefix = _build_parent_prefix(parent_parts)
+    fallback = _sanitize_prefix_part(fallback_prefix) if fallback_prefix else ""
+    prefix = parent_prefix or fallback
+    candidate = f"{prefix}__{base_name}" if (force_prefix and prefix) else base_name
+    if candidate.lower() in used_names and prefix and not (force_prefix and prefix):
+        candidate = f"{prefix}__{base_name}"
+    if candidate.lower() in used_names:
+        p = Path(candidate)
+        idx = 2
+        while True:
+            numbered = f"{p.stem}_{idx}{p.suffix}"
+            if numbered.lower() not in used_names:
+                candidate = numbered
+                break
+            idx += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+
 def extract_zip_models(
     zip_path: Path,
     target_dir: Path,
     overwrite: bool,
     tmp_dir: Path = TMP_DL_DIR,
+    used_names: set[str] | None = None,
+    source_prefix: str = "",
+    written_out: list[dict] | None = None,
 ) -> tuple[list[str], list[str]]:
     saved: list[str] = []
     skipped: list[str] = []
+    names_seen = used_names if used_names is not None else set()
     tmp_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        candidates = []
+        candidates: list[tuple[zipfile.ZipInfo, list[str], str, str]] = []
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -120,24 +173,46 @@ def extract_zip_models(
             name = Path(parts[-1]).name
             ext = Path(name).suffix.lower()
             if ext in (".pth", ".index"):
-                candidates.append((info, name, ext))
+                candidates.append((info, parts[:-1], name, ext))
 
-        non_d_pths = [c for c in candidates if c[2] == ".pth" and not c[1].startswith(SKIP_TRAIN_PREFIXES)]
-        for info, name, ext in candidates:
-            if ext == ".pth" and non_d_pths and name.startswith(SKIP_TRAIN_PREFIXES):
-                continue
-            dst = target_dir / name
+        non_d_pths = [c for c in candidates if c[3] == ".pth" and not c[2].startswith(SKIP_TRAIN_PREFIXES)]
+        kept = [
+            c for c in candidates
+            if not (c[3] == ".pth" and non_d_pths and c[2].startswith(SKIP_TRAIN_PREFIXES))
+        ]
+        counts = Counter(c[2].lower() for c in kept)
+        colliding_names = {name for name, cnt in counts.items() if cnt > 1}
+        colliding_dirs = {
+            tuple(c[1]) for c in kept if c[1] and c[2].lower() in colliding_names
+        }
+
+        for info, parent_parts, name, _ext in kept:
+            force_prefix = name.lower() in colliding_names or tuple(parent_parts) in colliding_dirs
+            target_name = _allocate_unique_name(
+                name,
+                parent_parts,
+                force_prefix,
+                names_seen,
+                fallback_prefix=source_prefix,
+            )
+            dst = target_dir / target_name
             if not overwrite and dst.exists() and dst.stat().st_size > 1024:
-                skipped.append(name)
-                print(f"  [跳过] 云盘已存在: {name}", flush=True)
+                skipped.append(target_name)
+                print(f"  [跳过] 云盘已存在: {target_name}", flush=True)
                 continue
-            tmp_extract = tmp_dir / f"_ext_{name}"
-            with zf.open(info) as src_fp, tmp_extract.open("wb") as out_fp:
-                shutil.copyfileobj(src_fp, out_fp)
-            copy_to_drive(tmp_extract, dst)
-            tmp_extract.unlink(missing_ok=True)
-            saved.append(name)
-            mb = round(dst.stat().st_size / (1024 * 1024), 1)
+            tmp_extract = tmp_dir / f"_ext_{uuid.uuid4().hex}_{target_name}"
+            try:
+                with zf.open(info) as src_fp, tmp_extract.open("wb") as out_fp:
+                    shutil.copyfileobj(src_fp, out_fp)
+                file_size = int(tmp_extract.stat().st_size)
+                file_md5 = _file_md5(tmp_extract)
+                copy_to_drive(tmp_extract, dst)
+            finally:
+                tmp_extract.unlink(missing_ok=True)
+            saved.append(target_name)
+            if written_out is not None:
+                written_out.append({"rel_path": target_name, "size": file_size, "md5": file_md5})
+            mb = round(file_size / (1024 * 1024), 1)
             print(f"  -> [解压写入云盘] {dst.name} ({mb} MB)", flush=True)
     return saved, skipped
 
@@ -175,25 +250,55 @@ def main() -> None:
 
         saved_files: list[str] = []
         skipped_files: list[str] = []
+        written_files: list[dict] = []
+        used_names: set[str] = set()
         total = len(files)
+
+        non_zip_items: list[tuple[list[str], str]] = []
+        for rel_path in files:
+            parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
+            filename = Path(parts[-1]).name if parts else Path(rel_path).name
+            if Path(filename).suffix.lower() != ".zip" or not extract_zips:
+                non_zip_items.append((parts[:-1], filename))
+        non_zip_counts = Counter(name.lower() for _parents, name in non_zip_items)
+        colliding_names = {name for name, cnt in non_zip_counts.items() if cnt > 1}
+        colliding_dirs = {
+            tuple(parents) for parents, name in non_zip_items if parents and name.lower() in colliding_names
+        }
 
         try:
             for idx, rel_path in enumerate(files, start=1):
-                filename = Path(rel_path).name
+                parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
+                parent_parts = parts[:-1]
+                filename = Path(parts[-1]).name if parts else Path(rel_path).name
                 ext = Path(filename).suffix.lower()
                 if ext not in ALLOWED_EXTS:
                     raise ValueError(f"不支持的文件类型: {filename}")
 
-                dst = target_dir / filename
-                if ext != ".zip" and not overwrite and dst.exists() and dst.stat().st_size > 1024:
-                    skipped_files.append(filename)
-                    print(f"[{idx}/{total}] [跳过] 云盘已存在: {filename}", flush=True)
-                    emit_progress(int((idx / total) * 100), f"[{idx}/{total}] 已存在跳过：{filename}")
+                is_zip_extract = ext == ".zip" and extract_zips
+                target_name = filename
+                if not is_zip_extract:
+                    force_prefix = (
+                        filename.lower() in colliding_names
+                        or tuple(parent_parts) in colliding_dirs
+                    )
+                    target_name = _allocate_unique_name(
+                        filename,
+                        parent_parts,
+                        force_prefix,
+                        used_names,
+                    )
+
+                dst = target_dir / target_name
+                if not is_zip_extract and not overwrite and dst.exists() and dst.stat().st_size > 1024:
+                    skipped_files.append(target_name)
+                    print(f"[{idx}/{total}] [跳过] 云盘已存在: {target_name}", flush=True)
+                    emit_progress(int((idx / total) * 100), f"[{idx}/{total}] 已存在跳过：{target_name}")
                     continue
 
                 print(f"[{idx}/{total}] 正在从 Hugging Face 下载: {rel_path}", flush=True)
-                local_file = TMP_DL_DIR / filename
-                local_part = TMP_DL_DIR / f"{filename}.part"
+                local_file = TMP_DL_DIR / f"{idx}_{filename}"
+                local_part = TMP_DL_DIR / f"{idx}_{filename}.part"
                 download_hf_file(
                     repo_id,
                     revision,
@@ -206,16 +311,27 @@ def main() -> None:
                     raise RuntimeError(f"下载失败，文件为空: {rel_path}")
                 local_part.replace(local_file)
 
-                if ext == ".zip" and extract_zips:
+                if is_zip_extract:
                     print(f"[{idx}/{total}] 正在解压模型包并写入云盘...", flush=True)
-                    ext_saved, ext_skipped = extract_zip_models(local_file, target_dir, overwrite)
+                    zip_prefix = _build_parent_prefix(parent_parts) or Path(filename).stem
+                    ext_saved, ext_skipped = extract_zip_models(
+                        local_file,
+                        target_dir,
+                        overwrite,
+                        used_names=used_names,
+                        source_prefix=zip_prefix,
+                        written_out=written_files,
+                    )
                     saved_files.extend(ext_saved)
                     skipped_files.extend(ext_skipped)
                 else:
                     print(f"[{idx}/{total}] 正在写入 Google Drive: {dst.name} ...", flush=True)
+                    file_size = int(local_file.stat().st_size)
+                    file_md5 = _file_md5(local_file)
                     copy_to_drive(local_file, dst)
                     saved_files.append(dst.name)
-                    mb = round(dst.stat().st_size / (1024 * 1024), 1)
+                    written_files.append({"rel_path": dst.name, "size": file_size, "md5": file_md5})
+                    mb = round(file_size / (1024 * 1024), 1)
                     print(f"[{idx}/{total}] 已写入云盘: {dst.name} ({mb} MB)", flush=True)
                 local_file.unlink(missing_ok=True)
         finally:
@@ -236,6 +352,7 @@ def main() -> None:
                 "target_dir": str(target_dir),
                 "saved_files": saved_files,
                 "skipped_files": skipped_files,
+                "written_files": written_files,
             }
         )
     except Exception as exc:

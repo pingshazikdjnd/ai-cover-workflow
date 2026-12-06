@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
@@ -13,7 +17,7 @@ DOWNLOADS_DIR = PROJECT_ROOT / "downloads"
 UPLOAD_TMP_DIR = PROJECT_ROOT / ".tmp_uploads"
 COLAB_SCRIPTS_DIR = PROJECT_ROOT / "colab_scripts"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-RCLONE_BIN = PROJECT_ROOT / "bin" / "rclone.exe"
+RCLONE_BIN = PROJECT_ROOT / "bin" / ("rclone.exe" if os.name == "nt" else "rclone")
 RCLONE_CONF = PROJECT_ROOT / "rclone.conf"
 
 
@@ -68,6 +72,24 @@ class AppConfig(BaseModel):
     last_male_model: str = ""
     hf_model_repo: str = "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
     download_dir: str = str(DOWNLOADS_DIR)
+
+    @field_validator("session_name", "rclone_remote")
+    @classmethod
+    def _validate_safe_ident(cls, v: str, info) -> str:
+        if not isinstance(v, str) or not SAFE_IDENT_RE.fullmatch(v):
+            raise ValueError(
+                f"{info.field_name} 只能以字母或数字开头，长度 1~64，且仅允许字母、数字、点、下划线或连字符: {v!r}"
+            )
+        return v
+
+    @field_validator("rclone_client_id", "rclone_client_secret")
+    @classmethod
+    def _validate_no_newline(cls, v: str, info) -> str:
+        if not isinstance(v, str):
+            raise ValueError(f"{info.field_name} 必须是字符串")
+        if "\r" in v or "\n" in v:
+            raise ValueError(f"{info.field_name} 不能包含换行符 (\\r 或 \\n)")
+        return v
 
 
 _CONFIG_LOAD_WARNING: Optional[str] = None

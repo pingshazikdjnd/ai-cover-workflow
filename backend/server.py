@@ -1,26 +1,37 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import uuid
 import zipfile
-from contextlib import asynccontextmanager
+import zlib
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+try:
+    import anyio
+except ImportError:  # pragma: no cover
+    anyio = None  # type: ignore[assignment]
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
-from backend.drive_manager import AUDIO_EXTS, DriveManager
+from backend.drive_manager import AUDIO_EXTS, DriveManager, validate_local_target_dir
 from backend.hf_manager import EPOCH_RE, inspect_hf_repo, parse_hf_url
 from backend.config import (
     AppConfig,
@@ -32,7 +43,8 @@ from backend.config import (
     load_config,
     save_config,
 )
-from backend.jobs import LogHub
+from backend.jobs import JobState, LogHub
+from backend.proc_utils import kill_proc_tree_async
 
 def _disable_windows_quick_edit() -> None:
     """Prevents accidental clicks in cmd.exe from pausing stdout and freezing uvicorn."""
@@ -56,21 +68,32 @@ def _disable_windows_quick_edit() -> None:
         pass
 
 
+def _cleanup_upload_tmp_dir() -> None:
+    if not UPLOAD_TMP_DIR.exists():
+        return
+    for p in UPLOAD_TMP_DIR.iterdir():
+        try:
+            if p.is_file() or p.is_symlink():
+                p.unlink(missing_ok=True)
+            elif p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _cancel_in_progress, _cancel_done_event, _session_stop_in_progress
     _disable_windows_quick_edit()
+    _cancel_in_progress = False
+    _cancel_done_event = None
+    _session_stop_in_progress = False
     load_config()
     cfg_warn = consume_config_warning()
     if cfg_warn:
         hub.log(cfg_warn, level="error")
     # Clean leftover temp uploads from any previous abrupt shutdown
-    if UPLOAD_TMP_DIR.exists():
-        for p in UPLOAD_TMP_DIR.iterdir():
-            try:
-                if p.is_file():
-                    p.unlink(missing_ok=True)
-            except Exception:
-                pass
+    _cleanup_upload_tmp_dir()
     if os.environ.get("AI_COVER_OPEN_BROWSER") == "1" and os.name == "nt":
         url = os.environ.get("AI_COVER_URL", "http://127.0.0.1:8765")
 
@@ -82,7 +105,79 @@ async def lifespan(_app: FastAPI):
                 pass
 
         asyncio.create_task(_open_browser_soon())
-    yield
+    try:
+        yield
+    finally:
+        try:
+            await asyncio.gather(
+                colab.cancel_active(),
+                gdrive.cancel_active(),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
+        for bg_task in (
+            getattr(colab, "_bg_status_task", None),
+            getattr(gdrive, "_bg_status_task", None),
+            getattr(colab, "_auth_reader_task", None),
+            getattr(gdrive, "_auth_reader_task", None),
+        ):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+        active_task = hub._active_task
+        if active_task is not None and not active_task.done():
+            active_task.cancel()
+            try:
+                await asyncio.wait_for(active_task, timeout=2.0)
+            except Exception:
+                pass
+        _cancel_in_progress = False
+        if _cancel_done_event is not None:
+            _cancel_done_event.set()
+            _cancel_done_event = None
+        _session_stop_in_progress = False
+        _cleanup_upload_tmp_dir()
+
+
+_LOCAL_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost)(:\d+)?\Z", re.IGNORECASE)
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?\Z", re.IGNORECASE)
+
+
+class LocalOriginGuardMiddleware:
+    """Pure ASGI middleware guarding Host/Origin/CSRF without wrapping receive() or breaking is_disconnected()."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        host = (headers.get("host") or "").strip()
+        if not _LOCAL_HOST_RE.fullmatch(host):
+            resp = JSONResponse(status_code=403, content={"detail": "Forbidden host header"})
+            await resp(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "GET").upper()
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            if "origin" in headers:
+                origin = (headers.get("origin") or "").strip()
+                if not _LOCAL_ORIGIN_RE.fullmatch(origin):
+                    resp = JSONResponse(status_code=403, content={"detail": "Forbidden origin header"})
+                    await resp(scope, receive, send)
+                    return
+            if (headers.get("x-requested-with") or "").strip() != "ai-cover-console":
+                resp = JSONResponse(
+                    status_code=403,
+                    content={"detail": "Missing or invalid X-Requested-With header"},
+                )
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 app = FastAPI(title="AI Cover Workflow Console", version="0.1.0", lifespan=lifespan)
@@ -92,12 +187,16 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(LocalOriginGuardMiddleware)
 
 hub = LogHub()
 colab = ColabManager(hub)
 gdrive = DriveManager(hub)
 _pick_folder_lock = asyncio.Lock()
-_upload_staging_lock = asyncio.Lock()
+_job_lock = asyncio.Lock()
+_cancel_in_progress: bool = False
+_cancel_done_event: Optional[asyncio.Event] = None
+_session_stop_in_progress: bool = False
 
 WIN_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WIN_RESERVED_NAMES = {
@@ -116,9 +215,36 @@ def _sanitize_local_subfolder(name: str) -> str:
     return safe
 
 
-def _copy_upload_sync(src_file: Any, dst_path: Path) -> None:
-    with dst_path.open("wb") as out_fp:
-        shutil.copyfileobj(src_file, out_fp)
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg_name
+        for p in sig.parameters.values()
+    )
+
+
+def _copy_upload_sync(
+    src_file: Any,
+    dst_path: Path,
+    cancel_event: Optional[threading.Event] = None,
+) -> None:
+    try:
+        with dst_path.open("wb") as out_fp:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("upload staging cancelled")
+                chunk = src_file.read(524288)
+                if not chunk:
+                    break
+                out_fp.write(chunk)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("upload staging cancelled")
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
 
 APPLIO_BUILT_IN_PRESETS = {
     "Music": {
@@ -281,6 +407,16 @@ class PickFolderRequest(BaseModel):
 
 
 def _ensure_not_busy() -> None:
+    if _cancel_in_progress:
+        raise HTTPException(
+            status_code=409,
+            detail="正在取消并清理上一个任务，请等待清理完成后再启动新任务。",
+        )
+    if _session_stop_in_progress:
+        raise HTTPException(
+            status_code=409,
+            detail="正在释放 Colab GPU 会话，请稍候完成后再试。",
+        )
     if hub.active_job_id is not None:
         active = hub.jobs.get(hub.active_job_id)
         if active and active.status == "running":
@@ -290,29 +426,29 @@ def _ensure_not_busy() -> None:
             )
 
 
-def _launch_job(
-    kind: str,
-    title: str,
+def _attach_job_runner(
+    job: JobState,
     coro_factory: Callable[[str], Awaitable[Any]],
     *,
     cleanup: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
-    job = hub.create_job(kind, title)
-
     async def _runner() -> None:
         try:
             res = await coro_factory(job.id)
-            if hub.is_cancelled(job.id):
-                hub.finish_job(job.id, status="cancelled", error="用户手动终止")
-            else:
-                hub.finish_job(job.id, status="succeeded", result=res)
+            if not hub.is_cancelling(job.id):
+                if hub.is_cancelled(job.id):
+                    hub.finish_job(job.id, status="cancelled", error="用户手动终止")
+                else:
+                    hub.finish_job(job.id, status="succeeded", result=res)
         except asyncio.CancelledError:
-            hub.finish_job(job.id, status="cancelled", error="用户手动终止")
-        except Exception as exc:
-            if hub.is_cancelled(job.id):
+            if not hub.is_cancelling(job.id):
                 hub.finish_job(job.id, status="cancelled", error="用户手动终止")
-            else:
-                hub.finish_job(job.id, status="failed", error=str(exc))
+        except Exception as exc:
+            if not hub.is_cancelling(job.id):
+                if hub.is_cancelled(job.id):
+                    hub.finish_job(job.id, status="cancelled", error="用户手动终止")
+                else:
+                    hub.finish_job(job.id, status="failed", error=str(exc))
         finally:
             if cleanup is not None:
                 try:
@@ -325,11 +461,31 @@ def _launch_job(
     return job.to_summary()
 
 
+def _launch_job(
+    kind: str,
+    title: str,
+    coro_factory: Callable[[str], Awaitable[Any]],
+    *,
+    cleanup: Optional[Callable[[], None]] = None,
+) -> dict[str, Any]:
+    job = hub.create_job(kind, title)
+    return _attach_job_runner(job, coro_factory, cleanup=cleanup)
+
+
+def _masked_config_payload(cfg: AppConfig) -> tuple[dict[str, Any], bool]:
+    has_secret = bool((cfg.rclone_client_secret or "").strip())
+    data = cfg.model_dump()
+    data["rclone_client_secret"] = ""
+    return data, has_secret
+
+
 @app.get("/api/config")
 async def get_config() -> dict[str, Any]:
     cfg = load_config()
+    masked_cfg, has_secret = _masked_config_payload(cfg)
     return {
-        "config": cfg.model_dump(),
+        "config": masked_cfg,
+        "has_rclone_client_secret": has_secret,
         "applio_presets": APPLIO_BUILT_IN_PRESETS,
         "formant_presets": APPLIO_FORMANT_PRESETS,
         "uvr_model_choices": UVR_MODEL_CHOICES,
@@ -358,6 +514,15 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     if any(not str(v or "").strip("/") or not str(v or "").strip() for v in folder_values):
         raise HTTPException(status_code=400, detail="Google Drive 各阶段目录名不能为空，请填写有效文件夹名。")
     old_cfg = load_config()
+    new_cfg.rclone_client_id = (new_cfg.rclone_client_id or "").strip()
+    incoming_secret = (new_cfg.rclone_client_secret or "").strip()
+    if not new_cfg.rclone_client_id:
+        new_cfg.rclone_client_secret = ""
+    elif not incoming_secret:
+        new_cfg.rclone_client_secret = old_cfg.rclone_client_secret
+    else:
+        new_cfg.rclone_client_secret = incoming_secret
+
     saved = save_config(new_cfg)
     drive_settings_changed = (
         old_cfg.proxy_url != saved.proxy_url
@@ -368,10 +533,17 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     )
     if drive_settings_changed:
         gdrive.invalidate_cache()
-    if old_cfg.proxy_url != saved.proxy_url or old_cfg.session_name != saved.session_name:
+    if old_cfg.session_name != saved.session_name or old_cfg.folders.drive_root != saved.folders.drive_root:
+        colab.drive_mounted = False
+    if (
+        old_cfg.proxy_url != saved.proxy_url
+        or old_cfg.session_name != saved.session_name
+        or old_cfg.folders.drive_root != saved.folders.drive_root
+    ):
         colab.invalidate_status_cache()
     hub.log("配置已保存。", level="success")
-    return {"config": saved.model_dump()}
+    masked_cfg, has_secret = _masked_config_payload(saved)
+    return {"config": masked_cfg, "has_rclone_client_secret": has_secret}
 
 
 @app.get("/api/status")
@@ -411,25 +583,27 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
 
 @app.post("/api/tools/install-rclone")
 async def install_rclone_tool() -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
+    async with _job_lock:
+        _ensure_not_busy()
+        cfg = load_config()
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        return await gdrive.install_rclone(cfg, job_id=job_id)
+        async def _work(job_id: str) -> dict[str, Any]:
+            return await gdrive.install_rclone(cfg, job_id=job_id)
 
-    summary = _launch_job("install", "自动下载官方 rclone 到 bin/", _work)
+        summary = _launch_job("install", "自动下载官方 rclone 到 bin/", _work)
     return {"ok": True, "job": summary}
 
 
 @app.post("/api/tools/install-colab")
 async def install_colab_tool() -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
+    async with _job_lock:
+        _ensure_not_busy()
+        cfg = load_config()
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        return await colab.install_colab_cli(cfg, job_id=job_id)
+        async def _work(job_id: str) -> dict[str, Any]:
+            return await colab.install_colab_cli(cfg, job_id=job_id)
 
-    summary = _launch_job("install", "自动安装 google-colab-cli", _work)
+        summary = _launch_job("install", "自动安装 google-colab-cli", _work)
     return {"ok": True, "job": summary}
 
 
@@ -444,6 +618,12 @@ async def drive_auth() -> dict[str, Any]:
 
 @app.post("/api/auth/login")
 async def auth_login() -> dict[str, Any]:
+    async with _job_lock:
+        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
+            raise HTTPException(
+                status_code=409,
+                detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再登录/切号。",
+            )
     cfg = load_config()
     try:
         return await colab.start_oauth_login(cfg)
@@ -456,8 +636,26 @@ async def auth_submit(req: AuthSubmitRequest) -> dict[str, Any]:
     return await colab.submit_auth_input(req.value)
 
 
+@app.post("/api/auth/cancel")
+async def cancel_auth() -> dict[str, Any]:
+    pending = colab.pending_auth or gdrive.pending_auth
+    if pending and pending.get("kind") == "drive":
+        return await cancel_job()
+    k1, k2 = await asyncio.gather(
+        colab.cancel_auth(),
+        gdrive.cancel_auth(),
+    )
+    return {"ok": True, "killed": bool(k1 or k2)}
+
+
 @app.post("/api/auth/logout")
 async def auth_logout() -> dict[str, Any]:
+    async with _job_lock:
+        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
+            raise HTTPException(
+                status_code=409,
+                detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再退出账号。",
+            )
     cfg = load_config()
     try:
         msg = await colab.logout(cfg)
@@ -468,49 +666,109 @@ async def auth_logout() -> dict[str, Any]:
 
 @app.post("/api/session/start")
 async def session_start(req: SessionStartRequest) -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
+    async with _job_lock:
+        _ensure_not_busy()
+        cfg = load_config()
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        await colab.start_session(cfg, gpu_type=req.gpu_type, high_mem=req.high_mem, job_id=job_id)
-        if req.mount_drive and not hub.is_cancelled(job_id):
-            await colab.mount_drive(cfg, job_id=job_id)
-        return {"mounted": colab.drive_mounted}
+        async def _work(job_id: str) -> dict[str, Any]:
+            await colab.start_session(cfg, gpu_type=req.gpu_type, high_mem=req.high_mem, job_id=job_id)
+            if req.mount_drive and not hub.is_cancelled(job_id):
+                await colab.mount_drive(cfg, job_id=job_id)
+            return {"mounted": colab.drive_mounted}
 
-    summary = _launch_job("session", f"启动 Colab ({req.gpu_type or cfg.gpu_type}) 并挂载云盘", _work)
+        summary = _launch_job("session", f"启动 Colab ({req.gpu_type or cfg.gpu_type}) 并挂载云盘", _work)
     return {"ok": True, "job": summary}
 
 
 @app.post("/api/session/mount")
 async def session_mount() -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
+    async with _job_lock:
+        _ensure_not_busy()
+        cfg = load_config()
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        return await colab.mount_drive(cfg, job_id=job_id)
+        async def _work(job_id: str) -> dict[str, Any]:
+            return await colab.mount_drive(cfg, job_id=job_id)
 
-    summary = _launch_job("mount", "挂载 Google Drive", _work)
+        summary = _launch_job("mount", "挂载 Google Drive", _work)
     return {"ok": True, "job": summary}
 
 
 @app.post("/api/session/stop")
 async def session_stop(stop_all: bool = False) -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
+    global _session_stop_in_progress
+    async with _job_lock:
+        _ensure_not_busy()
+        _session_stop_in_progress = True
+        cfg = load_config()
     try:
         msg = await colab.stop_session(cfg, stop_all=stop_all)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        async with _job_lock:
+            _session_stop_in_progress = False
     return {"ok": True, "message": msg}
 
 
 @app.post("/api/jobs/cancel")
 async def cancel_job() -> dict[str, Any]:
-    cfg = load_config()
-    cancelled = hub.cancel_active_job("用户手动终止")
-    k1 = await colab.cancel_active(cfg)
-    k2 = await gdrive.cancel_active()
-    return {"ok": True, "killed": cancelled or k1 or k2}
+    global _cancel_in_progress, _cancel_done_event
+    wait_event: Optional[asyncio.Event] = None
+    job_id: Optional[str] = None
+    exec_session: Optional[str] = None
+    old_task: Optional[asyncio.Task[Any]] = None
+    async with _job_lock:
+        if _cancel_in_progress and _cancel_done_event is not None:
+            wait_event = _cancel_done_event
+        else:
+            _cancel_in_progress = True
+            _cancel_done_event = asyncio.Event()
+            cfg = load_config()
+            exec_session = colab._active_exec_session
+            job_id, old_task = hub.begin_cancel_active_job()
+
+    if wait_event is not None:
+        try:
+            await asyncio.wait_for(wait_event.wait(), timeout=25.0)
+        except asyncio.TimeoutError:
+            pass
+        return {"ok": True, "killed": True}
+
+    killed = bool(job_id) or (old_task is not None and not old_task.done())
+    try:
+        async def _do_cleanup() -> bool:
+            colab_cancel_coro = (
+                colab.cancel_active(cfg, exec_session=exec_session)
+                if _supports_kwarg(colab.cancel_active, "exec_session")
+                else colab.cancel_active(cfg)
+            )
+            k1, k2 = await asyncio.gather(
+                colab_cancel_coro,
+                gdrive.cancel_active(),
+                return_exceptions=True,
+            )
+            did_kill = (k1 is True) or (k2 is True)
+            if old_task is not None and not old_task.done():
+                try:
+                    await old_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            return did_kill
+
+        try:
+            did_kill = await asyncio.wait_for(_do_cleanup(), timeout=25.0)
+            killed = killed or did_kill
+        except asyncio.TimeoutError:
+            hub.log("取消任务等待清理超时（25s），强制释放任务锁。", level="warn", job_id=job_id)
+    finally:
+        async with _job_lock:
+            if job_id:
+                hub.finish_job(job_id, status="cancelled", error="用户手动终止")
+            _cancel_in_progress = False
+            if _cancel_done_event is not None:
+                _cancel_done_event.set()
+                _cancel_done_event = None
+    return {"ok": True, "killed": killed}
 
 
 @app.get("/api/drive/batches")
@@ -541,6 +799,12 @@ def _validate_single_folder_name(raw_name: str, label: str = "文件夹名") -> 
     return clean
 
 
+def _shield_cancel_scope():
+    if anyio is not None:
+        return anyio.CancelScope(shield=True)
+    return nullcontext()
+
+
 def _cleanup_tmp_items(items: list[dict[str, str]]) -> None:
     for item in items:
         try:
@@ -549,179 +813,547 @@ def _cleanup_tmp_items(items: list[dict[str, str]]) -> None:
             pass
 
 
-def _extract_model_zip_sync(zip_path: Path, tmp_dir: Path) -> list[dict[str, str]]:
-    extracted: list[dict[str, str]] = []
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        candidates = []
-        for info in zf.infolist():
-            if info.is_dir():
+async def _wait_task_handle_release(task: asyncio.Future[Any], timeout: float) -> Any:
+    """Waits up to timeout for a background thread task to finish and release OS file handles."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    cur = asyncio.current_task()
+    with _shield_cancel_scope():
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or task.done():
+                break
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.CancelledError:
+                if cur is not None and hasattr(cur, "uncancel") and cur.cancelling() > 0:
+                    cur.uncancel()
                 continue
-            member_path = info.filename.replace("\\", "/")
-            parts = [p for p in member_path.split("/") if p and p != "."]
-            if not parts or any(p == ".." or p.startswith((".", "__MACOSX")) for p in parts):
-                continue
-            orig_name = Path(parts[-1]).name
-            ext = Path(orig_name).suffix.lower()
-            if ext in (".pth", ".index"):
-                candidates.append((info, orig_name, ext))
+            except Exception:
+                return None
+    if task.done() and not task.cancelled():
+        try:
+            return task.result()
+        except Exception:
+            return None
+    return None
 
-        non_d_pths = [c for c in candidates if c[2] == ".pth" and not c[1].startswith(("D_", "f0D"))]
-        for info, orig_name, ext in candidates:
-            if ext == ".pth" and non_d_pths and orig_name.startswith(("D_", "f0D")):
-                continue
-            local_tmp = tmp_dir / f"{uuid.uuid4().hex}{ext}"
-            with zf.open(info) as src_fp, local_tmp.open("wb") as out_fp:
-                shutil.copyfileobj(src_fp, out_fp)
-            extracted.append({"local_path": str(local_tmp), "original_name": orig_name})
+
+async def _await_thread_cancel_safe(
+    func: Callable[..., Any],
+    *args: Any,
+    cancel_event: Optional[threading.Event] = None,
+    on_cancel_result: Optional[Callable[[Any], None]] = None,
+    timeout: float = 5.0,
+) -> Any:
+    """Runs blocking staging work in a worker thread and signals cooperative cancel before waiting."""
+    if cancel_event is not None and _supports_kwarg(func, "cancel_event"):
+        task = asyncio.ensure_future(asyncio.to_thread(func, *args, cancel_event=cancel_event))
+    else:
+        task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as cancel_exc:
+        if cancel_event is not None:
+            cancel_event.set()
+        res = await _wait_task_handle_release(task, timeout)
+        if not task.done():
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        if res is not None and on_cancel_result is not None:
+            try:
+                on_cancel_result(res)
+            except Exception:
+                pass
+        raise cancel_exc
+
+
+async def _await_staging_with_disconnect(
+    request: Request,
+    staging_task: asyncio.Task[Any],
+    cancel_event: threading.Event,
+    disconnect_event: threading.Event,
+) -> Any:
+    """Monitors client TCP disconnect during staging so browser refresh/close aborts worker threads promptly."""
+
+    async def _watch_disconnect() -> None:
+        while not staging_task.done():
+            try:
+                if await request.is_disconnected():
+                    disconnect_event.set()
+                    cancel_event.set()
+                    if not staging_task.done():
+                        staging_task.cancel()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        res = await staging_task
+        if disconnect_event.is_set() or await request.is_disconnected():
+            disconnect_event.set()
+            cancel_event.set()
+            raise asyncio.CancelledError()
+        return res
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
+async def _handle_staging_cancel(
+    job_id: str,
+    staging_task: asyncio.Task[Any],
+    saved_items: list[dict[str, str]],
+    cancel_event: threading.Event,
+    disconnect_event: threading.Event,
+    cancel_detail: str,
+) -> None:
+    """Completes handle-release wait and temp cleanup on cancel/disconnect, raising HTTP 409 only when HTTP should terminate."""
+    cancel_event.set()
+    if not staging_task.done():
+        staging_task.cancel()
+    cancelled_by_job_api = hub.is_cancelling(job_id) or hub.is_cancelled(job_id)
+    with _shield_cancel_scope():
+        try:
+            await _wait_task_handle_release(staging_task, timeout=5.0)
+        finally:
+            _cleanup_tmp_items(saved_items)
+            async with _job_lock:
+                if not hub.is_cancelling(job_id):
+                    err_msg = "客户端断开连接" if disconnect_event.is_set() else "用户手动终止"
+                    hub.finish_job(job_id, status="cancelled", error=err_msg)
+    if cancelled_by_job_api or disconnect_event.is_set():
+        raise HTTPException(status_code=409, detail=cancel_detail)
+
+
+def _sanitize_model_prefix_part(part: str) -> str:
+    cleaned = WIN_ILLEGAL_CHARS_RE.sub("_", part).strip(" .")
+    return cleaned or "dir"
+
+
+def _extract_model_zip_sync(
+    zip_path: Path,
+    tmp_dir: Path,
+    used_names: Optional[set[str]] = None,
+    source_prefix: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> list[dict[str, str]]:
+    extracted: list[dict[str, str]] = []
+    names_seen = used_names if used_names is not None else set()
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            candidates: list[tuple[zipfile.ZipInfo, list[str], str, str]] = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                member_path = info.filename.replace("\\", "/")
+                parts = [p for p in member_path.split("/") if p and p != "."]
+                if not parts or any(p == ".." or p.startswith((".", "__MACOSX")) for p in parts):
+                    continue
+                orig_name = Path(parts[-1]).name
+                ext = Path(orig_name).suffix.lower()
+                if ext in (".pth", ".index"):
+                    candidates.append((info, parts[:-1], orig_name, ext))
+
+            non_d_pths = [c for c in candidates if c[3] == ".pth" and not c[2].startswith(("D_", "f0D"))]
+            kept = [
+                c for c in candidates
+                if not (c[3] == ".pth" and non_d_pths and c[2].startswith(("D_", "f0D")))
+            ]
+            counts = Counter(c[2].lower() for c in kept)
+            colliding_names = {name for name, cnt in counts.items() if cnt > 1}
+            colliding_dirs = {
+                tuple(c[1]) for c in kept if c[1] and c[2].lower() in colliding_names
+            }
+
+            for info, parent_parts, orig_name, ext in kept:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("upload staging cancelled")
+                parent_prefix = "_".join(_sanitize_model_prefix_part(p) for p in parent_parts) if parent_parts else ""
+                fallback = _sanitize_model_prefix_part(source_prefix) if source_prefix else ""
+                prefix = parent_prefix or fallback
+                force_prefix = orig_name.lower() in colliding_names or tuple(parent_parts) in colliding_dirs
+                target_name = f"{prefix}__{orig_name}" if (force_prefix and prefix) else orig_name
+                if target_name.lower() in names_seen and prefix and not (force_prefix and prefix):
+                    target_name = f"{prefix}__{orig_name}"
+                if target_name.lower() in names_seen:
+                    p_obj = Path(target_name)
+                    idx = 2
+                    while True:
+                        cand = f"{p_obj.stem}_{idx}{p_obj.suffix}"
+                        if cand.lower() not in names_seen:
+                            target_name = cand
+                            break
+                        idx += 1
+                names_seen.add(target_name.lower())
+
+                local_tmp = tmp_dir / f"{uuid.uuid4().hex}{ext}"
+                try:
+                    with zf.open(info) as src_fp, local_tmp.open("wb") as out_fp:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("upload staging cancelled")
+                            chunk = src_fp.read(524288)
+                            if not chunk:
+                                break
+                            out_fp.write(chunk)
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("upload staging cancelled")
+                except Exception:
+                    local_tmp.unlink(missing_ok=True)
+                    raise
+                extracted.append({"local_path": str(local_tmp), "original_name": target_name})
+    except Exception:
+        _cleanup_tmp_items(extracted)
+        raise
     return extracted
 
 
 @app.post("/api/drive/upload")
 async def upload_to_batch(
+    request: Request,
     batch_name: str = Form(...),
     files: list[UploadFile] = File(...),
 ) -> dict[str, Any]:
-    if _upload_staging_lock.locked():
-        raise HTTPException(status_code=409, detail="已有文件正在暂存准备上传，请稍候。")
-    async with _upload_staging_lock:
+    async with _job_lock:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(batch_name, "批次文件夹名")
         if not files:
             raise HTTPException(status_code=400, detail="请至少选择一首歌曲")
 
+        file_specs: list[tuple[UploadFile, str, str]] = []
+        for f in files:
+            orig_name = Path(f.filename or f"song_{uuid.uuid4().hex[:6]}.wav").name
+            if not orig_name or orig_name in (".", ".."):
+                raise HTTPException(status_code=400, detail="上传文件名无效")
+            ext = Path(orig_name).suffix.lower()
+            if ext not in AUDIO_EXTS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"不支持的音视频文件格式：{orig_name}",
+                )
+            file_specs.append((f, orig_name, ext))
+
         cfg = load_config()
         cfg.last_batch = clean_batch
         save_config(cfg)
 
-        UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
-        saved_items: list[dict[str, str]] = []
-        try:
-            for f in files:
-                orig_name = Path(f.filename or f"song_{uuid.uuid4().hex[:6]}.wav").name
-                if not orig_name or orig_name in (".", ".."):
-                    raise HTTPException(status_code=400, detail="上传文件名无效")
-                ext = Path(orig_name).suffix.lower()
-                if ext not in AUDIO_EXTS:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"不支持的音视频文件格式：{orig_name}",
-                    )
-                local_tmp = UPLOAD_TMP_DIR / f"{uuid.uuid4().hex}{ext}"
-                await asyncio.to_thread(_copy_upload_sync, f.file, local_tmp)
-                saved_items.append({"local_path": str(local_tmp), "original_name": orig_name})
-        except Exception:
-            _cleanup_tmp_items(saved_items)
-            raise
-
-        async def _work(job_id: str) -> dict[str, Any]:
-            return await gdrive.upload_files(cfg, clean_batch, saved_items, job_id=job_id)
-
-        summary = _launch_job(
+        job = hub.create_job(
             "upload",
-            f"Google Drive 直传 {len(saved_items)} 首到 music/{clean_batch}",
+            f"Google Drive 直传 {len(file_specs)} 首到 music/{clean_batch}",
+        )
+        saved_items: list[dict[str, str]] = []
+        cancel_event = threading.Event()
+
+        async def _stage_files() -> None:
+            try:
+                UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+                for f_obj, orig_name, ext in file_specs:
+                    if cancel_event.is_set() or hub.is_cancelled(job.id):
+                        raise asyncio.CancelledError()
+                    local_tmp = UPLOAD_TMP_DIR / f"{uuid.uuid4().hex}{ext}"
+                    saved_items.append({"local_path": str(local_tmp), "original_name": orig_name})
+                    await _await_thread_cancel_safe(
+                        _copy_upload_sync,
+                        f_obj.file,
+                        local_tmp,
+                        cancel_event=cancel_event,
+                    )
+                    if cancel_event.is_set() or hub.is_cancelled(job.id):
+                        raise asyncio.CancelledError()
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+
+        staging_task = asyncio.create_task(_stage_files())
+        hub.attach_task(job.id, staging_task)
+
+    disconnect_event = threading.Event()
+    try:
+        await _await_staging_with_disconnect(request, staging_task, cancel_event, disconnect_event)
+    except asyncio.CancelledError as cancel_exc:
+        await _handle_staging_cancel(
+            job.id, staging_task, saved_items, cancel_event, disconnect_event, "上传任务已取消"
+        )
+        raise cancel_exc
+    except HTTPException as exc:
+        _cleanup_tmp_items(saved_items)
+        async with _job_lock:
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="failed", error=str(exc.detail))
+        raise
+    except Exception as exc:
+        _cleanup_tmp_items(saved_items)
+        async with _job_lock:
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="failed", error=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    async def _work(job_id: str) -> dict[str, Any]:
+        return await gdrive.upload_files(cfg, clean_batch, saved_items, job_id=job_id)
+
+    async with _job_lock:
+        if hub.is_cancelling(job.id) or hub.is_cancelled(job.id) or job.status != "running":
+            _cleanup_tmp_items(saved_items)
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="cancelled", error="用户手动终止")
+            raise HTTPException(status_code=409, detail="上传任务已取消")
+        summary = _attach_job_runner(
+            job,
             _work,
             cleanup=lambda: _cleanup_tmp_items(saved_items),
         )
-        return {"ok": True, "job": summary}
+    return {"ok": True, "job": summary}
 
 
 @app.post("/api/drive/upload-model")
 async def upload_model_to_drive(
+    request: Request,
     folder_name: str = Form(""),
     files: list[UploadFile] = File(...),
 ) -> dict[str, Any]:
-    if _upload_staging_lock.locked():
-        raise HTTPException(status_code=409, detail="已有文件正在暂存准备上传，请稍候。")
-    async with _upload_staging_lock:
+    async with _job_lock:
         _ensure_not_busy()
         if not files:
             raise HTTPException(status_code=400, detail="请至少选择一个 .pth、.index 或 .zip 模型文件")
 
-        UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
-        saved_items: list[dict[str, str]] = []
-        try:
-            for f in files:
-                orig_name = Path(f.filename or "").name
-                ext = Path(orig_name).suffix.lower()
-                if ext not in (".pth", ".index", ".zip"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"不支持的模型文件格式：{orig_name or '未知'}（仅支持 .pth / .index / .zip）",
-                    )
-                local_tmp = UPLOAD_TMP_DIR / f"{uuid.uuid4().hex}{ext}"
-                await asyncio.to_thread(_copy_upload_sync, f.file, local_tmp)
-                if ext == ".zip":
-                    try:
-                        extracted = await asyncio.to_thread(_extract_model_zip_sync, local_tmp, UPLOAD_TMP_DIR)
-                    except zipfile.BadZipFile:
-                        raise HTTPException(status_code=400, detail=f"压缩包损坏或格式无效：{orig_name}")
-                    finally:
-                        local_tmp.unlink(missing_ok=True)
-                    if not extracted:
-                        raise HTTPException(status_code=400, detail=f"压缩包 {orig_name} 中未找到 .pth 或 .index 文件")
-                    saved_items.extend(extracted)
-                else:
-                    saved_items.append({"local_path": str(local_tmp), "original_name": orig_name})
-
-            raw_folder = folder_name.strip()
-            if not raw_folder:
-                first_pth = next(
-                    (it["original_name"] for it in saved_items if it["original_name"].lower().endswith(".pth")),
-                    saved_items[0]["original_name"],
+        file_specs: list[tuple[UploadFile, str, str]] = []
+        for f in files:
+            orig_name = Path(f.filename or "").name
+            ext = Path(orig_name).suffix.lower()
+            if ext not in (".pth", ".index", ".zip"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"不支持的模型文件格式：{orig_name or '未知'}（仅支持 .pth / .index / .zip）",
                 )
-                stem = Path(first_pth).stem
-                raw_folder = EPOCH_RE.sub("", stem).strip("_- ") or stem
-            clean_folder = _validate_single_folder_name(_sanitize_local_subfolder(raw_folder), "模型文件夹名")
-        except Exception:
-            _cleanup_tmp_items(saved_items)
-            raise
+            file_specs.append((f, orig_name, ext))
+
+        raw_folder_input = folder_name.strip()
+        if raw_folder_input:
+            _validate_single_folder_name(_sanitize_local_subfolder(raw_folder_input), "模型文件夹名")
 
         cfg = load_config()
         backup_dir = cfg.folders.applio_backup_dir.strip("/")
+        initial_title = (
+            f"暂存并直传模型到 {backup_dir}/{raw_folder_input}"
+            if raw_folder_input
+            else f"暂存并直传模型到 {backup_dir}"
+        )
+        job = hub.create_job("upload_model", initial_title)
+        saved_items: list[dict[str, str]] = []
+        used_model_names: set[str] = set()
+        cancel_event = threading.Event()
 
-        async def _work(job_id: str) -> dict[str, Any]:
-            return await gdrive.upload_model_files(cfg, clean_folder, saved_items, job_id=job_id)
+        async def _stage_models() -> str:
+            try:
+                UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+                for f_obj, orig_name, ext in file_specs:
+                    if cancel_event.is_set() or hub.is_cancelled(job.id):
+                        raise asyncio.CancelledError()
+                    local_tmp = UPLOAD_TMP_DIR / f"{uuid.uuid4().hex}{ext}"
+                    if ext == ".zip":
+                        try:
+                            await _await_thread_cancel_safe(
+                                _copy_upload_sync,
+                                f_obj.file,
+                                local_tmp,
+                                cancel_event=cancel_event,
+                            )
+                            if cancel_event.is_set() or hub.is_cancelled(job.id):
+                                raise asyncio.CancelledError()
+                            try:
+                                extracted = await _await_thread_cancel_safe(
+                                    _extract_model_zip_sync,
+                                    local_tmp,
+                                    UPLOAD_TMP_DIR,
+                                    used_model_names,
+                                    Path(orig_name).stem,
+                                    cancel_event=cancel_event,
+                                    on_cancel_result=_cleanup_tmp_items,
+                                )
+                            except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+                                if cancel_event.is_set() or hub.is_cancelled(job.id):
+                                    raise asyncio.CancelledError()
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"压缩包损坏、加密或格式无效（{orig_name}）：{exc}",
+                                )
+                        finally:
+                            try:
+                                local_tmp.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        if not extracted:
+                            raise HTTPException(status_code=400, detail=f"压缩包 {orig_name} 中未找到 .pth 或 .index 文件")
+                        saved_items.extend(extracted)
+                    else:
+                        target_name = orig_name
+                        if target_name.lower() in used_model_names:
+                            p_obj = Path(orig_name)
+                            idx = 2
+                            while True:
+                                cand = f"{p_obj.stem}_{idx}{p_obj.suffix}"
+                                if cand.lower() not in used_model_names:
+                                    target_name = cand
+                                    break
+                                idx += 1
+                        used_model_names.add(target_name.lower())
+                        saved_items.append({"local_path": str(local_tmp), "original_name": target_name})
+                        await _await_thread_cancel_safe(
+                            _copy_upload_sync,
+                            f_obj.file,
+                            local_tmp,
+                            cancel_event=cancel_event,
+                        )
+                    if cancel_event.is_set() or hub.is_cancelled(job.id):
+                        raise asyncio.CancelledError()
 
-        summary = _launch_job(
-            "upload_model",
-            f"直传模型到 {backup_dir}/{clean_folder}（{len(saved_items)} 个文件）",
+                raw_folder = raw_folder_input
+                if not raw_folder:
+                    first_pth = next(
+                        (it["original_name"] for it in saved_items if it["original_name"].lower().endswith(".pth")),
+                        saved_items[0]["original_name"],
+                    )
+                    stem = Path(first_pth).stem
+                    raw_folder = EPOCH_RE.sub("", stem).strip("_- ") or stem
+                return _validate_single_folder_name(_sanitize_local_subfolder(raw_folder), "模型文件夹名")
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+
+        staging_task = asyncio.create_task(_stage_models())
+        hub.attach_task(job.id, staging_task)
+
+    disconnect_event = threading.Event()
+    try:
+        clean_folder = await _await_staging_with_disconnect(
+            request, staging_task, cancel_event, disconnect_event
+        )
+    except asyncio.CancelledError as cancel_exc:
+        await _handle_staging_cancel(
+            job.id, staging_task, saved_items, cancel_event, disconnect_event, "上传模型任务已取消"
+        )
+        raise cancel_exc
+    except HTTPException as exc:
+        _cleanup_tmp_items(saved_items)
+        async with _job_lock:
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="failed", error=str(exc.detail))
+        raise
+    except Exception as exc:
+        _cleanup_tmp_items(saved_items)
+        async with _job_lock:
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="failed", error=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    async def _work(job_id: str) -> dict[str, Any]:
+        return await gdrive.upload_model_files(cfg, clean_folder, saved_items, job_id=job_id)
+
+    async with _job_lock:
+        if hub.is_cancelling(job.id) or hub.is_cancelled(job.id) or job.status != "running":
+            _cleanup_tmp_items(saved_items)
+            if not hub.is_cancelling(job.id):
+                hub.finish_job(job.id, status="cancelled", error="用户手动终止")
+            raise HTTPException(status_code=409, detail="上传模型任务已取消")
+        job.title = f"直传模型到 {backup_dir}/{clean_folder}（{len(saved_items)} 个文件）"
+        hub.emit_event("job", job.to_summary())
+        summary = _attach_job_runner(
+            job,
             _work,
             cleanup=lambda: _cleanup_tmp_items(saved_items),
         )
-        return {"ok": True, "job": summary, "folder_name": clean_folder}
+    return {"ok": True, "job": summary, "folder_name": clean_folder}
+
+
+async def _verify_remote_and_auto_stop(
+    cfg: AppConfig,
+    remote_dir: str,
+    written_files: list[dict[str, Any]],
+    *,
+    auto_stop: bool,
+    stop_log_msg: str,
+    job_id: str,
+    verify_without_stop: bool = False,
+) -> None:
+    has_written = bool(written_files)
+    remote_name = cfg.rclone_remote or "gdrive"
+    can_verify = gdrive.is_installed() and gdrive._has_remote(remote_name)
+
+    if not auto_stop:
+        if verify_without_stop and has_written and can_verify and not hub.is_cancelled(job_id):
+            await gdrive.wait_for_remote_files(
+                cfg, remote_dir, written_files, timeout=15.0, interval=2.0, job_id=job_id
+            )
+        return
+
+    if hub.is_cancelled(job_id):
+        return
+
+    if has_written:
+        if not can_verify:
+            hub.log(
+                "本地 rclone 未安装或未授权 Google Drive，无法核验新写入文件是否已在云盘服务端落盘；为防 FUSE 缓存未同步丢歌，已保留 Colab 运行时，请确认云盘后手动释放 GPU。",
+                level="warn",
+                job_id=job_id,
+            )
+            return
+        verified = await gdrive.wait_for_remote_files(cfg, remote_dir, written_files, job_id=job_id)
+        if not verified:
+            if not hub.is_cancelled(job_id):
+                hub.log(
+                    "等待 Google Drive 服务端落盘核验超时（文件可能仍在 FUSE 后台同步）；为防丢歌已保留 Colab 运行时，请确认云盘文件齐备后手动释放 GPU。",
+                    level="warn",
+                    job_id=job_id,
+                )
+            return
+
+    if not hub.is_cancelled(job_id):
+        hub.log(stop_log_msg, job_id=job_id)
+        await colab.stop_session(cfg)
 
 
 @app.post("/api/uvr/run")
 async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
-    _ensure_not_busy()
-    clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
+    async with _job_lock:
+        _ensure_not_busy()
+        clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
 
-    cfg = load_config()
-    cfg.last_batch = clean_batch
-    save_config(cfg)
-    auto_stop = cfg.auto_stop_after_uvr if req.auto_stop is None else req.auto_stop
+        cfg = load_config()
+        cfg.last_batch = clean_batch
+        save_config(cfg)
+        auto_stop = cfg.auto_stop_after_uvr if req.auto_stop is None else req.auto_stop
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-        res = await colab.exec_json_script(
-            cfg,
-            COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
-            {
-                "folders": cfg.folders.model_dump(),
-                "uvr": cfg.uvr.model_dump(),
-                "batch_name": clean_batch,
-                "overwrite": req.overwrite,
-                "stages": req.stages,
-            },
-            job_id=job_id,
-            stream_logs=True,
-        )
-        if auto_stop and not hub.is_cancelled(job_id):
-            hub.log("分离完成，按设置自动释放 Colab GPU 运行时...", job_id=job_id)
-            await colab.stop_session(cfg)
-        return res
+        async def _work(job_id: str) -> dict[str, Any]:
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "uvr": cfg.uvr.model_dump(),
+                    "batch_name": clean_batch,
+                    "overwrite": req.overwrite,
+                    "stages": req.stages,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
+            await _verify_remote_and_auto_stop(
+                cfg,
+                "",
+                written_files,
+                auto_stop=auto_stop,
+                stop_log_msg="分离完成，云盘落盘核验通过，按设置自动释放 Colab GPU 运行时...",
+                job_id=job_id,
+            )
+            return res
 
-    summary = _launch_job("uvr", f"三段 UVR 分离：{clean_batch}", _work)
+        summary = _launch_job("uvr", f"三段 UVR 分离：{clean_batch}", _work)
     return {"ok": True, "job": summary}
 
 
@@ -770,114 +1402,123 @@ async def inspect_hf_models(req: HFInspectRequest) -> dict[str, Any]:
 
 @app.post("/api/applio/import-hf")
 async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
-    _ensure_not_busy()
-    try:
-        ref = parse_hf_url(req.repo_url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    async with _job_lock:
+        _ensure_not_busy()
+        try:
+            ref = parse_hf_url(req.repo_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
-    clean_folder = _validate_single_folder_name(req.folder_name, "模型文件夹名")
-    clean_files = [str(f).strip("/") for f in req.files if str(f).strip("/")]
-    if not clean_files:
-        raise HTTPException(status_code=400, detail="请至少选择一个要下载的 .pth / .index / .zip 文件")
-    for rel in clean_files:
-        if ".." in rel or rel.startswith("/") or "\\" in rel:
-            raise HTTPException(status_code=400, detail=f"非法仓库文件路径：{rel}")
-        if Path(rel).suffix.lower() not in (".pth", ".index", ".zip"):
-            raise HTTPException(status_code=400, detail=f"仅支持下载 .pth / .index / .zip 文件：{rel}")
+        clean_folder = _validate_single_folder_name(req.folder_name, "模型文件夹名")
+        clean_files = [str(f).strip("/") for f in req.files if str(f).strip("/")]
+        if not clean_files:
+            raise HTTPException(status_code=400, detail="请至少选择一个要下载的 .pth / .index / .zip 文件")
+        for rel in clean_files:
+            if ".." in rel or rel.startswith("/") or "\\" in rel:
+                raise HTTPException(status_code=400, detail=f"非法仓库文件路径：{rel}")
+            if Path(rel).suffix.lower() not in (".pth", ".index", ".zip"):
+                raise HTTPException(status_code=400, detail=f"仅支持下载 .pth / .index / .zip 文件：{rel}")
 
-    cfg = load_config()
-    cfg.hf_model_repo = req.repo_url.strip()
-    save_config(cfg)
-    revision = (req.revision or ref.revision or "main").strip()
-    backup_dir = cfg.folders.applio_backup_dir.strip("/")
+        cfg = load_config()
+        cfg.hf_model_repo = req.repo_url.strip()
+        save_config(cfg)
+        revision = (req.revision or ref.revision or "main").strip()
+        backup_dir = cfg.folders.applio_backup_dir.strip("/")
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        await colab.ensure_ready(cfg, need_gpu=False, job_id=job_id)
-        res = await colab.exec_json_script(
-            cfg,
-            COLAB_SCRIPTS_DIR / "hf_download.py",
-            {
-                "repo_id": ref.repo_id,
-                "revision": revision,
-                "folder_name": clean_folder,
-                "files": clean_files,
-                "folders": cfg.folders.model_dump(),
-                "extract_zips": req.extract_zips,
-                "overwrite": req.overwrite,
-            },
-            job_id=job_id,
-            stream_logs=True,
+        async def _work(job_id: str) -> dict[str, Any]:
+            await colab.ensure_ready(cfg, need_gpu=False, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "hf_download.py",
+                {
+                    "repo_id": ref.repo_id,
+                    "revision": revision,
+                    "folder_name": clean_folder,
+                    "files": clean_files,
+                    "folders": cfg.folders.model_dump(),
+                    "extract_zips": req.extract_zips,
+                    "overwrite": req.overwrite,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            gdrive.invalidate_cache()
+            written_files = res.get("written_files") or [
+                {"rel_path": str(name), "size": None} for name in (res.get("saved_files") or [])
+            ]
+            remote_dir = f"{backup_dir}/{clean_folder}"
+            await _verify_remote_and_auto_stop(
+                cfg,
+                remote_dir,
+                written_files,
+                auto_stop=req.auto_stop,
+                stop_log_msg="模型拉取完成，云盘落盘核验通过，按设置释放 Colab 运行时...",
+                job_id=job_id,
+                verify_without_stop=True,
+            )
+            gdrive.invalidate_cache()
+            return res
+
+        summary = _launch_job(
+            "hf_import",
+            f"Colab 拉取 HF 模型到 {backup_dir}/{clean_folder}",
+            _work,
         )
-        gdrive.invalidate_cache()
-        if gdrive.is_installed() and gdrive._has_remote(cfg.rclone_remote or "gdrive"):
-            for _attempt in range(3):
-                if hub.is_cancelled(job_id):
-                    break
-                try:
-                    scanned = await gdrive.list_applio_models(cfg, force=True)
-                    if any(m.get("folder") == clean_folder for m in scanned.get("models") or []):
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(1.5)
-        if req.auto_stop and not hub.is_cancelled(job_id):
-            hub.log("模型拉取完成，按设置释放 Colab 运行时...", job_id=job_id)
-            await colab.stop_session(cfg)
-        return res
-
-    summary = _launch_job(
-        "hf_import",
-        f"Colab 拉取 HF 模型到 {backup_dir}/{clean_folder}",
-        _work,
-    )
     return {"ok": True, "job": summary}
 
 
 @app.post("/api/applio/run")
 async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
-    _ensure_not_busy()
-    clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
+    async with _job_lock:
+        _ensure_not_busy()
+        clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
 
-    enabled_groups = [g for g in req.groups if g.enabled]
-    if not enabled_groups:
-        raise HTTPException(status_code=400, detail="请至少启用男声或女声中的一个批次")
-    for g in enabled_groups:
-        if not g.pth_path:
-            label = "女声" if g.group == "female" else "男声"
-            raise HTTPException(status_code=400, detail=f"请先为【{label}批】选择 AI 翻唱模型")
+        enabled_groups = [g for g in req.groups if g.enabled]
+        if not enabled_groups:
+            raise HTTPException(status_code=400, detail="请至少启用男声或女声中的一个批次")
+        for g in enabled_groups:
+            if not g.pth_path:
+                label = "女声" if g.group == "female" else "男声"
+                raise HTTPException(status_code=400, detail=f"请先为【{label}批】选择 AI 翻唱模型")
 
-    cfg = load_config()
-    cfg.last_batch = clean_batch
-    for g in enabled_groups:
-        if g.group == "female" and g.pth_path:
-            cfg.last_female_model = g.pth_path
-        elif g.group == "male" and g.pth_path:
-            cfg.last_male_model = g.pth_path
-    save_config(cfg)
-    auto_stop = cfg.auto_stop_after_applio if req.auto_stop is None else req.auto_stop
+        cfg = load_config()
+        cfg.last_batch = clean_batch
+        for g in enabled_groups:
+            if g.group == "female" and g.pth_path:
+                cfg.last_female_model = g.pth_path
+            elif g.group == "male" and g.pth_path:
+                cfg.last_male_model = g.pth_path
+        save_config(cfg)
+        auto_stop = cfg.auto_stop_after_applio if req.auto_stop is None else req.auto_stop
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-        res = await colab.exec_json_script(
-            cfg,
-            COLAB_SCRIPTS_DIR / "run_applio_batch.py",
-            {
-                "folders": cfg.folders.model_dump(),
-                "batch_name": clean_batch,
-                "groups": [g.model_dump() for g in enabled_groups],
-                "overwrite": req.overwrite,
-                "append_model_name": req.append_model_name,
-            },
-            job_id=job_id,
-            stream_logs=True,
-        )
-        if auto_stop and not hub.is_cancelled(job_id):
-            hub.log("批量翻唱完成，按设置自动释放 Colab GPU 运行时...", job_id=job_id)
-            await colab.stop_session(cfg)
-        return res
+        async def _work(job_id: str) -> dict[str, Any]:
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_applio_batch.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "batch_name": clean_batch,
+                    "groups": [g.model_dump() for g in enabled_groups],
+                    "overwrite": req.overwrite,
+                    "append_model_name": req.append_model_name,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
+            remote_dir = f"{cfg.folders.output_dir.strip('/')}/{clean_batch}"
+            await _verify_remote_and_auto_stop(
+                cfg,
+                remote_dir,
+                written_files,
+                auto_stop=auto_stop,
+                stop_log_msg="批量翻唱完成，云盘落盘核验通过，按设置自动释放 Colab GPU 运行时...",
+                job_id=job_id,
+            )
+            return res
 
-    summary = _launch_job("applio", f"Applio 批量翻唱：{clean_batch}", _work)
+        summary = _launch_job("applio", f"Applio 批量翻唱：{clean_batch}", _work)
     return {"ok": True, "job": summary}
 
 
@@ -929,8 +1570,7 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
         try:
             out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=300.0)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await kill_proc_tree_async(proc, hub=hub)
             raise HTTPException(status_code=408, detail="等待选择文件夹超时，请重试。")
 
         if proc.returncode != 0:
@@ -950,27 +1590,33 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
 
 @app.post("/api/drive/download")
 async def download_outputs(req: DownloadBatchRequest) -> dict[str, Any]:
-    _ensure_not_busy()
-    cfg = load_config()
-    clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
+    async with _job_lock:
+        _ensure_not_busy()
+        cfg = load_config()
+        clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
 
-    base_dir_str = (req.target_dir or cfg.download_dir or str(DOWNLOADS_DIR)).strip()
-    if base_dir_str and base_dir_str != cfg.download_dir:
-        cfg.download_dir = base_dir_str
-        save_config(cfg)
+        base_dir_str = (req.target_dir or cfg.download_dir or str(DOWNLOADS_DIR)).strip()
+        try:
+            base_path = validate_local_target_dir(base_dir_str)
+            safe_sub = _sanitize_local_subfolder(clean_batch)
+            dest_root = validate_local_target_dir(
+                (base_path / safe_sub) if req.create_batch_subfolder else base_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
-    base_path = Path(base_dir_str)
-    safe_sub = _sanitize_local_subfolder(clean_batch)
-    dest_root = (base_path / safe_sub) if req.create_batch_subfolder else base_path
+        if base_dir_str and base_dir_str != cfg.download_dir:
+            cfg.download_dir = base_dir_str
+            save_config(cfg)
 
-    async def _work(job_id: str) -> dict[str, Any]:
-        res = await gdrive.download_outputs(cfg, clean_batch, dest_root, job_id=job_id)
-        hub.log(f"全部成品已下载到本地（{res['file_count']} 首）：{dest_root}", level="success", job_id=job_id)
-        if req.open_folder and os.name == "nt" and not hub.is_cancelled(job_id):
-            subprocess.Popen(["explorer", str(dest_root.resolve())])
-        return res
+        async def _work(job_id: str) -> dict[str, Any]:
+            res = await gdrive.download_outputs(cfg, clean_batch, dest_root, job_id=job_id)
+            hub.log(f"全部成品已下载到本地（{res['file_count']} 首）：{dest_root}", level="success", job_id=job_id)
+            if req.open_folder and os.name == "nt" and not hub.is_cancelled(job_id):
+                subprocess.Popen(["explorer", str(dest_root.resolve())])
+            return res
 
-    summary = _launch_job("download", f"Google Drive 高速直下成品：{clean_batch}", _work)
+        summary = _launch_job("download", f"Google Drive 高速直下成品：{clean_batch}", _work)
     return {"ok": True, "job": summary, "dest_dir": str(dest_root)}
 
 
