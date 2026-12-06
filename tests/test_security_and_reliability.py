@@ -730,10 +730,12 @@ def _load_uvr_worker_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             self.model_filename = model_filename
 
         def separate(self, input_audio_path: str) -> list[str]:
+            import re
+
             p = Path(input_audio_path)
             sep_records.append(p.name)
-            # Simulate audio-separator rejecting >255B component or producing real model suffixes
-            stem = p.stem
+            # Simulate audio-separator==0.47.0 sanitize_filename + >255B component rejection
+            stem = re.sub(r"_+", "_", p.stem).strip("_. ")
             model_tag = Path(self.model_filename).stem
             if "karaoke" in self.model_filename:
                 stems = [f"{stem}_(Vocals)_{model_tag}.{self.output_format}", f"{stem}_(Backing)_{model_tag}.{self.output_format}"]
@@ -846,7 +848,7 @@ def test_uvr_worker_80_hanzi_long_filename_and_resume(tmp_path: Path, monkeypatc
     )
 
     assert s1["processed"] == 1 and s2["processed"] == 1 and s3["processed"] == 1
-    assert sep_records == ["_in_s1_1.wav", "_in_s2_1.wav", "_in_s3_1.wav"]
+    assert sep_records == ["in_s1_1.wav", "in_s2_1.wav", "in_s3_1.wav"]
     assert list(ns["_TEST_TMP_IN"].iterdir()) == []
 
     for out_dir in (vocal_batch, deharm_batch, derev_batch):
@@ -939,7 +941,7 @@ def test_uvr_worker_181_byte_stage2_to_stage3_never_exceeds_255_and_resumes(
     )
     assert s3["processed"] == 1
     assert s3["failed"] == 0
-    assert sep_records == ["_in_s3_1.wav"]
+    assert sep_records == ["in_s3_1.wav"]
     assert list(ns["_TEST_TMP_IN"].iterdir()) == []
 
     out_files = list(derev_batch.glob("*.wav"))

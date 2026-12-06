@@ -729,7 +729,7 @@ async def cancel_job() -> dict[str, Any]:
 
     if wait_event is not None:
         try:
-            await asyncio.wait_for(wait_event.wait(), timeout=25.0)
+            await asyncio.wait_for(wait_event.wait(), timeout=65.0)
         except asyncio.TimeoutError:
             pass
         return {"ok": True, "killed": True}
@@ -756,10 +756,10 @@ async def cancel_job() -> dict[str, Any]:
             return did_kill
 
         try:
-            did_kill = await asyncio.wait_for(_do_cleanup(), timeout=25.0)
+            did_kill = await asyncio.wait_for(_do_cleanup(), timeout=65.0)
             killed = killed or did_kill
         except asyncio.TimeoutError:
-            hub.log("取消任务等待清理超时（25s），强制释放任务锁。", level="warn", job_id=job_id)
+            hub.log("取消任务等待清理超时（65s），强制释放任务锁。", level="warn", job_id=job_id)
     finally:
         async with _job_lock:
             if job_id:

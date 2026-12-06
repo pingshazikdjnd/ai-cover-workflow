@@ -275,12 +275,13 @@ def run_stage(
             sep_input = audio_path
             if len(audio_path.stem.encode("utf-8")) > 130:
                 TMP_IN_BASE.mkdir(parents=True, exist_ok=True)
-                work_input = TMP_IN_BASE / f"_in_s{stage_idx}_{idx}{audio_path.suffix}"
+                work_input = TMP_IN_BASE / f"in_s{stage_idx}_{idx}{audio_path.suffix}"
                 work_input.unlink(missing_ok=True)
                 work_input.symlink_to(audio_path.resolve())
                 sep_input = work_input
 
             sep_stem = work_input.stem if work_input is not None else audio_path.stem
+            san_sep_stem = re.sub(r"_+", "_", sep_stem).strip("_. ") or sep_stem
             produced = separator.separate(str(sep_input))
             moved_primary = 0
             moved_primary_paths: list[Path] = []
@@ -291,9 +292,18 @@ def run_stage(
                     out_path = tmp_stage_dir / out_path.name
                 if not out_path.exists() or out_path.stat().st_size == 0:
                     continue
-                is_prim = is_primary_target(out_path.name, sep_stem, primary_tokens)
-                if work_input is not None and out_path.name.startswith(work_input.stem):
-                    logical_name = f"{audio_path.stem}{out_path.name[len(work_input.stem):]}"
+                matched_prefix = (
+                    work_input.stem
+                    if (work_input is not None and out_path.name.startswith(work_input.stem))
+                    else (
+                        san_sep_stem
+                        if (work_input is not None and out_path.name.startswith(san_sep_stem))
+                        else ""
+                    )
+                )
+                is_prim = is_primary_target(out_path.name, matched_prefix or sep_stem, primary_tokens)
+                if matched_prefix:
+                    logical_name = f"{audio_path.stem}{out_path.name[len(matched_prefix):]}"
                 else:
                     logical_name = out_path.name
                 target_name = safe_target_filename(

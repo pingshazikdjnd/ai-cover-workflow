@@ -373,7 +373,7 @@ def test_p1_2_cancel_job_restarts_kernel_after_old_task_clears_session_and_align
     cfg = cfg_mod.load_config()
 
     async def scenario() -> None:
-        # 1. Verify _restart_kernel_best_effort passes timeout=15.0 to _run_simple
+        # 1. Verify _restart_kernel_best_effort passes timeout=35.0 to _run_simple
         simple_timeouts: list[Optional[float]] = []
 
         async def spy_run_simple(_cfg, args, *, timeout=None, **_kw):
@@ -383,7 +383,7 @@ def test_p1_2_cancel_job_restarts_kernel_after_old_task_clears_session_and_align
 
         monkeypatch.setattr(colab, "_run_simple", spy_run_simple)
         assert await colab._restart_kernel_best_effort(cfg, cfg.session_name) is True
-        assert simple_timeouts == [15.0]
+        assert simple_timeouts == [35.0]
 
         # 2. Simulate race: old_task unwinds on cancel, kills proc, and clears _active_exec_session BEFORE cancel_active
         exec_entered = asyncio.Event()
@@ -448,8 +448,8 @@ def test_p1_2_cancel_job_restarts_kernel_after_old_task_clears_session_and_align
 
         # Even though old_task cleared _active_exec_session before cancel_active ran, restart-kernel STILL ran!
         assert restart_calls == [cfg.session_name]
-        # Both outer _do_cleanup() and concurrent wait_event.wait() use timeout=25.0 > kill(5s)+restart(15s)
-        assert observed_wait_for_timeouts.count(25.0) >= 2
+        # Both outer _do_cleanup() and concurrent wait_event.wait() use timeout=65.0 > kill(5s)+restart(35s/25s)
+        assert observed_wait_for_timeouts.count(65.0) >= 2
 
     asyncio.run(scenario())
 
@@ -1059,9 +1059,12 @@ def test_case5_long_hanzi_three_stage_uvr_less_aggressive_and_resume(
             self.model_filename = model_filename
 
         def separate(self, input_audio_path: str) -> list[str]:
+            import re
+
             p = Path(input_audio_path)
             sep_calls.append((self.model_filename, p.name))
-            stem = p.stem
+            # Mirror audio-separator==0.47.0 CommonSeparator.sanitize_filename (strips leading/trailing '_. ')
+            stem = re.sub(r"_+", "_", p.stem).strip("_. ")
             model_tag = Path(self.model_filename).stem
             if "karaoke" in self.model_filename:
                 stems = [
@@ -1162,9 +1165,9 @@ def test_case5_long_hanzi_three_stage_uvr_less_aggressive_and_resume(
         assert parsed1["summary"][st]["failed"] == 0
 
     assert sep_calls == [
-        ("model_bs_roformer_ep_317_sdr_12.9755.ckpt", f"_in_s1_1{ext}"),
-        ("bs_roformer_karaoke_anvuew.ckpt", f"_in_s2_1{ext}"),
-        (dereverb_model, f"_in_s3_1{ext}"),
+        ("model_bs_roformer_ep_317_sdr_12.9755.ckpt", f"in_s1_1{ext}"),
+        ("bs_roformer_karaoke_anvuew.ckpt", f"in_s2_1{ext}"),
+        (dereverb_model, f"in_s3_1{ext}"),
     ]
     assert list(tmp_in.iterdir()) == []
 

@@ -361,14 +361,34 @@ class ColabManager:
         *,
         job_id: Optional[str] = None,
     ) -> bool:
+        t0 = time.monotonic()
         try:
-            rc_rk, _ = await self._run_simple(
+            rc_rk, out_rk = await self._run_simple(
                 cfg,
                 ["restart-kernel", "-s", session_name],
-                timeout=15.0,
+                timeout=35.0,
                 stream_logs=False,
             )
-            return rc_rk == 0
+            if rc_rk == 0:
+                return True
+            elapsed = time.monotonic() - t0
+            if elapsed < 25.0:
+                await asyncio.sleep(1.0)
+                rc_rk, out_rk = await self._run_simple(
+                    cfg,
+                    ["restart-kernel", "-s", session_name],
+                    timeout=25.0,
+                    stream_logs=False,
+                )
+                if rc_rk == 0:
+                    return True
+            tail = (out_rk or "").strip()[-160:]
+            self.hub.log(
+                f"Colab 重启内核未成功（exit={rc_rk}" + (f": {tail}" if tail else "") + "）",
+                level="warn",
+                job_id=job_id,
+            )
+            return False
         except Exception as exc:
             self.hub.log(f"Colab 重启内核未成功（{exc}）", level="warn", job_id=job_id)
             return False
@@ -493,8 +513,8 @@ class ColabManager:
             }
 
         whoami_res, sessions_res = await asyncio.gather(
-            self._run_simple(cfg, ["whoami"], timeout=20.0),
-            self._run_simple(cfg, ["sessions"], timeout=20.0),
+            self._run_simple(cfg, ["whoami"], timeout=30.0),
+            self._run_simple(cfg, ["sessions"], timeout=30.0),
             return_exceptions=True,
         )
         if isinstance(whoami_res, Exception):
@@ -803,7 +823,7 @@ class ColabManager:
                 if "Credentials propagated" in text:
                     self._set_pending_auth(None)
                     propagated_after_prompt = True
-                if "Mounted at /content/drive" in text:
+                if "mounted at /content/drive" in text.lower():
                     self.drive_mounted = True
                 if "mount failed" in text.lower() or "valueerror" in text.lower():
                     saw_mount_failed = True
@@ -836,7 +856,7 @@ class ColabManager:
             raise asyncio.CancelledError()
 
         full_out = "\n".join(lines)
-        if "Mounted at /content/drive" in full_out:
+        if "mounted at /content/drive" in full_out.lower():
             self.drive_mounted = True
             self.invalidate_status_cache()
             self.hub.log("Google Drive 挂载成功！", level="success", job_id=job_id)
@@ -863,7 +883,16 @@ class ColabManager:
         job_id: Optional[str] = None,
     ) -> None:
         status = await self.get_account_status(cfg, force=True)
+        if not status["logged_in"] and status.get("error"):
+            self.hub.log(
+                f"检查 Colab 登录状态遇到临时网络波动 ({status['error']})，正在重试...",
+                level="warn",
+                job_id=job_id,
+            )
+            status = await self.get_account_status(cfg, force=True)
         if not status["logged_in"]:
+            if status.get("error"):
+                raise RuntimeError(f"查询 Colab 账号状态失败（网络/代理异常）：{status['error']}")
             raise RuntimeError("尚未登录 Google 账号，请先在顶部点击【登录/切号】。")
         just_created = False
         if not status["session_active"]:
@@ -892,8 +921,8 @@ class ColabManager:
                         job_id=job_id,
                         stream_logs=False,
                         max_attempts=1,
-                        cli_timeout=20,
-                        proc_timeout=30.0,
+                        cli_timeout=25,
+                        proc_timeout=45.0,
                     )
                     mounted = bool(check.get("mounted"))
                 except Exception as exc:

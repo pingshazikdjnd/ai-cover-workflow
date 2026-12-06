@@ -1044,7 +1044,7 @@ class DriveManager:
         # Execute strictly sequentially so any failure stops immediately without orphan follow-up moves
         for src, dst in move_tasks:
             rc, _, err = await self._run_rclone(
-                cfg, ["moveto", src, dst, "--retries", "3"], timeout=60.0
+                cfg, ["moveto", src, dst, "--retries", "3"], timeout=120.0
             )
             if rc != 0:
                 raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {err[-300:]}")
