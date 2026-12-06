@@ -1,0 +1,31 @@
+{
+  "proxy_url": "",
+  "rclone_remote": "gdrive",
+  "rclone_client_id": "",
+  "rclone_client_secret": "",
+  "session_name": "ai-cover",
+  "gpu_type": "T4",
+  "high_mem": false,
+  "auto_stop_after_uvr": false,
+  "auto_stop_after_applio": true,
+  "folders": {
+    "drive_root": "/content/drive/MyDrive",
+    "music_dir": "music",
+    "vocal_sep_dir": "Vocal and Instrumental Separation",
+    "deharmony_dir": "De-harmony",
+    "dereverb_dir": "De-reverb",
+    "output_dir": "推理后音频",
+    "applio_backup_dir": "ApplioBackup"
+  },
+  "uvr": {
+    "stage1_vocal_model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "stage2_karaoke_model": "bs_roformer_karaoke_anvuew.ckpt",
+    "stage3_dereverb_model": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+    "output_format": "WAV"
+  },
+  "last_batch": "",
+  "last_female_model": "",
+  "last_male_model": "",
+  "hf_model_repo": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main",
+  "download_dir": ""
+}

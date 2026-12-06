@@ -1,0 +1,11 @@
+[project]
+name = "ai-cover-workflow"
+version = "0.1.0"
+description = "Local Web Console + Google Colab CLI automation for 3-stage UVR separation and Applio batch cover inference"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.8.0",
+]

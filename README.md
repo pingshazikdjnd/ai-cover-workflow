@@ -1,0 +1,112 @@
+# AI Cover Workflow Console（本地 AI 翻唱自动化工作流控制台）
+
+面向 **无本地高性能独显** 用户的本地 Web 控制台，将 **三段 UVR 干声分离**（去伴奏 → 去和声 → 去混响）与 **Applio (RVC) 批量翻唱** 串成一条可视化、断点续跑的自动化工作流。
+
+采用 **双通道解耦架构**：所有文件浏览、上传、分组、扫描模型与成品下载全部直连 Google Drive（**0 GPU 消耗**），仅在执行重算力分离与推理时按需拉起 Google Colab T4 GPU，跑完自动释放。
+
+---
+
+## 架构概览
+
+```mermaid
+flowchart LR
+    UI["本地 Web 控制台\nFastAPI :8765"]
+    subgraph A["通道 A · Google Drive 直连 (0 GPU)"]
+        RC["rclone"]
+        GD["Google Drive\n批次 / 干音 / 模型 / 成品"]
+        RC <--> GD
+    end
+    subgraph B["通道 B · Colab GPU 算力 (按需启动)"]
+        CL["google-colab-cli"]
+        T4["Colab T4 GPU\nUVR 三段分离 + Applio 批量推理"]
+        CL <--> T4
+        T4 <--> GD
+    end
+    UI --> RC
+    UI --> CL
+```
+
+### 核心特性
+- **0 GPU 日常操作**：通过 `rclone` 直连 Google Drive，支持原生 8MB 分块断点直传、按需懒加载批次详情、云端 0 流量秒移男/女声分组、自动扫描 `ApplioBackup` 模型（自动配对 `.pth` 与 `.index` 并过滤 `G_`/`D_` 训练权重）、4 线程高速直下成品到本地自定义目录。
+- **开箱即用模型导入（空云盘友好）**：支持在第 4 步粘贴 Hugging Face 仓库地址解析模型清单，快捷下拉或自由勾选 `.pth` / `.index` / `.zip` 通过 Colab 直拉写入 `MyDrive/ApplioBackup/`（不占本地带宽）；也支持本地 0 GPU 直传 `.pth` / `.index` / `.zip` 到云盘。
+- **一键三段 UVR 分离**（Colab 独立 `/content/uvr_venv`，默认 WAV，断点续跑）：
+  1. `model_bs_roformer_ep_317_sdr_12.9755.ckpt` — 人声 / 伴奏分离
+  2. `bs_roformer_karaoke_anvuew.ckpt` — 去和声（保留主唱）
+  3. `dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt` — 去混响（产出纯干音）
+- **人工确认 + Applio 批量翻唱**（Colab 独立 `/content/Applio/.venv`）：
+  - 在控制台手动勾选每首干音归属 `女声/` 或 `男声/`，分别确认 AI 模型、共振峰（女声默认关闭，男声默认 `M to F`）及 `Pitch` 音高变调后再一键批量推理，跑完可自动释放 GPU。
+- **防踩坑增强**：支持带前导空格的云盘批次名、智能防超长文件名截断、多歌单首异常容错隔离、Colab 断连自动重试、实时任务进度卡与去刷屏日志。
+
+---
+
+## 支持平台与前置依赖
+
+> 当前一键启动脚本（`start.bat` / `start.ps1`）与原生目录选择弹窗面向 **Windows 10 / 11** 设计；macOS / Linux 可在安装相同依赖后直接运行 `uvicorn backend.server:app --host 127.0.0.1 --port 8765`。
+
+使用前仅需手动安装 **`uv`**，其余组件（Python 虚拟环境、官方 `rclone.exe`、`google-colab-cli`）均支持首次启动自动拉取或在网页端一键安装：
+
+1. **安装 uv**（Python 包与虚拟环境管理）
+   ```powershell
+   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   ```
+2. **`rclone` 与 `google-colab-cli`（自动安装，无需手动提前下载）**
+   - 首次双击 `start.bat` 时，脚本会自动从 [rclone 官网](https://downloads.rclone.org/) 下载最新 Windows 版解压至 `bin\rclone.exe`，并通过 `uv` 自动安装 `google-colab-cli --with pysocks`。
+   - 若网络需要代理才能下载，直接打开网页控制台 → 右上角 **⚙ 设置** 填入本地 HTTP 代理 → 点击顶部 **「一键下载官方 rclone」** / **「一键安装 colab-cli」** 即可（也可手动放入 `bin\rclone.exe` 或 `winget install Rclone.Rclone`）。
+
+---
+
+## 快速开始
+
+1. 克隆本仓库：
+   ```powershell
+   git clone <your-repo-url>
+   cd ai-cover-workflow
+   ```
+2. （可选）如需使用本地 HTTP 代理，可复制 `config.example.json` 为 `config.json` 并填写 `proxy_url`（也可启动后在页面右上角 **⚙ 设置** 中填写）。
+3. 双击运行 **`start.bat`**（或在终端运行 `.\start.ps1`）：
+   - 首次运行会自动使用 `uv` 创建 `.venv` 并安装 FastAPI 依赖；
+   - 端口 `8765` 就绪后会自动打开浏览器访问 `http://127.0.0.1:8765`。
+4. 首次打开后按顶部引导条依次完成：
+   - 点击 **云盘授权** 完成 Google Drive OAuth 授权（凭据仅保存在本地 `rclone.conf`，已被 `.gitignore` 排除）；
+   - 点击 **设置 → 切换 Colab 账号** 登录同一 Google 账号；
+   - 随后按界面 **1 → 2 → 3 → 4** 步骤即可完成全流程翻唱。
+
+---
+
+## Google Drive 目录结构约定
+
+默认在 `MyDrive/` 下使用以下目录（均可在控制台 **⚙ 设置** 中自定义）：
+
+| 目录路径 | 用途说明 |
+| :--- | :--- |
+| `MyDrive/music/<批次名>/` | 原曲入口（可手动传云盘，或在控制台第 1 步直传） |
+| `MyDrive/Vocal and Instrumental Separation/` | 第 1 步伴奏留外层，人声自动归入 `/<批次名>/` |
+| `MyDrive/De-harmony/` | 第 2 步和声留外层，主唱自动归入 `/<批次名>/` |
+| `MyDrive/De-reverb/` | 第 3 步混响留外层，干音归入 `/<批次名>/`，人工分组后移入 `女声/` 与 `男声/` |
+| `MyDrive/ApplioBackup/` | 存放训练好的 RVC/Applio 模型（每个模型一个子目录，含 `.pth` 与 `.index`） |
+| `MyDrive/推理后音频/<批次名>/` | 女声批与男声批翻唱成品统一汇总输出目录 |
+
+---
+
+## 常见问题（FAQ）
+
+- **网络代理该怎么填？**
+  - 建议使用 **HTTP 代理**（如 `http://127.0.0.1:7897`），不要填写 `socks5h://`（Python `urllib` 不兼容 `socks5h`）。留空则直连。
+- **为什么没把 `rclone.conf` 和 `config.json` 传进仓库？**
+  - `rclone.conf` 包含个人 Google Drive 访问令牌，`config.json` 包含本机路径与配置，均已写入 `.gitignore` 防止泄露。
+- **Colab 首次跑 UVR 或 Applio 比较慢？**
+  - 每次新申请的 Colab T4 运行时，首次执行 UVR 或 Applio 会自动创建独立 Python 3.12 环境并下载对应模型（约 1~2 分钟）；同一会话未释放前会直接复用环境。
+
+---
+
+## 致谢
+
+本项目基于以下优秀开源项目构建，特此致谢：
+- [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) / UVR5 Roformer 模型作者（Viperx、Anvuew 等）
+- [IAHispano/Applio](https://github.com/IAHispano/Applio)
+- [rclone](https://rclone.org/)
+- [google-colab-cli](https://pypi.org/project/google-colab-cli/)
+
+## License
+
+[MIT License](LICENSE)

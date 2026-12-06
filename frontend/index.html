@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI 翻唱工作流 · Studio Console</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("ai-cover-theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Translucent macOS-style Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13"></path>
+            <circle cx="6" cy="18" r="3"></circle>
+            <circle cx="18" cy="16" r="3"></circle>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>AI 翻唱工作流</h1>
+          <span class="brand-sub">Studio Console</span>
+        </div>
+      </div>
+
+      <div class="status-cluster">
+        <div class="pill" id="drivePill">
+          <span class="dot dot-muted" id="driveDot"></span>
+          <span id="driveText">检测云盘直连...</span>
+        </div>
+        <div class="pill" id="accountPill">
+          <span class="dot dot-muted" id="accountDot"></span>
+          <span id="accountText">检测 Colab...</span>
+        </div>
+        <div class="pill" id="sessionPill">
+          <span class="dot dot-muted" id="sessionDot"></span>
+          <span id="sessionText">GPU 待机</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-secondary btn-sm" id="btnStartSession">预热 T4 GPU</button>
+        <button class="btn btn-danger btn-sm" id="btnStopSession">释放 GPU</button>
+        <button class="btn btn-ghost btn-sm" id="btnDriveAuth">云盘授权</button>
+        <button class="btn btn-icon btn-sm" id="btnToggleTheme" type="button" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题">
+          <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btnOpenSettings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>设置</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Studio Workspace -->
+    <main class="workspace">
+      <section class="flow-column">
+        <div class="flow-inner">
+
+          <!-- Refined Spotlight Next-Step Guide Card -->
+          <section class="guide-bar" id="guideBar">
+            <div class="guide-left">
+              <span class="guide-badge" id="guideBadge">下一步</span>
+              <div class="guide-copy">
+                <div class="guide-title" id="guideTitle">正在检测连接状态...</div>
+                <div class="guide-desc" id="guideDesc">请稍候，正在读取当前 Google 账号与 Colab 运行时状态。</div>
+              </div>
+            </div>
+            <div class="guide-actions" id="guideActions"></div>
+          </section>
+
+          <!-- Interactive OAuth / Drive Consent Card -->
+          <section class="auth-banner hidden" id="authBanner">
+            <div class="auth-banner-body">
+              <div class="auth-title" id="authBannerTitle">需要浏览器授权</div>
+              <p class="auth-msg" id="authBannerMsg"></p>
+              <div class="auth-controls">
+                <a class="btn btn-primary btn-sm" id="authBannerLink" href="#" target="_blank" rel="noopener">
+                  1. 打开 Google 授权页并点“允许” ↗
+                </a>
+                <input
+                  type="text"
+                  id="authCodeInput"
+                  class="input auth-input hidden"
+                  placeholder="把网页显示的授权码粘贴到这里..."
+                />
+                <button class="btn btn-success btn-sm" id="btnSubmitAuth">2. 我已允许，继续</button>
+                <button class="btn btn-ghost btn-sm" id="btnCancelAuth">取消</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Connected 4-Step Workflow Timeline -->
+          <div class="workflow-rail">
+
+            <!-- CARD 1: Pick Batch -->
+            <section class="flow-card" id="cardBatch">
+              <div class="card-head">
+                <div class="step-heading">
+                  <span class="step-circle" id="circle1">1</span>
+                  <div class="step-copy">
+                    <h2>选择云盘批次</h2>
+                    <p class="muted">先将歌曲传到 Google Drive 的 <code>music/&lt;批次名&gt;/</code>，再点选下方批次。</p>
+                  </div>
+                </div>
+                <button class="btn btn-secondary btn-sm" id="btnRefreshBatches">刷新列表</button>
+              </div>
+
+              <div class="batch-grid" id="batchGrid">
+                <div class="empty-box">正在直连 Google Drive 读取 <code>music/</code> 批次列表（0 GPU）...</div>
+              </div>
+
+              <details class="subtle-collapse" id="uploadSongsDetails">
+                <summary>本地直传歌曲到 Google Drive（原生 8MB 断点续传 · 0 GPU）</summary>
+                <div class="upload-inline">
+                  <input type="text" id="uploadBatchName" class="input" placeholder="新建或已有批次名（如：2026-新歌批次）" />
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnUseActiveBatch" title="填入当前选中批次名（原样保留前导空格）">填入当前批次</button>
+                  <input type="file" id="uploadFilesInput" class="input file-input" multiple accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.mp4,.mkv" />
+                  <button class="btn btn-secondary btn-sm" id="btnUploadSongs">直传到云盘</button>
+                </div>
+              </details>
+            </section>
+
+            <!-- CARD 2: One-Click 3-Stage UVR -->
+            <section class="flow-card" id="cardUvr">
+              <div class="card-head">
+                <div class="step-heading">
+                  <span class="step-circle" id="circle2">2</span>
+                  <div class="step-copy">
+                    <h2>一键三段分离</h2>
+                    <p class="muted" id="uvrSummaryLine">BS-Roformer-1297 → Anvuew 去和声 → Anvuew 去混响（默认 WAV · 断点续跑）</p>
+                  </div>
+                </div>
+                <button class="btn btn-primary" id="btnRunUvr" disabled>开始三段分离</button>
+              </div>
+
+              <div class="progress-strip hidden" id="batchStageStrip"></div>
+
+              <details class="subtle-collapse">
+                <summary>高级选项（修改 3 个分离模型 / 单阶段勾选 / 强制覆盖）</summary>
+                <div class="uvr-adv">
+                  <div class="uvr-adv-row">
+                    <label class="checkbox-inline"><input type="checkbox" id="chkStage1" checked /> 1. 人声分离</label>
+                    <select id="selStage1Model" class="input input-sm"></select>
+                  </div>
+                  <div class="uvr-adv-row">
+                    <label class="checkbox-inline"><input type="checkbox" id="chkStage2" checked /> 2. 去和声</label>
+                    <select id="selStage2Model" class="input input-sm"></select>
+                  </div>
+                  <div class="uvr-adv-row">
+                    <label class="checkbox-inline"><input type="checkbox" id="chkStage3" checked /> 3. 去混响</label>
+                    <select id="selStage3Model" class="input input-sm"></select>
+                  </div>
+                  <div class="options-bar">
+                    <label class="inline-field">
+                      <span>格式</span>
+                      <select id="selUvrFormat" class="input input-sm">
+                        <option value="WAV">WAV</option>
+                        <option value="FLAC">FLAC</option>
+                        <option value="MP3">MP3</option>
+                      </select>
+                    </label>
+                    <label class="checkbox-inline"><input type="checkbox" id="chkUvrOverwrite" /> 覆盖已有重跑</label>
+                    <label class="checkbox-inline"><input type="checkbox" id="chkUvrAutoStop" /> 分离完自动释放 GPU</label>
+                  </div>
+                </div>
+              </details>
+            </section>
+
+            <!-- CARD 3: Human Gender Grouping -->
+            <section class="flow-card" id="cardGender">
+              <div class="card-head">
+                <div class="step-heading">
+                  <span class="step-circle" id="circle3">3</span>
+                  <div class="step-copy">
+                    <h2>人工分男 / 女声</h2>
+                    <p class="muted" id="genderCardDesc">自动读取 <code>De-reverb/&lt;批次名&gt;/</code> 干音，勾选后点“保存分组”云端秒移。</p>
+                  </div>
+                </div>
+                <div class="header-btns">
+                  <button class="btn btn-ghost btn-xs" id="btnAllFemale">全女声</button>
+                  <button class="btn btn-ghost btn-xs" id="btnAllMale">全男声</button>
+                  <button class="btn btn-primary btn-sm" id="btnSaveGrouping" disabled>保存分组</button>
+                </div>
+              </div>
+
+              <div class="dry-list" id="dryVocalList">
+                <div class="empty-box">请先在第 1 步选中批次；若还未分离，请先执行第 2 步。</div>
+              </div>
+            </section>
+
+            <!-- CARD 4: Human Confirm Applio & Outputs -->
+            <section class="flow-card" id="cardApplio">
+              <div class="card-head">
+                <div class="step-heading">
+                  <span class="step-circle" id="circle4">4</span>
+                  <div class="step-copy">
+                    <h2>确认 AI 模型与参数，开始翻唱</h2>
+                    <p class="muted" id="applioCardDesc">自动读取 <code>ApplioBackup</code> 模型；成品统一汇总至 <code>推理后音频/&lt;批次名&gt;/</code>。</p>
+                  </div>
+                </div>
+                <div class="header-btns">
+                  <button class="btn btn-ghost btn-sm" id="btnLoadApplioModels">重扫模型</button>
+                  <button class="btn btn-primary" id="btnRunApplio" disabled>确认并开始翻唱</button>
+                </div>
+              </div>
+
+              <div class="empty-notice hidden" id="applioEmptyNotice">
+                <strong>云盘 <code>ApplioBackup/</code> 暂无 AI 翻唱模型</strong>
+                <span>项目不内置音色模型；首次使用请先在下方通过 Hugging Face 直拉到云盘，或上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+              </div>
+
+              <details class="subtle-collapse" id="modelImportDetails">
+                <summary>导入 / 上传 AI 翻唱模型到云盘 <code>ApplioBackup/</code>（支持 Hugging Face 直拉 &amp; 本地直传）</summary>
+                <div class="model-import-panel">
+                  <!-- Section A: Hugging Face via Colab -->
+                  <div class="import-block">
+                    <div class="import-block-head">
+                      <strong>方式 A · 从 Hugging Face 拉取到云盘（Colab 直连高速下载 · 不占本地带宽）</strong>
+                      <span class="muted">粘贴仓库或文件链接 → 解析并选择要下载的模型 → 自动写入 <code>ApplioBackup/</code></span>
+                    </div>
+                    <div class="hf-url-row">
+                      <input
+                        type="text"
+                        id="hfRepoUrl"
+                        class="input flex-1"
+                        placeholder="粘贴 Hugging Face 仓库地址，如 https://huggingface.co/用户名/仓库名/tree/main"
+                      />
+                      <button type="button" class="btn btn-secondary btn-sm" id="btnInspectHf">解析仓库模型</button>
+                    </div>
+
+                    <div class="hf-inspect-box hidden" id="hfInspectBox">
+                      <div class="hf-summary-line" id="hfInspectSummary"></div>
+                      <div class="two-col hf-meta-grid">
+                        <label class="field">
+                          <span>云盘目标文件夹名（存入 <code>ApplioBackup/&lt;名称&gt;/</code>）</span>
+                          <input type="text" id="hfTargetFolder" class="input input-sm" placeholder="如：mingqiannailv" />
+                        </label>
+                        <label class="field hidden" id="hfFolderFilterWrap">
+                          <span>按仓库子目录筛选</span>
+                          <select id="hfFolderFilter" class="input input-sm"></select>
+                        </label>
+                      </div>
+
+                      <div class="two-col">
+                        <label class="field">
+                          <span>快捷选择主模型（<code>.pth</code> / <code>.zip</code>）</span>
+                          <select id="hfPthSelect" class="input input-sm"></select>
+                        </label>
+                        <label class="field">
+                          <span>快捷选择配对索引（<code>.index</code>）</span>
+                          <select id="hfIndexSelect" class="input input-sm"></select>
+                        </label>
+                      </div>
+
+                      <div class="hf-checklist-wrap">
+                        <div class="hf-checklist-head">
+                          <span>自由勾选仓库文件（名字不匹配或需多选时可自行调整）</span>
+                          <div class="header-btns">
+                            <button type="button" class="btn btn-ghost btn-xs" id="btnHfPickRecommended">恢复推荐</button>
+                            <button type="button" class="btn btn-ghost btn-xs" id="btnHfSelectAll">全选当前</button>
+                            <button type="button" class="btn btn-ghost btn-xs" id="btnHfClearAll">清空</button>
+                          </div>
+                        </div>
+                        <div class="hf-file-list" id="hfFileList"></div>
+                      </div>
+
+                      <div class="options-bar hf-import-actions">
+                        <label class="checkbox-inline"><input type="checkbox" id="chkHfExtractZip" checked /> 自动解压 <code>.zip</code></label>
+                        <label class="checkbox-inline"><input type="checkbox" id="chkHfOverwrite" /> 覆盖云盘同名文件</label>
+                        <span class="muted hidden" id="hfColabLoginHint">（需先在顶部登录 Colab 账号才可启动直拉）</span>
+                        <button type="button" class="btn btn-primary btn-sm" id="btnImportHf" disabled>Colab 直拉到云盘</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Section B: Local Upload via rclone -->
+                  <div class="import-block">
+                    <div class="import-block-head">
+                      <strong>方式 B · 本地直传模型到 Google Drive（0 GPU · 8MB 分块直传）</strong>
+                      <span class="muted">支持多选 <code>.pth</code>、<code>.index</code> 或包含模型的 <code>.zip</code> 压缩包</span>
+                    </div>
+                    <div class="upload-model-inline">
+                      <input
+                        type="text"
+                        id="uploadModelName"
+                        class="input input-sm"
+                        placeholder="模型文件夹名（留空自动按文件名命名）"
+                      />
+                      <input
+                        type="file"
+                        id="uploadModelFilesInput"
+                        class="input file-input"
+                        multiple
+                        accept=".pth,.index,.zip"
+                      />
+                      <button type="button" class="btn btn-secondary btn-sm" id="btnUploadModel">直传模型到云盘</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <div class="applio-grid" id="applioGrid">
+                <!-- Female Card -->
+                <div class="group-card" id="femaleCard" data-group="female">
+                  <div class="group-card-head female-accent">
+                    <label class="check-title">
+                      <input type="checkbox" id="femaleEnabled" checked />
+                      <span>女声批</span>
+                    </label>
+                    <span class="count-badge badge-female" id="femaleCountBadge">0 首</span>
+                  </div>
+
+                  <label class="field">
+                    <span>AI 翻唱模型</span>
+                    <select id="femaleModel" class="input"></select>
+                  </label>
+                  <div class="index-hint" id="femaleIndexHint">配对 Index：未选择</div>
+
+                  <div class="two-col">
+                    <label class="field">
+                      <span>内置配置</span>
+                      <select id="femalePreset" class="input"></select>
+                    </label>
+                    <label class="field">
+                      <span>性别转换（共振峰）</span>
+                      <select id="femaleFormantPreset" class="input"></select>
+                    </label>
+                  </div>
+
+                  <div class="pitch-row">
+                    <label class="field flex-1">
+                      <span>音高变调 Pitch（半音）</span>
+                      <input type="number" id="femalePitch" class="input" value="0" min="-24" max="24" />
+                    </label>
+                    <div class="quick-pills">
+                      <button type="button" class="pill-btn" data-target="femalePitch" data-val="-12">-12</button>
+                      <button type="button" class="pill-btn" data-target="femalePitch" data-val="0">0</button>
+                      <button type="button" class="pill-btn" data-target="femalePitch" data-val="12">+12</button>
+                    </div>
+                  </div>
+
+                  <details class="subtle-collapse">
+                    <summary>微调底层参数（默认 Music 预设）</summary>
+                    <div class="adv-grid">
+                      <label class="field"><span>Index Rate</span><input type="number" step="0.01" id="femaleIndexRate" class="input input-sm" value="0.75" /></label>
+                      <label class="field"><span>RMS Mix</span><input type="number" step="0.01" id="femaleRmsRate" class="input input-sm" value="0.25" /></label>
+                      <label class="field"><span>Protect</span><input type="number" step="0.01" id="femaleProtect" class="input input-sm" value="0.33" /></label>
+                      <label class="field"><span>F0 算法</span>
+                        <select id="femaleF0" class="input input-sm">
+                          <option value="rmvpe" selected>rmvpe</option>
+                          <option value="fcpe">fcpe</option>
+                          <option value="crepe">crepe</option>
+                        </select>
+                      </label>
+                      <label class="field"><span>Qfrency</span><input type="number" step="0.05" id="femaleQfrency" class="input input-sm" value="1.0" /></label>
+                      <label class="field"><span>Timbre</span><input type="number" step="0.05" id="femaleTimbre" class="input input-sm" value="1.0" /></label>
+                    </div>
+                  </details>
+                </div>
+
+                <!-- Male Card -->
+                <div class="group-card" id="maleCard" data-group="male">
+                  <div class="group-card-head male-accent">
+                    <label class="check-title">
+                      <input type="checkbox" id="maleEnabled" checked />
+                      <span>男声批</span>
+                    </label>
+                    <span class="count-badge badge-male" id="maleCountBadge">0 首</span>
+                  </div>
+
+                  <label class="field">
+                    <span>AI 翻唱模型</span>
+                    <select id="maleModel" class="input"></select>
+                  </label>
+                  <div class="index-hint" id="maleIndexHint">配对 Index：未选择</div>
+
+                  <div class="two-col">
+                    <label class="field">
+                      <span>内置配置</span>
+                      <select id="malePreset" class="input"></select>
+                    </label>
+                    <label class="field">
+                      <span>性别转换（共振峰）</span>
+                      <select id="maleFormantPreset" class="input"></select>
+                    </label>
+                  </div>
+
+                  <div class="pitch-row">
+                    <label class="field flex-1">
+                      <span>音高变调 Pitch（半音 · 按模型性别确认）</span>
+                      <input type="number" id="malePitch" class="input" value="0" min="-24" max="24" />
+                    </label>
+                    <div class="quick-pills">
+                      <button type="button" class="pill-btn" data-target="malePitch" data-val="-12">-12</button>
+                      <button type="button" class="pill-btn" data-target="malePitch" data-val="0">0</button>
+                      <button type="button" class="pill-btn" data-target="malePitch" data-val="12">+12</button>
+                    </div>
+                  </div>
+
+                  <details class="subtle-collapse">
+                    <summary>微调底层参数（默认 Music + M to F）</summary>
+                    <div class="adv-grid">
+                      <label class="field"><span>Index Rate</span><input type="number" step="0.01" id="maleIndexRate" class="input input-sm" value="0.75" /></label>
+                      <label class="field"><span>RMS Mix</span><input type="number" step="0.01" id="maleRmsRate" class="input input-sm" value="0.25" /></label>
+                      <label class="field"><span>Protect</span><input type="number" step="0.01" id="maleProtect" class="input input-sm" value="0.33" /></label>
+                      <label class="field"><span>F0 算法</span>
+                        <select id="maleF0" class="input input-sm">
+                          <option value="rmvpe" selected>rmvpe</option>
+                          <option value="fcpe">fcpe</option>
+                          <option value="crepe">crepe</option>
+                        </select>
+                      </label>
+                      <label class="field"><span>Qfrency</span><input type="number" step="0.05" id="maleQfrency" class="input input-sm" value="1.0" /></label>
+                      <label class="field"><span>Timbre</span><input type="number" step="0.05" id="maleTimbre" class="input input-sm" value="1.2" /></label>
+                    </div>
+                  </details>
+                </div>
+              </div>
+
+              <div class="options-bar">
+                <label class="checkbox-inline"><input type="checkbox" id="chkApplioOverwrite" /> 覆盖已有成品</label>
+                <label class="checkbox-inline"><input type="checkbox" id="chkAppendModelName" /> 文件名附带模型名</label>
+                <label class="checkbox-inline"><input type="checkbox" id="chkApplioAutoStop" checked /> 翻唱完自动释放 GPU</label>
+              </div>
+
+              <!-- Finished Outputs Surface -->
+              <div class="outputs-box" id="outputsBox">
+                <div class="outputs-head">
+                  <div class="outputs-title-group">
+                    <strong>翻唱成品</strong>
+                    <span class="muted" id="outputsPathHint">MyDrive/推理后音频/-</span>
+                  </div>
+                  <div class="header-btns">
+                    <button class="btn btn-ghost btn-xs" id="btnRefreshOutputs">刷新</button>
+                    <button class="btn btn-success btn-xs" id="btnDownloadOutputs" disabled>高速直下到本地</button>
+                  </div>
+                </div>
+                <div class="download-path-row">
+                  <span class="dl-label">保存到</span>
+                  <input type="text" id="downloadDirInput" class="input input-sm flex-1" placeholder="输入或选择本地保存文件夹..." />
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnPickDownloadDir">选择目录...</button>
+                  <label class="checkbox-inline dl-sub-chk">
+                    <input type="checkbox" id="chkCreateBatchSubdir" checked />
+                    <span>自动建批次子文件夹</span>
+                  </label>
+                </div>
+                <div class="output-list" id="outputList">
+                  <div class="muted">暂无成品（完成后可直接去 Google Drive 的 <code>推理后音频</code> 下载，也可点右上角高速直下到本地）。</div>
+                </div>
+              </div>
+            </section>
+
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Activity & Live Log Inspector -->
+      <aside class="log-panel">
+        <div class="log-header">
+          <div class="log-header-copy">
+            <h3>活动与日志</h3>
+            <small id="activeJobStatus">当前无任务</small>
+          </div>
+          <div class="header-btns">
+            <button class="btn btn-danger btn-xs hidden" id="btnCancelJob">终止任务</button>
+            <button class="btn btn-ghost btn-xs" id="btnClearLogs">清空</button>
+          </div>
+        </div>
+
+        <!-- Visual Job Status & Progress Card -->
+        <div class="job-card job-idle" id="jobStatusCard">
+          <div class="job-card-top">
+            <span class="job-pill pill-idle" id="jobResultPill">空闲</span>
+            <span class="job-time" id="jobTimeText">-</span>
+          </div>
+          <div class="job-card-title" id="jobCardTitle">等待开始任务</div>
+          <div class="progress-track">
+            <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
+          </div>
+          <div class="job-card-detail" id="jobProgressDetail">点击左侧操作后，这里会直观显示当前进度、成功或失败结果。</div>
+        </div>
+
+        <!-- Compact Recent Jobs History -->
+        <div class="recent-jobs hidden" id="recentJobsBox">
+          <div class="recent-jobs-head">最近任务</div>
+          <div class="recent-jobs-list" id="recentJobsList"></div>
+        </div>
+
+        <div class="log-stream-wrap">
+          <div class="log-stream" id="logStream"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>偏好设置</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseSettings" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="two-col">
+          <label class="field">
+            <span>本地 HTTP 代理</span>
+            <input type="text" id="cfgProxy" class="input" placeholder="留空直连，如 http://127.0.0.1:7897" />
+          </label>
+          <label class="field">
+            <span>Colab GPU 规格</span>
+            <select id="cfgGpu" class="input">
+              <option value="T4">T4（免费版默认）</option>
+              <option value="L4">L4（Pro）</option>
+              <option value="A100">A100（Pro）</option>
+              <option value="H100">H100（Pro+）</option>
+              <option value="CPU">CPU</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>本地默认下载目录</span>
+          <div class="path-picker-inline">
+            <input type="text" id="cfgDownloadDir" class="input flex-1" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnPickCfgDownloadDir">浏览...</button>
+          </div>
+        </label>
+        <h4 class="section-sub">Google Drive 目录映射（MyDrive 下）</h4>
+        <div class="two-col">
+          <label class="field"><span>原曲目录</span><input type="text" id="cfgMusicDir" class="input" /></label>
+          <label class="field"><span>1. 人声分离</span><input type="text" id="cfgVocalDir" class="input" /></label>
+          <label class="field"><span>2. 去和声</span><input type="text" id="cfgDeharmDir" class="input" /></label>
+          <label class="field"><span>3. 去混响</span><input type="text" id="cfgDerevDir" class="input" /></label>
+          <label class="field"><span>4. 翻唱输出</span><input type="text" id="cfgOutDir" class="input" /></label>
+          <label class="field"><span>Applio 模型目录</span><input type="text" id="cfgApplioDir" class="input" /></label>
+        </div>
+        <label class="field">
+          <span>默认 Hugging Face 模型仓库地址</span>
+          <input type="text" id="cfgHfRepo" class="input" placeholder="https://huggingface.co/用户名/仓库名/tree/main" />
+        </label>
+
+        <details class="subtle-collapse">
+          <summary>可选：自备 Google Drive OAuth Client ID（一般留空即可）</summary>
+          <div class="two-col" style="margin-top:10px;">
+            <label class="field"><span>Client ID</span><input type="text" id="cfgClientId" class="input input-sm" placeholder="可选" /></label>
+            <label class="field"><span>Client Secret</span><input type="password" id="cfgClientSecret" class="input input-sm" placeholder="可选" /></label>
+          </div>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <div class="header-btns">
+          <button class="btn btn-ghost btn-sm" id="btnLogin">切换 Colab 账号</button>
+          <button class="btn btn-ghost btn-sm" id="btnLogoutAccount">退出 Colab</button>
+        </div>
+        <div class="header-btns">
+          <button class="btn btn-secondary" id="btnCancelSettings">取消</button>
+          <button class="btn btn-primary" id="btnSaveSettings">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

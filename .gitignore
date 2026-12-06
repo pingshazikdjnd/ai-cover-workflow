@@ -1,0 +1,27 @@
+# Local virtual environment & Python caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Bundled binaries, downloads & temp upload staging
+bin/
+downloads/
+.tmp_uploads/
+
+# Personal credentials & local runtime config (NEVER commit!)
+rclone.conf
+config.json
+config.json.bak
+.env
+.env.*
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
