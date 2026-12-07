@@ -140,7 +140,7 @@ $env:AI_COVER_OPEN_BROWSER = "1"
 $env:AI_COVER_URL = $Url
 $ServerExitCode = 0
 try {
-    & $VenvPython -m uvicorn backend.server:app --host 127.0.0.1 --port $Port --no-use-colors
+    & $VenvPython -m uvicorn backend.server:app --host 127.0.0.1 --port $Port --no-use-colors --timeout-graceful-shutdown 3
     if ($null -ne $LASTEXITCODE) {
         $ServerExitCode = [int]$LASTEXITCODE
     }

@@ -85,30 +85,39 @@ def download_hf_file(
     last_emit = 0.0
     done = 0
 
-    with urllib.request.urlopen(req, timeout=60) as resp, local_part.open("wb") as out_fp:
-        total = int(resp.headers.get("Content-Length") or 0)
-        while True:
-            chunk = resp.read(524288)
-            if not chunk:
-                break
-            out_fp.write(chunk)
-            done += len(chunk)
-            now = time.monotonic()
-            if now - last_emit >= 0.4 or (total and done >= total):
-                last_emit = now
-                elapsed = max(0.05, now - t0)
-                speed_mb = (done / (1024 * 1024)) / elapsed
-                mb_done = done / (1024 * 1024)
-                if total > 0:
-                    ratio = min(1.0, done / total)
-                    pct = int(lo + (hi - lo) * ratio)
-                    mb_tot = total / (1024 * 1024)
-                    emit_progress(
-                        pct,
-                        f"[{idx}/{total_files}] 下载 {filename} · {mb_done:.1f}/{mb_tot:.1f} MB ({int(ratio * 100)}%) · {speed_mb:.1f} MB/s",
-                    )
-                else:
-                    emit_progress(lo, f"[{idx}/{total_files}] 下载 {filename} · {mb_done:.1f} MB · {speed_mb:.1f} MB/s")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, local_part.open("wb") as out_fp:
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            while True:
+                chunk = resp.read(524288)
+                if not chunk:
+                    break
+                out_fp.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if now - last_emit >= 0.4 or (total and done >= total):
+                    last_emit = now
+                    elapsed = max(0.05, now - t0)
+                    speed_mb = (done / (1024 * 1024)) / elapsed
+                    mb_done = done / (1024 * 1024)
+                    if total > 0:
+                        ratio = min(1.0, done / total)
+                        pct = int(lo + (hi - lo) * ratio)
+                        mb_tot = total / (1024 * 1024)
+                        emit_progress(
+                            pct,
+                            f"[{idx}/{total_files}] 下载 {filename} · {mb_done:.1f}/{mb_tot:.1f} MB ({int(ratio * 100)}%) · {speed_mb:.1f} MB/s",
+                        )
+                    else:
+                        emit_progress(lo, f"[{idx}/{total_files}] 下载 {filename} · {mb_done:.1f} MB · {speed_mb:.1f} MB/s")
+        if total > 0 and done != total:
+            raise RuntimeError(f"下载不完整 ({done}/{total} bytes): {rel_path}")
+    except Exception:
+        local_part.unlink(missing_ok=True)
+        raise
 
 
 def _sanitize_prefix_part(part: str) -> str:

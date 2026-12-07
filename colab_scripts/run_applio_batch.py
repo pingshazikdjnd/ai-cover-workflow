@@ -126,6 +126,7 @@ def _run_main() -> None:
 
     results = []
     written_files: list[dict] = []
+    used_out_names: set[str] = set()
     total_inputs = 0
     total_done = 0
     total_skipped = 0
@@ -178,8 +179,47 @@ def _run_main() -> None:
         fail_count = 0
         for idx, audio_path in enumerate(audio_files, start=1):
             wav_name = safe_applio_wav_name(audio_path.stem, model_tag, append_model_name)
+            ext_lower = export_format.lower()
             out_wav_arg = out_batch / wav_name
-            actual_ext_file = out_wav_arg.with_suffix(f".{export_format.lower()}")
+            actual_ext_file = out_wav_arg.with_suffix(f".{ext_lower}")
+            if actual_ext_file.name.lower() in used_out_names:
+                base_stem = Path(wav_name).stem
+                if base_stem.lower().endswith("_output"):
+                    stem_head = base_stem[:-7]
+                    tail_tag = "_output"
+                else:
+                    stem_head = base_stem
+                    tail_tag = ""
+
+                def _fit_cand_stem(extra: str) -> str:
+                    tail = f"{extra}{tail_tag}"
+                    cand_full = f"{stem_head}{tail}.{ext_lower}"
+                    if len(cand_full.encode("utf-8")) <= MAX_OUT_UTF8_BYTES and len(cand_full) <= MAX_OUT_CHARS:
+                        return f"{stem_head}{tail}"
+                    tail_with_ext = f"{tail}.{ext_lower}"
+                    avail_b = max(16, MAX_OUT_UTF8_BYTES - len(tail_with_ext.encode("utf-8")))
+                    avail_c = max(8, MAX_OUT_CHARS - len(tail_with_ext))
+                    s = stem_head[:avail_c]
+                    while len(s.encode("utf-8")) > avail_b and s:
+                        s = s[:-1]
+                    return f"{s.rstrip(' _-.')}{tail}"
+
+                cand_stem = _fit_cand_stem(f"_{sub_name}")
+                cand_name = f"{cand_stem}.{ext_lower}"
+                if cand_name.lower() in used_out_names:
+                    seq_idx = 2
+                    while True:
+                        numbered_stem = _fit_cand_stem(f"_{sub_name}_{seq_idx}")
+                        numbered_name = f"{numbered_stem}.{ext_lower}"
+                        if numbered_name.lower() not in used_out_names:
+                            cand_stem = numbered_stem
+                            cand_name = numbered_name
+                            break
+                        seq_idx += 1
+                wav_name = f"{cand_stem}.wav"
+                out_wav_arg = out_batch / wav_name
+                actual_ext_file = out_wav_arg.with_suffix(f".{ext_lower}")
+            used_out_names.add(actual_ext_file.name.lower())
             if not overwrite and actual_ext_file.exists() and actual_ext_file.stat().st_size > 1024:
                 log(f"  [{idx}/{len(audio_files)}] [跳过] 已存在: {actual_ext_file.name}")
                 skip_count += 1

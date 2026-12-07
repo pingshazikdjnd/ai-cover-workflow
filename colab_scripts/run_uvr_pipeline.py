@@ -235,6 +235,7 @@ def run_stage(
             "failed_files": [],
             "total": len(inputs),
             "written_files": [],
+            "outer_written_files": [],
         }
 
     tmp_stage_dir = TMP_OUT_BASE / f"stage_{stage_idx}"
@@ -256,6 +257,7 @@ def run_stage(
     processed = 0
     failed_files: list[str] = []
     written_files: list[dict] = []
+    outer_written_files: list[dict] = []
     for idx, audio_path in enumerate(todo, start=1):
         st = time.time()
         log(f"  [{idx}/{len(todo)}] 正在处理: {audio_path.name}")
@@ -273,7 +275,8 @@ def run_stage(
             )
             grouped_hit = next((p for p in existing_before if p.parent in extra_dirs), None)
             sep_input = audio_path
-            if len(audio_path.stem.encode("utf-8")) > 130:
+            raw_san = re.sub(r"_+", "_", audio_path.stem).strip("_. ") or audio_path.stem
+            if len(audio_path.stem.encode("utf-8")) > 130 or raw_san != audio_path.stem:
                 TMP_IN_BASE.mkdir(parents=True, exist_ok=True)
                 work_input = TMP_IN_BASE / f"in_s{stage_idx}_{idx}{audio_path.suffix}"
                 work_input.unlink(missing_ok=True)
@@ -286,6 +289,7 @@ def run_stage(
             moved_primary = 0
             moved_primary_paths: list[Path] = []
             song_written_primary: list[dict] = []
+            song_written_outer: list[dict] = []
             for raw_out in produced:
                 out_path = Path(raw_out)
                 if not out_path.is_absolute():
@@ -293,11 +297,11 @@ def run_stage(
                 if not out_path.exists() or out_path.stat().st_size == 0:
                     continue
                 matched_prefix = (
-                    work_input.stem
-                    if (work_input is not None and out_path.name.startswith(work_input.stem))
+                    sep_stem
+                    if out_path.name.startswith(sep_stem)
                     else (
                         san_sep_stem
-                        if (work_input is not None and out_path.name.startswith(san_sep_stem))
+                        if out_path.name.startswith(san_sep_stem)
                         else ""
                     )
                 )
@@ -331,13 +335,23 @@ def run_stage(
                     log(f"    -> [{tag_label}] {dst.parent.name}/{dst.name}")
                 else:
                     dst = outer_output_dir / target_name
+                    file_size = int(out_path.stat().st_size)
+                    file_md5 = _file_md5(out_path)
                     copy_to_drive(out_path, dst)
                     out_path.unlink(missing_ok=True)
+                    song_written_outer.append(
+                        {
+                            "rel_path": dst.relative_to(drive_root).as_posix(),
+                            "size": file_size,
+                            "md5": file_md5,
+                        }
+                    )
                     log(f"    -> [外层保留] {dst.parent.name}/{dst.name}")
 
             if moved_primary == 0:
                 raise RuntimeError(f"未识别到主目标干声标签 {primary_tokens}")
             written_files.extend(song_written_primary)
+            outer_written_files.extend(song_written_outer)
             if overwrite and existing_before:
                 for old_file in existing_before:
                     if old_file.exists() and old_file.resolve() not in moved_primary_paths:
@@ -366,6 +380,7 @@ def run_stage(
         "failed_files": failed_files,
         "total": len(inputs),
         "written_files": written_files,
+        "outer_written_files": outer_written_files,
     }
 
 
@@ -438,10 +453,12 @@ def _run_main() -> None:
 
     all_failed_files: list[str] = []
     all_written_files: list[dict] = []
+    all_outer_written_files: list[dict] = []
     any_processed = False
     for st_res in summary.values():
         all_failed_files.extend(st_res.get("failed_files") or [])
         all_written_files.extend(st_res.get("written_files") or [])
+        all_outer_written_files.extend(st_res.get("outer_written_files") or [])
         if st_res.get("processed", 0) > 0:
             any_processed = True
 
@@ -458,6 +475,7 @@ def _run_main() -> None:
                 "batch_name": batch_name,
                 "summary": summary,
                 "written_files": all_written_files,
+                "outer_written_files": all_outer_written_files,
                 "partial_failure": bool(all_failed_files),
                 "failed_count": len(all_failed_files),
                 "failed_files": all_failed_files,

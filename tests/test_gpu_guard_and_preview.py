@@ -402,9 +402,14 @@ def test_preview_audio_endpoint_validation_caching_and_range_requests(
     tmp_up: Path = isolated_env["tmp_up"]
 
     rclone_calls: list[list[str]] = []
+    grouped_moved = False
     payload_bytes = b"RIFF" + b"0123456789ABCDEF" * 64
 
     async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        nonlocal grouped_moved
+        if extra_args and extra_args[0] == "moveto":
+            grouped_moved = True
+            return 0, "", ""
         assert kwargs.get("track_as_job") is False
         rclone_calls.append(list(extra_args))
         assert extra_args[0] == "copyto"
@@ -414,7 +419,25 @@ def test_preview_audio_endpoint_validation_caching_and_range_requests(
         dst_path.write_bytes(payload_bytes)
         return 0, "", ""
 
+    async def fake_list_dry(_cfg, batch_name: str, **_kwargs):
+        rel = "女声/我的测试_vocal.wav" if grouped_moved else "我的测试_vocal.wav"
+        grp = "female" if grouped_moved else "unassigned"
+        return {
+            "ok": True,
+            "batch_name": batch_name,
+            "exists": True,
+            "files": [
+                {
+                    "filename": "我的测试_vocal.wav",
+                    "size_mb": 1.0,
+                    "group": grp,
+                    "rel_path": rel,
+                }
+            ],
+        }
+
     monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    monkeypatch.setattr(gdrive, "list_dry_vocals", fake_list_dry)
 
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
         # 1. Path traversal, unauthorized subdir, and non-audio extension rejected with 400
@@ -441,7 +464,17 @@ def test_preview_audio_endpoint_validation_caching_and_range_requests(
         cached_files = list((tmp_up / "preview_cache").glob("*我的测试_vocal.wav"))
         assert len(cached_files) == 1
 
-        # 3. After moving into 女声/, cache key stays identical (zero duplicate download) + HTTP 206 Range works
+        # 3. Grouping move via apply_gender_grouping renames cached file cleanly (zero duplicate download) + HTTP 206 Range works
+        r_grp = client.post(
+            "/api/drive/group-gender",
+            json={"batch_name": " ok_batch", "assignments": {"我的测试_vocal.wav": "female"}},
+            headers=HDRS,
+        )
+        assert r_grp.status_code == 200
+        moved_cached_files = list((tmp_up / "preview_cache").glob("*我的测试_vocal.wav"))
+        assert len(moved_cached_files) == 1
+        assert moved_cached_files[0] != cached_files[0]
+
         r_range = client.get(
             "/api/drive/preview-audio",
             params={"kind": "dry", "batch_name": " ok_batch", "rel_path": "女声/我的测试_vocal.wav"},
@@ -457,7 +490,7 @@ def test_preview_audio_endpoint_validation_caching_and_range_requests(
             batch_name=" ok_batch",
             filenames=["女声/我的测试_vocal.wav"],
         )
-        assert not cached_files[0].exists()
+        assert not moved_cached_files[0].exists()
 
         # 5. Output preview fetches from output_dir cleanly
         r_out = client.get(

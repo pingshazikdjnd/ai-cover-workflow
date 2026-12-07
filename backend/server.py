@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -45,7 +46,7 @@ from backend.config import (
     save_config,
 )
 from backend.jobs import JobState, LogHub
-from backend.proc_utils import kill_proc_tree_async
+from backend.proc_utils import kill_pid_tree_sync, kill_proc_tree_async
 
 def _disable_windows_quick_edit() -> None:
     """Prevents accidental clicks in cmd.exe from pausing stdout and freezing uvicorn."""
@@ -84,17 +85,49 @@ def _cleanup_upload_tmp_dir() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _cancel_in_progress, _cancel_done_event, _session_stop_in_progress
+    global _cancel_in_progress, _cancel_done_event, _session_stop_in_progress, _grouping_in_progress, _pick_folder_proc
     global _shutdown_triggered, _last_activity_ts, _no_client_idle_since, _idle_warning_stage, _idle_reaper_task
     _disable_windows_quick_edit()
     _register_windows_console_handler()
+    hub.reset_shutdown()
     _cancel_in_progress = False
     _cancel_done_event = None
     _session_stop_in_progress = False
+    _grouping_in_progress = False
+    _pick_folder_proc = None
     _shutdown_triggered = False
     _last_activity_ts = time.monotonic()
     _no_client_idle_since = None
     _idle_warning_stage = 0
+    loop = asyncio.get_running_loop()
+    saved_signal_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev_handler = signal.getsignal(sig)
+                saved_signal_handlers[sig] = prev_handler
+
+                def _make_sig_handler(orig_handler: Any):
+                    def _handler(signum: int, frame: Any) -> Any:
+                        try:
+                            if not loop.is_closed():
+                                loop.call_soon_threadsafe(hub.close)
+                        except Exception:
+                            pass
+                        if callable(orig_handler):
+                            return orig_handler(signum, frame)
+                        if orig_handler == signal.SIG_DFL and signum == signal.SIGINT:
+                            raise KeyboardInterrupt()
+                        return None
+
+                    return _handler
+
+                signal.signal(sig, _make_sig_handler(prev_handler))
+            except (ValueError, OSError):
+                pass
     load_config()
     cfg_warn = consume_config_warning()
     if cfg_warn:
@@ -116,6 +149,13 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        hub.close()
+        if threading.current_thread() is threading.main_thread():
+            for sig, prev_handler in saved_signal_handlers.items():
+                try:
+                    signal.signal(sig, prev_handler)
+                except (ValueError, OSError):
+                    pass
         if _idle_reaper_task is not None and not _idle_reaper_task.done():
             _idle_reaper_task.cancel()
             try:
@@ -150,7 +190,14 @@ async def lifespan(_app: FastAPI):
         if _cancel_done_event is not None:
             _cancel_done_event.set()
             _cancel_done_event = None
+        if _pick_folder_proc is not None:
+            try:
+                await kill_proc_tree_async(_pick_folder_proc, hub=hub)
+            except Exception:
+                pass
+            _pick_folder_proc = None
         _session_stop_in_progress = False
+        _grouping_in_progress = False
         _cleanup_upload_tmp_dir()
         _emergency_shutdown_sync("lifespan_exit")
 
@@ -209,10 +256,12 @@ hub = LogHub()
 colab = ColabManager(hub)
 gdrive = DriveManager(hub)
 _pick_folder_lock = asyncio.Lock()
+_pick_folder_proc: Optional[asyncio.subprocess.Process] = None
 _job_lock = asyncio.Lock()
 _cancel_in_progress: bool = False
 _cancel_done_event: Optional[asyncio.Event] = None
 _session_stop_in_progress: bool = False
+_grouping_in_progress: bool = False
 _shutdown_lock = threading.Lock()
 _shutdown_triggered: bool = False
 _console_ctrl_handler_ref: Any = None
@@ -248,6 +297,11 @@ def _emergency_shutdown_sync(reason: str = "shutdown") -> None:
         pass
     try:
         gdrive.kill_active_procs_sync()
+    except Exception:
+        pass
+    try:
+        if _pick_folder_proc is not None and _pick_folder_proc.returncode is None:
+            kill_pid_tree_sync(getattr(_pick_folder_proc, "pid", None))
     except Exception:
         pass
 
@@ -321,6 +375,7 @@ async def _stop_idle_session_safely(cfg: AppConfig, reason: str, warn_msg: str) 
             hub.active_job_id is not None
             or _cancel_in_progress
             or _session_stop_in_progress
+            or _grouping_in_progress
             or colab._mount_in_progress
             or not colab.gpu_active
         ):
@@ -349,6 +404,7 @@ async def _idle_reaper_tick(now: Optional[float] = None) -> None:
         hub.active_job_id is not None
         or _cancel_in_progress
         or _session_stop_in_progress
+        or _grouping_in_progress
         or colab._mount_in_progress
     )
     if is_busy or not colab.gpu_active:
@@ -648,6 +704,11 @@ def _ensure_not_busy(*, allow_pending_auth: bool = False) -> None:
             status_code=409,
             detail="正在释放 Colab GPU 会话，请稍候完成后再试。",
         )
+    if _grouping_in_progress:
+        raise HTTPException(
+            status_code=409,
+            detail="正在保存男女声分组（Google Drive 云端移动中），请稍候完成后再试。",
+        )
     if getattr(colab, "_mount_in_progress", False):
         raise HTTPException(
             status_code=409,
@@ -766,6 +827,15 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     )
     if any(not str(v or "").strip("/") or not str(v or "").strip() for v in folder_values):
         raise HTTPException(status_code=400, detail="Google Drive 各阶段目录名不能为空，请填写有效文件夹名。")
+    download_dir_raw = (new_cfg.download_dir or "").strip()
+    if download_dir_raw:
+        try:
+            validate_local_target_dir(download_dir_raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        new_cfg.download_dir = download_dir_raw
+    else:
+        new_cfg.download_dir = ""
     old_cfg = load_config()
     new_cfg.rclone_client_id = (new_cfg.rclone_client_id or "").strip()
     incoming_secret = (new_cfg.rclone_client_secret or "").strip()
@@ -789,8 +859,11 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
         if (
             old_cfg.rclone_remote != saved.rclone_remote
             or old_cfg.folders != saved.folders
-        ) and hasattr(gdrive, "bump_workspace_epoch"):
-            gdrive.bump_workspace_epoch()
+        ):
+            if hasattr(gdrive, "bump_workspace_epoch"):
+                gdrive.bump_workspace_epoch()
+            if hasattr(gdrive, "invalidate_preview_cache"):
+                gdrive.invalidate_preview_cache()
     if old_cfg.session_name != saved.session_name or old_cfg.folders.drive_root != saved.folders.drive_root:
         colab.drive_mounted = False
     if (
@@ -906,7 +979,7 @@ async def install_colab_tool() -> dict[str, Any]:
 @app.post("/api/drive/auth")
 async def drive_auth() -> dict[str, Any]:
     async with _job_lock:
-        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
+        if _cancel_in_progress or _session_stop_in_progress or _grouping_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
             raise HTTPException(
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再授权或切换云盘账号。",
@@ -917,6 +990,7 @@ async def drive_auth() -> dict[str, Any]:
         can_commit = lambda: not (
             _cancel_in_progress
             or _session_stop_in_progress
+            or _grouping_in_progress
             or hub.active_job_id is not None
             or colab._mount_in_progress
         )
@@ -932,7 +1006,7 @@ async def drive_auth() -> dict[str, Any]:
 @app.post("/api/auth/login")
 async def auth_login() -> dict[str, Any]:
     async with _job_lock:
-        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
+        if _cancel_in_progress or _session_stop_in_progress or _grouping_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
             raise HTTPException(
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再登录/切号。",
@@ -967,16 +1041,17 @@ async def cancel_auth() -> dict[str, Any]:
 @app.post("/api/auth/logout")
 async def auth_logout() -> dict[str, Any]:
     async with _job_lock:
-        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
-            raise HTTPException(
-                status_code=409,
-                detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再退出账号。",
-            )
+        _ensure_not_busy()
+        colab._auth_starting = getattr(colab, "_auth_starting", 0) + 1
     cfg = load_config()
     try:
         msg = await colab.logout(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    finally:
+        colab._auth_starting = max(0, getattr(colab, "_auth_starting", 1) - 1)
     return {"ok": True, "message": msg}
 
 
@@ -1188,6 +1263,10 @@ async def _await_thread_cancel_safe(
         task = asyncio.ensure_future(asyncio.to_thread(func, *args))
     try:
         return await asyncio.shield(task)
+    except RuntimeError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
+        raise
     except asyncio.CancelledError as cancel_exc:
         if cancel_event is not None:
             cancel_event.set()
@@ -1675,6 +1754,7 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
 
         async def _work(job_id: str) -> dict[str, Any]:
             written_files: list[dict[str, Any]] = []
+            outer_written_files: list[dict[str, Any]] = []
             try:
                 await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
                 res = await colab.exec_json_script(
@@ -1691,6 +1771,7 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
                     stream_logs=True,
                 )
                 written_files = res.get("written_files") or []
+                outer_written_files = res.get("outer_written_files") or []
             finally:
                 if written_files or req.overwrite:
                     gdrive.invalidate_preview_cache(
@@ -1698,10 +1779,11 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
                         batch_name=clean_batch,
                         filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
                     )
+            verify_files = list(written_files) + list(outer_written_files)
             await _verify_remote_and_auto_stop(
                 cfg,
                 "",
-                written_files,
+                verify_files,
                 auto_stop=auto_stop,
                 stop_log_msg="分离完成，云盘落盘核验通过，按设置自动释放 Colab GPU 运行时...",
                 job_id=job_id,
@@ -1724,9 +1806,13 @@ async def list_dry_vocals(batch_name: str) -> dict[str, Any]:
 
 @app.post("/api/drive/group-gender")
 async def apply_gender_grouping(req: GenderGroupRequest) -> dict[str, Any]:
+    global _grouping_in_progress
     touch_activity()
-    clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
-    cfg = load_config()
+    async with _job_lock:
+        _ensure_not_busy()
+        clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
+        cfg = load_config()
+        _grouping_in_progress = True
     try:
         res = await gdrive.apply_gender_grouping(cfg, clean_batch, req.assignments)
         hub.log(
@@ -1736,6 +1822,9 @@ async def apply_gender_grouping(req: GenderGroupRequest) -> dict[str, Any]:
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        async with _job_lock:
+            _grouping_in_progress = False
 
 
 @app.get("/api/applio/models")
@@ -1956,14 +2045,21 @@ async def preview_audio(
 @app.post("/api/local/pick-folder")
 async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
     """Opens a native Windows folder selection dialog on top of the browser."""
+    global _pick_folder_proc
     if _pick_folder_lock.locked():
         raise HTTPException(status_code=409, detail="文件夹选择窗口已打开，请先完成或关闭当前选择框。")
 
     async with _pick_folder_lock:
         cfg = load_config()
-        init_dir = (req.initial_dir or cfg.download_dir or str(DOWNLOADS_DIR)).strip()
-        if not Path(init_dir).is_dir():
-            init_dir = str(Path.home())
+        raw_init = (req.initial_dir or cfg.download_dir or str(DOWNLOADS_DIR)).strip()
+        init_dir = str(Path.home())
+        if raw_init:
+            try:
+                cand_init = validate_local_target_dir(raw_init)
+                if await asyncio.to_thread(cand_init.is_dir):
+                    init_dir = str(cand_init)
+            except ValueError:
+                pass
 
         script = (
             "import json, sys, tkinter as tk\n"
@@ -1988,21 +2084,33 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
             stderr=asyncio.subprocess.PIPE,
             env=child_env,
         )
+        _pick_folder_proc = proc
         try:
             out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=300.0)
         except asyncio.TimeoutError:
             await kill_proc_tree_async(proc, hub=hub)
             raise HTTPException(status_code=408, detail="等待选择文件夹超时，请重试。")
+        except asyncio.CancelledError:
+            with _shield_cancel_scope():
+                await kill_proc_tree_async(proc, hub=hub)
+            raise
+        finally:
+            if _pick_folder_proc is proc:
+                _pick_folder_proc = None
 
         if proc.returncode != 0:
             raise HTTPException(
                 status_code=500,
                 detail=f"无法打开系统文件夹选择框：{err_bytes.decode('utf-8', errors='replace')[:200]}",
             )
-        data = json.loads(out_bytes.decode("utf-8", errors="replace").strip() or "{}")
+        data = json.loads(out_bytes.decode("utf-8", errors='replace').strip() or "{}")
         chosen = (data.get("path") or "").strip()
         if chosen:
-            chosen = str(Path(chosen))
+            try:
+                validated_chosen = validate_local_target_dir(chosen)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            chosen = str(validated_chosen)
             if req.save_as_default:
                 cfg.download_dir = chosen
                 save_config(cfg)
@@ -2048,14 +2156,18 @@ async def recent_logs(limit: int = 300) -> dict[str, Any]:
 
 
 @app.get("/api/events")
-async def stream_events() -> StreamingResponse:
+async def stream_events(request: Request) -> StreamingResponse:
     async def event_gen():
+        if getattr(hub, "_closing", False) or await request.is_disconnected():
+            return
         hello = {
             "type": "hello",
             "pending_auth": colab.pending_auth or gdrive.pending_auth,
         }
         yield f"data: {json.dumps(hello, ensure_ascii=False)}\n\n"
         async for item in hub.subscribe():
+            if await request.is_disconnected():
+                break
             if item is None:
                 yield ": ping\n\n"
             else:

@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shutil
+import threading
+import uuid
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -97,6 +99,7 @@ class AppConfig(BaseModel):
 
 
 _CONFIG_LOAD_WARNING: Optional[str] = None
+_CONFIG_LOCK = threading.Lock()
 
 
 def consume_config_warning() -> Optional[str]:
@@ -108,29 +111,39 @@ def consume_config_warning() -> Optional[str]:
 
 def load_config() -> AppConfig:
     global _CONFIG_LOAD_WARNING
-    if CONFIG_PATH.exists():
-        try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            return AppConfig.model_validate(raw)
-        except Exception as exc:
-            bak_path = CONFIG_PATH.with_name("config.json.bak")
+    with _CONFIG_LOCK:
+        if CONFIG_PATH.exists():
             try:
-                shutil.copyfile(CONFIG_PATH, bak_path)
-            except Exception:
-                pass
-            _CONFIG_LOAD_WARNING = (
-                f"读取 config.json 失败（已保留原文件并备份为 config.json.bak），"
-                f"当前临时使用默认配置：{exc}"
-            )
-            return AppConfig()
+                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                return AppConfig.model_validate(raw)
+            except Exception as exc:
+                bak_path = CONFIG_PATH.with_name("config.json.bak")
+                try:
+                    if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_size > 0:
+                        shutil.copyfile(CONFIG_PATH, bak_path)
+                except Exception:
+                    pass
+                _CONFIG_LOAD_WARNING = (
+                    f"读取 config.json 失败（已保留原文件并备份为 config.json.bak），"
+                    f"当前临时使用默认配置：{exc}"
+                )
+                return AppConfig()
     cfg = AppConfig()
     save_config(cfg)
     return cfg
 
 
 def save_config(cfg: AppConfig) -> AppConfig:
-    CONFIG_PATH.write_text(
-        json.dumps(cfg.model_dump(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    payload = json.dumps(cfg.model_dump(), ensure_ascii=False, indent=2)
+    tmp_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{uuid.uuid4().hex}.tmp")
+    with _CONFIG_LOCK:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     return cfg

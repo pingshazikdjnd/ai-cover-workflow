@@ -48,6 +48,23 @@ class LogHub:
         self._active_task: Optional[asyncio.Task[Any]] = None
         self._cancelled_jobs: set[str] = set()
         self._cancelling_jobs: set[str] = set()
+        self._closing: bool = False
+
+    def reset_shutdown(self) -> None:
+        self._closing = False
+
+    def close(self) -> None:
+        self._closing = True
+        sentinel = {"type": "_shutdown"}
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(sentinel)
+            except asyncio.QueueFull:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(sentinel)
+                except (asyncio.QueueEmpty, asyncio.QueueFull):
+                    pass
 
     def create_job(self, kind: str, title: str) -> JobState:
         job = JobState(id=uuid.uuid4().hex[:10], kind=kind, title=title)
@@ -206,14 +223,21 @@ class LogHub:
         return self._global_logs[-limit:]
 
     async def subscribe(self, heartbeat_sec: float = 20.0) -> AsyncIterator[Optional[dict[str, Any]]]:
+        if self._closing:
+            return
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=500)
         self._subscribers.add(q)
         try:
-            while True:
+            while not self._closing:
                 try:
                     item = await asyncio.wait_for(q.get(), timeout=heartbeat_sec)
-                    yield item
                 except asyncio.TimeoutError:
+                    if self._closing:
+                        break
                     yield None
+                    continue
+                if self._closing or (isinstance(item, dict) and item.get("type") == "_shutdown"):
+                    break
+                yield item
         finally:
             self._subscribers.discard(q)

@@ -136,6 +136,7 @@ class ColabManager:
         self._live_procs: set[asyncio.subprocess.Process] = set()
         self._auth_lock = asyncio.Lock()
         self._auth_starting: int = 0
+        self._status_epoch: int = 0
 
     def _mark_gpu_state(
         self,
@@ -145,6 +146,7 @@ class ColabManager:
         started_here: Optional[bool] = None,
         orphan: Optional[bool] = None,
     ) -> None:
+        self._status_epoch += 1
         self.gpu_active = bool(active)
         if started_here is not None:
             self.started_in_this_run = started_here
@@ -186,6 +188,7 @@ class ColabManager:
         return killed or bool(seen_pids)
 
     def invalidate_status_cache(self) -> None:
+        self._status_epoch += 1
         self._status_cache = None
         self._last_failed_status = None
 
@@ -535,6 +538,8 @@ class ColabManager:
 
         if fast and not force:
             if self._bg_status_task is None or self._bg_status_task.done():
+                warm_epoch = self._status_epoch
+
                 async def _warm_colab() -> None:
                     try:
                         await self.get_account_status(cfg, force=True, fast=False)
@@ -555,7 +560,8 @@ class ColabManager:
                             "raw_whoami": "",
                             "error": str(exc),
                         }
-                        self._last_failed_status = (time.time(), err_res)
+                        if warm_epoch == self._status_epoch:
+                            self._last_failed_status = (time.time(), err_res)
                         self.hub.log(f"后台检测 Colab 状态失败：{exc}", level="warn")
                     finally:
                         self.hub.emit_event("status_refresh", {})
@@ -579,148 +585,204 @@ class ColabManager:
                 "orphan_detected": self.orphan_detected,
             }
 
-        whoami_res, sessions_res = await asyncio.gather(
-            self._run_simple(cfg, ["whoami"], timeout=30.0),
-            self._run_simple(cfg, ["sessions"], timeout=30.0),
-            return_exceptions=True,
-        )
-        if isinstance(whoami_res, Exception):
-            err_res = {
-                "installed": True,
-                "logged_in": False,
-                "checking": False,
-                "email": None,
-                "expires_in": None,
-                "usage": "",
-                "session_name": cfg.session_name,
-                "session_active": False,
-                "session_info": "",
-                "session_hardware": "",
-                "drive_mounted": False,
-                "pending_auth": self.pending_auth,
-                "raw_whoami": "",
-                "error": str(whoami_res),
-                "gpu_active": self.gpu_active,
-                "orphan_detected": self.orphan_detected,
-            }
-            self._last_failed_status = (time.time(), err_res)
-            return err_res
-
-        rc, out = whoami_res
-        email = None
-        expires_in = None
-        logged_in = False
-        if rc == 0:
-            for line in out.splitlines():
-                if line.startswith("Email:"):
-                    email = line.split(":", 1)[1].strip()
-                    logged_in = True
-                elif line.startswith("Expires in:"):
-                    expires_in = line.split(":", 1)[1].strip()
-
-        if isinstance(sessions_res, Exception):
-            if logged_in and self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
-                prev = self._status_cache[1]
-                session_active = bool(prev.get("session_active"))
-                return {
+        for _attempt in range(2):
+            epoch = self._status_epoch
+            whoami_res, sessions_res = await asyncio.gather(
+                self._run_simple(cfg, ["whoami"], timeout=30.0),
+                self._run_simple(cfg, ["sessions"], timeout=30.0),
+                return_exceptions=True,
+            )
+            stale = epoch != self._status_epoch
+            if isinstance(whoami_res, Exception):
+                if stale and _attempt == 0:
+                    continue
+                err_res = {
                     "installed": True,
-                    "logged_in": True,
+                    "logged_in": False,
+                    "checking": False,
+                    "email": None,
+                    "expires_in": None,
+                    "usage": "",
+                    "session_name": cfg.session_name,
+                    "session_active": False,
+                    "session_info": "",
+                    "session_hardware": "",
+                    "drive_mounted": False,
+                    "pending_auth": self.pending_auth,
+                    "raw_whoami": "",
+                    "error": str(whoami_res),
+                    "gpu_active": self.gpu_active,
+                    "orphan_detected": self.orphan_detected,
+                }
+                if not stale:
+                    self._last_failed_status = (time.time(), err_res)
+                return err_res
+
+            rc, out = whoami_res
+            email = None
+            expires_in = None
+            logged_in = False
+            if rc == 0:
+                for line in out.splitlines():
+                    if line.startswith("Email:"):
+                        email = line.split(":", 1)[1].strip()
+                        logged_in = True
+                    elif line.startswith("Expires in:"):
+                        expires_in = line.split(":", 1)[1].strip()
+
+            if isinstance(sessions_res, Exception):
+                if stale:
+                    if _attempt == 0:
+                        continue
+                    return {
+                        "installed": True,
+                        "logged_in": logged_in,
+                        "checking": False,
+                        "email": email,
+                        "expires_in": expires_in,
+                        "usage": "",
+                        "session_name": cfg.session_name,
+                        "session_active": self.gpu_active,
+                        "session_info": "",
+                        "session_hardware": "",
+                        "drive_mounted": self.drive_mounted and self.gpu_active,
+                        "pending_auth": self.pending_auth,
+                        "raw_whoami": "",
+                        "warning": str(sessions_res),
+                        "gpu_active": self.gpu_active,
+                        "orphan_detected": self.orphan_detected,
+                    }
+                if logged_in and self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
+                    prev = self._status_cache[1]
+                    session_active = bool(prev.get("session_active"))
+                    return {
+                        "installed": True,
+                        "logged_in": True,
+                        "checking": False,
+                        "email": email,
+                        "expires_in": expires_in,
+                        "usage": "",
+                        "session_name": cfg.session_name,
+                        "session_active": session_active,
+                        "session_info": prev.get("session_info", ""),
+                        "session_hardware": prev.get("session_hardware", ""),
+                        "drive_mounted": self.drive_mounted and session_active,
+                        "pending_auth": self.pending_auth,
+                        "raw_whoami": "",
+                        "warning": str(sessions_res),
+                        "gpu_active": self.gpu_active,
+                        "orphan_detected": self.orphan_detected,
+                    }
+                err_res = {
+                    "installed": True,
+                    "logged_in": False,
+                    "checking": False,
+                    "email": None,
+                    "expires_in": None,
+                    "usage": "",
+                    "session_name": cfg.session_name,
+                    "session_active": False,
+                    "session_info": "",
+                    "session_hardware": "",
+                    "drive_mounted": False,
+                    "pending_auth": self.pending_auth,
+                    "raw_whoami": "",
+                    "error": str(sessions_res),
+                    "gpu_active": self.gpu_active,
+                    "orphan_detected": self.orphan_detected,
+                }
+                self._last_failed_status = (time.time(), err_res)
+                return err_res
+
+            rc_s, sessions_text = sessions_res
+            session_active = False
+            session_line = ""
+            session_hardware = ""
+            warning: Optional[str] = None
+            sessions_failed = logged_in and rc_s != 0
+
+            if logged_in and rc_s == 0:
+                name_pat = re.compile(rf"(?:^|[\s\[|]){re.escape(cfg.session_name)}(?:$|[\s\]|])")
+                for line in sessions_text.splitlines():
+                    if name_pat.search(line):
+                        session_active = True
+                        session_line = line.strip()
+                        hw_m = re.search(r"Hardware:\s*([^|]+)", session_line)
+                        if hw_m:
+                            session_hardware = hw_m.group(1).strip()
+                        break
+
+            if stale:
+                if _attempt == 0:
+                    continue
+                if sessions_failed:
+                    tail_s = (sessions_text or "").strip()[-200:]
+                    warning = f"查询 Colab 会话状态失败 (exit={rc_s})" + (f": {tail_s}" if tail_s else "")
+                res: dict[str, Any] = {
+                    "installed": True,
+                    "logged_in": logged_in,
                     "checking": False,
                     "email": email,
                     "expires_in": expires_in,
                     "usage": "",
                     "session_name": cfg.session_name,
                     "session_active": session_active,
-                    "session_info": prev.get("session_info", ""),
-                    "session_hardware": prev.get("session_hardware", ""),
+                    "session_info": session_line,
+                    "session_hardware": session_hardware,
                     "drive_mounted": self.drive_mounted and session_active,
                     "pending_auth": self.pending_auth,
-                    "raw_whoami": "",
-                    "warning": str(sessions_res),
+                    "raw_whoami": out if not logged_in else "",
                     "gpu_active": self.gpu_active,
                     "orphan_detected": self.orphan_detected,
                 }
-            err_res = {
+                if warning:
+                    res["warning"] = warning
+                return res
+
+            if logged_in and rc_s == 0:
+                if session_active:
+                    self._mark_gpu_state(
+                        True,
+                        session_name=cfg.session_name,
+                        orphan=(not self.started_in_this_run),
+                    )
+                else:
+                    self.drive_mounted = False
+                    self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+            elif not logged_in and rc == 0:
+                self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+            elif sessions_failed:
+                if self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
+                    prev = self._status_cache[1]
+                    session_active = bool(prev.get("session_active"))
+                    session_line = prev.get("session_info", "")
+                    session_hardware = prev.get("session_hardware", "")
+                tail_s = (sessions_text or "").strip()[-200:]
+                warning = f"查询 Colab 会话状态失败 (exit={rc_s})" + (f": {tail_s}" if tail_s else "")
+
+            res = {
                 "installed": True,
-                "logged_in": False,
+                "logged_in": logged_in,
                 "checking": False,
-                "email": None,
-                "expires_in": None,
+                "email": email,
+                "expires_in": expires_in,
                 "usage": "",
                 "session_name": cfg.session_name,
-                "session_active": False,
-                "session_info": "",
-                "session_hardware": "",
-                "drive_mounted": False,
+                "session_active": session_active,
+                "session_info": session_line,
+                "session_hardware": session_hardware,
+                "drive_mounted": self.drive_mounted and session_active,
                 "pending_auth": self.pending_auth,
-                "raw_whoami": "",
-                "error": str(sessions_res),
+                "raw_whoami": out if not logged_in else "",
                 "gpu_active": self.gpu_active,
                 "orphan_detected": self.orphan_detected,
             }
-            self._last_failed_status = (time.time(), err_res)
-            return err_res
-
-        rc_s, sessions_text = sessions_res
-        session_active = False
-        session_line = ""
-        session_hardware = ""
-        warning: Optional[str] = None
-        sessions_failed = logged_in and rc_s != 0
-
-        if logged_in and rc_s == 0:
-            name_pat = re.compile(rf"(?:^|[\s\[|]){re.escape(cfg.session_name)}(?:$|[\s\]|])")
-            for line in sessions_text.splitlines():
-                if name_pat.search(line):
-                    session_active = True
-                    session_line = line.strip()
-                    hw_m = re.search(r"Hardware:\s*([^|]+)", session_line)
-                    if hw_m:
-                        session_hardware = hw_m.group(1).strip()
-                    break
-            if session_active:
-                self._mark_gpu_state(
-                    True,
-                    session_name=cfg.session_name,
-                    orphan=(not self.started_in_this_run),
-                )
+            if warning:
+                res["warning"] = warning
             else:
-                self.drive_mounted = False
-                self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
-        elif not logged_in and rc == 0:
-            self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
-        elif sessions_failed:
-            if self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
-                prev = self._status_cache[1]
-                session_active = bool(prev.get("session_active"))
-                session_line = prev.get("session_info", "")
-                session_hardware = prev.get("session_hardware", "")
-            tail_s = (sessions_text or "").strip()[-200:]
-            warning = f"查询 Colab 会话状态失败 (exit={rc_s})" + (f": {tail_s}" if tail_s else "")
-
-        res: dict[str, Any] = {
-            "installed": True,
-            "logged_in": logged_in,
-            "checking": False,
-            "email": email,
-            "expires_in": expires_in,
-            "usage": "",
-            "session_name": cfg.session_name,
-            "session_active": session_active,
-            "session_info": session_line,
-            "session_hardware": session_hardware,
-            "drive_mounted": self.drive_mounted and session_active,
-            "pending_auth": self.pending_auth,
-            "raw_whoami": out if not logged_in else "",
-            "gpu_active": self.gpu_active,
-            "orphan_detected": self.orphan_detected,
-        }
-        if warning:
-            res["warning"] = warning
-        else:
-            self._status_cache = (time.time(), res)
-            self._last_failed_status = None
-        return res
+                self._status_cache = (time.time(), res)
+                self._last_failed_status = None
+            return res
 
     async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
         """Launches interactive `colab whoami` and captures the OAuth URL for the UI."""
@@ -825,15 +887,42 @@ class ColabManager:
         return {"ok": True}
 
     async def logout(self, cfg: AppConfig) -> str:
-        self.drive_mounted = False
-        self.started_in_this_run = False
-        self.orphan_detected = False
-        self.invalidate_status_cache()
-        self._set_pending_auth(None)
-        rc, out = await self._run_simple(cfg, ["logout"], timeout=20.0, stream_logs=True)
-        self.invalidate_status_cache()
-        self.hub.emit_event("status_refresh", {})
-        return out or ("已退出当前账号。" if rc == 0 else f"退出失败 (code={rc})")
+        async with self._auth_lock:
+            old_proc = self._auth_proc
+            old_task = self._auth_reader_task
+            if (
+                old_proc is not None
+                and old_proc.returncode is None
+                and old_proc is not self._active_proc
+                and not self._mount_in_progress
+            ):
+                await self._kill_proc_tree_async(old_proc)
+            if old_task is not None and not old_task.done() and not self._mount_in_progress:
+                try:
+                    await asyncio.wait_for(asyncio.shield(old_task), timeout=1.0)
+                except Exception:
+                    pass
+            if self._auth_proc is old_proc and not self._mount_in_progress:
+                self._auth_proc = None
+
+            self.invalidate_status_cache()
+            if not self._mount_in_progress and (self.pending_auth or {}).get("kind") != "drive":
+                self._set_pending_auth(None)
+            rc, out = await self._run_simple(cfg, ["logout"], timeout=20.0, stream_logs=True)
+            self.invalidate_status_cache()
+            if rc != 0:
+                self.hub.emit_event("status_refresh", {})
+                tail = (out or "").strip()[-200:]
+                raise RuntimeError(f"退出 Colab 账号失败 (exit={rc})" + (f": {tail}" if tail else ""))
+            self.drive_mounted = False
+            if self.gpu_active:
+                self.hub.log(
+                    "退出 Colab 账号前检测到仍有未释放的 GPU 会话；已清零本地 GPU 状态记录（如需停机计费请登录原账号或手动在 Colab 控制台关闭）。",
+                    level="warn",
+                )
+            self._mark_gpu_state(False, session_name=cfg.session_name, started_here=False, orphan=False)
+            self.hub.emit_event("status_refresh", {})
+            return out or "已退出当前账号。"
 
     async def start_session(
         self,
@@ -876,6 +965,7 @@ class ColabManager:
         return {"ok": True, "output": out}
 
     async def stop_session(self, cfg: AppConfig, *, stop_all: bool = False) -> str:
+        self._status_epoch += 1
         args = ["stop", "--all"] if stop_all else ["stop", "-s", cfg.session_name]
         rc, out = await self._run_simple(cfg, args, timeout=30.0, stream_logs=True)
         low_out = (out or "").lower()
@@ -1133,9 +1223,7 @@ class ColabManager:
                     except json.JSONDecodeError:
                         parsed = None
 
-                if rc == 0:
-                    if parsed is None:
-                        return {"ok": True, "raw_output": out}
+                if rc == 0 and parsed is not None:
                     if parsed.get("ok") is False:
                         raise RuntimeError(parsed.get("error") or "远端任务返回失败。")
                     return parsed
@@ -1145,7 +1233,10 @@ class ColabManager:
 
                 is_ws_closed = any(tok in out for tok in WS_CLOSED_ERRORS)
                 is_transient_net = any(tok in out for tok in TRANSIENT_NET_ERRORS)
-                last_err = _summarize_error(out, rc)
+                if rc == 0 and parsed is None:
+                    last_err = f"远端脚本未返回有效 JSON 结果: {_summarize_error(out, rc)}"
+                else:
+                    last_err = _summarize_error(out, rc)
 
                 if attempt < max_attempts and (is_ws_closed or is_transient_net):
                     reason = (

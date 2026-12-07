@@ -13,6 +13,7 @@ const state = {
   selectSeq: 0,
   loadingBatchDetail: false,
   hasUnsavedGrouping: false,
+  savingGrouping: false,
   inFlightAction: false,
   batches: [],
   dryVocals: [],
@@ -340,7 +341,7 @@ function updateGuideAndFocus() {
     const btn = document.createElement("button");
     btn.className = `btn ${cls} btn-sm`;
     btn.textContent = label;
-    btn.disabled = running;
+    btn.disabled = running || state.savingGrouping;
     btn.onclick = onClick;
     actions.appendChild(btn);
   };
@@ -820,12 +821,12 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
       state.preview.output.cacheVer += 1;
       stopPreview("output");
     }
-    if (job.kind === "upload" && job.result?.batch_name) {
-      state.activeBatch = job.result.batch_name;
-    }
+    const nextBatch = (job.kind === "upload" && job.result?.batch_name)
+      ? job.result.batch_name
+      : state.activeBatch;
     if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
       await refreshBatches(true);
-      if (state.activeBatch) await onSelectBatch(state.activeBatch, true);
+      if (nextBatch) await onSelectBatch(nextBatch, true);
     }
     if (job.kind === "hf_import" || job.kind === "upload_model") {
       const importedFolder = job.result?.folder_name || "";
@@ -965,10 +966,10 @@ function renderStatus(status, activeJob, recentJobs = null) {
   $("btnCancelJob").classList.toggle("hidden", !running);
 
   let triggeredAutoLoad = false;
-  if (workspaceSwitched && running) {
+  if (workspaceSwitched && (running || state.savingGrouping)) {
     state.pendingWorkspaceReload = true;
   }
-  const shouldWorkspaceReload = driveOk && !running && (workspaceSwitched || state.pendingWorkspaceReload);
+  const shouldWorkspaceReload = driveOk && !running && !state.savingGrouping && (workspaceSwitched || state.pendingWorkspaceReload);
   if (shouldWorkspaceReload) {
     state.pendingWorkspaceReload = false;
     state.preview.dry.cacheVer += 1;
@@ -1007,9 +1008,9 @@ function renderStatus(status, activeJob, recentJobs = null) {
   $("btnStopSession").disabled = running || !colabInstalled || !status?.session_active;
   $("btnUploadSongs").disabled = !driveReady;
   $("btnUploadModel").disabled = !driveReady;
-  $("btnRunUvr").disabled = !(computeReady && state.activeBatch && !isKnownEmptyBatch);
-  $("btnSaveGrouping").disabled = !(driveReady && state.activeBatch && state.dryVocals.length > 0);
-  $("btnRunApplio").disabled = !(computeReady && state.activeBatch);
+  $("btnRunUvr").disabled = state.savingGrouping || !(computeReady && state.activeBatch && !isKnownEmptyBatch);
+  $("btnSaveGrouping").disabled = state.savingGrouping || !(driveReady && state.activeBatch && state.dryVocals.length > 0);
+  $("btnRunApplio").disabled = state.savingGrouping || !(computeReady && state.activeBatch);
   $("btnDownloadOutputs").disabled = !(driveReady && state.activeBatch && state.outputs.length > 0);
   updateHfImportBtnState();
   updateEmptyDriveAndModelHints();
@@ -1328,13 +1329,16 @@ async function loadDryVocals(silent = false) {
 }
 
 async function saveGenderGrouping() {
+  if (state.savingGrouping) return false;
   if (!state.activeBatch || !state.dryVocals.length) return false;
+  state.savingGrouping = true;
   const reqBatch = state.activeBatch;
   const payloadAssignments = { ...state.genderAssignments };
   const btn = $("btnSaveGrouping");
   btn.disabled = true;
   btn.textContent = "保存中...";
   btn.classList.remove("btn-dirty");
+  renderStatus(state.status, state.activeJob);
   try {
     const data = await api("/api/drive/group-gender", {
       method: "POST",
@@ -1381,6 +1385,7 @@ async function saveGenderGrouping() {
     toast(err.message, "err");
     return false;
   } finally {
+    state.savingGrouping = false;
     btn.textContent = "保存分组";
     syncUnsavedGroupingUI();
     renderStatus(state.status, state.activeJob);
@@ -1714,7 +1719,7 @@ async function saveUvrConfig() {
 }
 
 async function runUvr() {
-  if (state.inFlightAction) return;
+  if (state.inFlightAction || state.savingGrouping) return;
   if (!state.activeBatch) return toast("请先在第 1 步选中批次", "err");
   const stages = [];
   if ($("chkStage1").checked) stages.push(1);
@@ -1796,8 +1801,9 @@ async function saveApplioAutoStopConfig() {
 }
 
 async function runApplio() {
-  if (state.inFlightAction) return;
+  if (state.inFlightAction || state.savingGrouping) return;
   if (!state.activeBatch) return toast("请先在第 1 步选中批次", "err");
+  const targetBatch = state.activeBatch;
   const groups = [collectApplioGroup("female"), collectApplioGroup("male")];
   const enabled = groups.filter((g) => g.enabled);
   if (!enabled.length) return toast("请先在第 3 步完成男女声分组并启用至少一组", "err");
@@ -1814,10 +1820,16 @@ async function runApplio() {
     if (state.config && state.config.auto_stop_after_applio !== $("chkApplioAutoStop").checked) {
       await saveApplioAutoStopConfig();
     }
+    if (state.activeBatch !== targetBatch) {
+      return toast("当前批次已切换，已取消本次翻唱，请核对新批次后再试。", "err");
+    }
     if (state.hasUnsavedGrouping) {
       toast("检测到第 3 步分组尚未保存，正在自动同步到 Google 云盘...");
       const savedOk = await saveGenderGrouping();
       if (!savedOk) return;
+    }
+    if (state.activeBatch !== targetBatch) {
+      return toast("等待分组保存期间当前批次已切换，已取消本次翻唱，请重新确认新批次。", "err");
     }
     const savedCounts = {
       female: state.dryVocals.filter((f) => f.group === "female").length,

@@ -394,7 +394,7 @@ def validate_local_target_dir(raw_dir: str | Path) -> Path:
     raw = str(raw_dir).strip()
     if not raw or any(ord(ch) < 32 for ch in raw):
         raise ValueError("本地保存目录不能为空或包含非法控制字符。")
-    if raw.startswith(("\\\\", "//", "\\??\\")) or "://" in raw:
+    if re.match(r"^[\\/]{2}", raw) or raw.startswith("\\??\\") or "://" in raw:
         raise ValueError(f"不允许使用 UNC 网络路径或协议路径作为本地保存目录：{raw}")
     segments = [seg for seg in re.split(r"[\\/]+", raw) if seg]
     if ".." in segments:
@@ -429,7 +429,7 @@ def validate_local_target_dir(raw_dir: str | Path) -> Path:
     else:
         resolved = p.resolve()
 
-    if str(resolved).startswith("\\\\") or str(resolved).startswith("//"):
+    if re.match(r"^[\\/]{2}", str(resolved)):
         raise ValueError(f"解析后的本地保存目录指向 UNC 网络路径：{raw}")
     return resolved
 
@@ -461,6 +461,9 @@ class DriveManager:
         self._status_token_fp: str = ""
         self._cache_epoch: int = 0
         self._auth_epoch: int = 0
+
+    _PREVIEW_CACHE_MAX_FILES = 12
+    _PREVIEW_CACHE_MAX_BYTES = 512 * 1024 * 1024
 
     def _make_anon_tracker(
         self,
@@ -1274,7 +1277,7 @@ class DriveManager:
                 except Exception:
                     pass
 
-            cmd = [self._resolve_rclone(), "authorize", "drive"]
+            cmd = [self._resolve_rclone(), "authorize", "--", "drive"]
             if cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip():
                 cmd.extend([cfg.rclone_client_id.strip(), cfg.rclone_client_secret.strip()])
 
@@ -1752,6 +1755,7 @@ class DriveManager:
 
         # Order moves so freeing a source slot runs before another file moves into it; break cycles via .tmp
         ordered_moves: list[tuple[str, str]] = []
+        cycle_temp_origins_rel: dict[str, str] = {}
         remaining = list(pending_moves)
         while remaining:
             active_srcs = {s for s, _d in remaining}
@@ -1772,28 +1776,85 @@ class DriveManager:
                     temp_rel = f"{parent}/{tmp_name}" if parent else tmp_name
                     if temp_rel not in occupied and temp_rel not in active_srcs and temp_rel not in seen_dsts:
                         break
+                cycle_temp_origins_rel[temp_rel] = cycle_temp_origins_rel.get(s0, s0)
                 ordered_moves.append((s0, temp_rel))
                 remaining[0] = (temp_rel, d0)
                 continue
             remaining = next_remaining
 
         move_tasks = [
-            (f"{remote}:{base}/{src_rel}", f"{remote}:{base}/{dst_rel}")
+            (f"{remote}:{base}/{src_rel}", f"{remote}:{base}/{dst_rel}", src_rel, dst_rel)
             for src_rel, dst_rel in ordered_moves
         ]
 
         # Execute strictly sequentially so any failure stops immediately without orphan follow-up moves
-        for src, dst in move_tasks:
+        completed_moves: list[tuple[str, str]] = []
+        temp_origins: dict[str, str] = {}
+        for src, dst, src_rel, dst_rel in move_tasks:
             rc, _, err = await self._run_rclone(
                 cfg, ["moveto", src, dst, "--retries", "3"], timeout=120.0
             )
             if rc != 0:
+                if temp_origins:
+                    for done_src, done_dst in reversed(completed_moves):
+                        try:
+                            rb_rc, _, rb_err = await self._run_rclone(
+                                cfg, ["moveto", done_dst, done_src, "--retries", "2"], timeout=60.0
+                            )
+                            if rb_rc == 0:
+                                self.hub.log(
+                                    f"云盘分组移动中途失败，已自动回滚: {done_dst} -> {done_src}",
+                                    level="warn",
+                                )
+                            else:
+                                self.hub.log(
+                                    f"回滚云盘移动失败 ({done_dst} -> {done_src}): {_summarize_rclone_error(rb_err, 200)}",
+                                    level="warn",
+                                )
+                        except Exception as rb_exc:
+                            self.hub.log(
+                                f"回滚云盘移动异常 ({done_dst} -> {done_src}): {rb_exc}",
+                                level="warn",
+                            )
+                        if done_dst in temp_origins:
+                            temp_origins.pop(done_dst, None)
+                            if not temp_origins:
+                                break
                 raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {_summarize_rclone_error(err, 300)}")
+            completed_moves.append((src, dst))
+            if dst_rel in cycle_temp_origins_rel:
+                temp_origins[dst] = f"{remote}:{base}/{cycle_temp_origins_rel[dst_rel]}"
+            temp_origins.pop(src, None)
 
+        clean_batch = batch_name.strip("/")
         updated = await self.list_dry_vocals(cfg, batch_name)
         updated_names = [x["filename"] for x in updated["files"]]
         if has_dup_names or len(set(updated_names)) < len(updated_names):
             self.invalidate_preview_cache(kind="dry", batch_name=batch_name)
+        elif pending_moves:
+            idx_set = self._preview_cache_index.setdefault(("dry", clean_batch), set())
+            for src_rel, dst_rel in pending_moves:
+                old_path = self._preview_cache_path("dry", clean_batch, src_rel)
+                new_path = self._preview_cache_path("dry", clean_batch, dst_rel)
+                if old_path == new_path or not old_path.is_file():
+                    continue
+                old_lock = self._preview_locks.get(old_path)
+                new_lock = self._preview_locks.get(new_path)
+                lock_busy = (
+                    (old_lock is not None and (old_lock.locked() or bool(getattr(old_lock, "_waiters", None))))
+                    or (new_lock is not None and (new_lock.locked() or bool(getattr(new_lock, "_waiters", None))))
+                )
+                if lock_busy or new_path.exists():
+                    self.invalidate_preview_cache(kind="dry", batch_name=batch_name)
+                    break
+                try:
+                    new_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(old_path, new_path)
+                    idx_set.discard(old_path)
+                    idx_set.add(new_path)
+                except OSError:
+                    self.invalidate_preview_cache(kind="dry", batch_name=batch_name)
+                    break
         counts = {
             "male": sum(1 for x in updated["files"] if x["group"] == "male"),
             "female": sum(1 for x in updated["files"] if x["group"] == "female"),
@@ -2092,12 +2153,14 @@ class DriveManager:
     def _preview_epochs_for(self, kind: str, clean_batch: str) -> tuple[int, int]:
         return self._preview_epoch, self._preview_batch_epochs.get((kind, clean_batch), 0)
 
-    def _preview_cache_path(self, kind: str, clean_batch: str, filename: str) -> Path:
+    def _preview_cache_path(self, kind: str, clean_batch: str, rel_path: str) -> Path:
         cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
+        clean_rel = str(rel_path or "").replace("\\", "/").strip("/")
+        leaf = Path(clean_rel).name if clean_rel else "audio.wav"
         g_ep, b_ep = self._preview_epochs_for(kind, clean_batch)
-        cache_key = f"{g_ep}_{b_ep}_{kind}_{clean_batch}_{filename}"
+        cache_key = f"{g_ep}_{b_ep}_{kind}_{clean_batch}_{clean_rel}"
         sha_prefix = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).strip(" .") or "audio.wav"
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", leaf).strip(" .") or "audio.wav"
         return cache_dir / f"{sha_prefix}_{safe_name}"
 
     def invalidate_preview_cache(
@@ -2116,10 +2179,19 @@ class DriveManager:
                 except Exception:
                     pass
             for fn in filenames or []:
-                leaf = Path(str(fn).replace("\\", "/")).name
+                clean_fn = str(fn).replace("\\", "/").strip("/")
+                if not clean_fn:
+                    continue
+                candidates = {clean_fn}
+                marker = f"/{clean_batch}/"
+                if marker in clean_fn:
+                    candidates.add(clean_fn.split(marker, 1)[1])
+                leaf = Path(clean_fn).name
                 if leaf:
+                    candidates.add(leaf)
+                for cand in candidates:
                     try:
-                        self._preview_cache_path(kind, clean_batch, leaf).unlink(missing_ok=True)
+                        self._preview_cache_path(kind, clean_batch, cand).unlink(missing_ok=True)
                     except Exception:
                         pass
             key = (kind, clean_batch)
@@ -2132,6 +2204,62 @@ class DriveManager:
             shutil.rmtree(cache_dir, ignore_errors=True)
         self._preview_cache_index.clear()
 
+    def _prune_preview_cache(self, keep_path: Path) -> None:
+        for lock_path, lock_obj in list(self._preview_locks.items()):
+            if lock_path == keep_path:
+                continue
+            has_waiters = bool(getattr(lock_obj, "_waiters", None))
+            if not lock_obj.locked() and not has_waiters and not lock_path.exists():
+                self._preview_locks.pop(lock_path, None)
+
+        cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
+        if not cache_dir.is_dir():
+            return
+        keep_size = 0
+        keep_present = False
+        try:
+            if keep_path.is_file():
+                keep_size = int(keep_path.stat().st_size)
+                keep_present = True
+        except OSError:
+            pass
+
+        candidates: list[tuple[int, int, Path]] = []
+        total_bytes = keep_size
+        total_count = 1 if keep_present else 0
+        for p in cache_dir.iterdir():
+            if p == keep_path or p.name.startswith(".part_") or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            total_count += 1
+            total_bytes += int(st.st_size)
+            lock_obj = self._preview_locks.get(p)
+            if lock_obj is not None and (lock_obj.locked() or getattr(lock_obj, "_waiters", None)):
+                continue
+            candidates.append((st.st_mtime_ns, int(st.st_size), p))
+
+        if total_count <= self._PREVIEW_CACHE_MAX_FILES and total_bytes <= self._PREVIEW_CACHE_MAX_BYTES:
+            return
+
+        candidates.sort(key=lambda item: item[0])
+        for _mtime, sz, old_p in candidates:
+            if total_count <= self._PREVIEW_CACHE_MAX_FILES and total_bytes <= self._PREVIEW_CACHE_MAX_BYTES:
+                break
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                continue
+            total_count -= 1
+            total_bytes -= sz
+            for tracked in self._preview_cache_index.values():
+                tracked.discard(old_p)
+            lock_obj = self._preview_locks.get(old_p)
+            if lock_obj is not None and not lock_obj.locked() and not getattr(lock_obj, "_waiters", None):
+                self._preview_locks.pop(old_p, None)
+
     async def fetch_preview_audio(
         self,
         cfg: AppConfig,
@@ -2140,10 +2268,10 @@ class DriveManager:
         rel_path: str,
     ) -> Path:
         """Downloads a remote dry vocal or finished output to local temp cache for Range-seekable preview."""
-        clean_batch, clean_rel, filename = self._validate_preview_target(kind, batch_name, rel_path)
+        clean_batch, clean_rel, _filename = self._validate_preview_target(kind, batch_name, rel_path)
         for attempt in range(2):
             expected_epochs = self._preview_epochs_for(kind, clean_batch)
-            target_path = self._preview_cache_path(kind, clean_batch, filename)
+            target_path = self._preview_cache_path(kind, clean_batch, clean_rel)
             lock = self._preview_locks.setdefault(target_path, asyncio.Lock())
 
             async with lock:
@@ -2153,6 +2281,7 @@ class DriveManager:
                     raise RuntimeError("试听音频缓存已失效，请重新点击试听。")
                 if target_path.is_file() and target_path.stat().st_size > 0:
                     self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
+                    self._prune_preview_cache(target_path)
                     return target_path
 
                 target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2188,6 +2317,7 @@ class DriveManager:
                     else:
                         os.replace(tmp_part, target_path)
                         self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
+                        self._prune_preview_cache(target_path)
                         return target_path
                 except BaseException:
                     try:
