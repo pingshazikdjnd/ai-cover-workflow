@@ -212,7 +212,7 @@ function appendLog(entry, isReplay = false) {
     }
     return;
   }
-  if (msg.includes("shared Google Drive client_id") || msg.includes("Copied (new)")) {
+  if (msg.includes("Copied (new)")) {
     return;
   }
   const mTqdm = TQDM_BAR_RE.exec(msg.trim());
@@ -841,39 +841,62 @@ function renderStatus(status, activeJob, recentJobs = null) {
   const driveInstalled = status?.gdrive?.installed !== false;
   const driveChecking = driveInstalled && !!status?.gdrive?.checking;
   const driveOk = driveInstalled && !!status?.gdrive?.connected;
+  const driveEmail = (status?.gdrive?.email || "").trim();
+  const colabEmail = (status?.email || "").trim();
+  const mismatch = Boolean(
+    status?.account_mismatch
+    || (driveOk && status?.logged_in && driveEmail && colabEmail && driveEmail.toLowerCase() !== colabEmail.toLowerCase())
+  );
   $("driveDot").className = driveOk
-    ? "dot dot-ok"
+    ? (mismatch ? "dot dot-warn" : "dot dot-ok")
     : driveChecking
       ? "dot dot-warn"
       : "dot dot-err";
+  const freeSuffix = status?.gdrive?.free_gb != null ? `${Math.round(status.gdrive.free_gb)}GB 可用` : "就绪";
   $("driveText").textContent = !driveInstalled
     ? "未装 rclone"
     : driveOk
-      ? `云盘已直连 (${status.gdrive.free_gb != null ? Math.round(status.gdrive.free_gb) + "GB 可用" : "就绪"})`
+      ? (driveEmail ? `云盘 ${driveEmail} · ${freeSuffix}` : `云盘已直连 (${freeSuffix})`)
       : driveChecking
         ? "检测云盘..."
         : status?.gdrive?.error
           ? "云盘连接失败"
           : "云盘未授权";
-  $("btnDriveAuth").textContent = driveInstalled ? "云盘授权" : "下载 rclone";
+  $("drivePill").title = driveOk
+    ? `Google 云盘已直连${driveEmail ? "：" + driveEmail : ""}（${freeSuffix}）`
+    : $("driveText").textContent;
+  $("drivePill").classList.toggle("pill-warn-box", mismatch);
 
   const colabInstalled = status?.installed !== false;
   const colabChecking = colabInstalled && !!status?.checking;
   const colabErr = colabInstalled && !colabChecking && !status?.logged_in && !!status?.error;
   $("accountDot").className = status?.logged_in
-    ? "dot dot-ok"
+    ? (mismatch ? "dot dot-warn" : "dot dot-ok")
     : colabChecking
       ? "dot dot-warn"
       : "dot dot-err";
   $("accountText").textContent = !colabInstalled
     ? "未装 colab-cli"
     : status?.logged_in
-      ? (status.email || "Colab 已登录")
+      ? (colabEmail ? `Colab ${colabEmail}` : "Colab 已登录")
       : colabChecking
         ? "检测 Colab..."
         : colabErr
           ? "Colab 连接失败"
           : "Colab 未登录";
+  $("accountPill").title = status?.logged_in
+    ? `Colab 账号${colabEmail ? "：" + colabEmail : "：已登录"}${mismatch ? "（与云盘账号不一致）" : ""}`
+    : $("accountText").textContent;
+  $("accountPill").classList.toggle("pill-warn-box", mismatch);
+  $("btnDriveAuth").textContent = driveInstalled ? "云盘授权" : "下载 rclone";
+
+  const mismatchBanner = $("accountMismatchBanner");
+  if (mismatchBanner) {
+    mismatchBanner.classList.toggle("hidden", !mismatch);
+    if (mismatch) {
+      $("accountMismatchMsg").textContent = `当前 Google 云盘授权为「${driveEmail}」，但 Colab 登录为「${colabEmail}」。Colab 运行分离或翻唱时会挂载 Colab 账号的云盘，请将两者改为同一 Google 账号。`;
+    }
+  }
 
   const hw = (status?.session_hardware || "").toUpperCase();
   if (status?.session_active) {
@@ -1058,7 +1081,7 @@ async function onSelectBatch(name, silent = false) {
   if (!silent && state.activeBatch) toast(`正在读取批次「${state.activeBatch}」详情...`);
   if (state.status?.gdrive?.connected && state.activeBatch) {
     try {
-      const detail = await api(`/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}`);
+      const detail = await api(`/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}${silent ? "" : "&manual=1"}`);
       if (seq !== state.selectSeq) return;
       const idx = state.batches.findIndex((b) => b.name === name);
       if (idx >= 0) state.batches[idx] = detail.batch;
@@ -1087,7 +1110,7 @@ async function onSelectBatch(name, silent = false) {
 async function refreshBatches(silent = false) {
   try {
     if (!silent) toast("正在扫描云盘批次...");
-    const data = await api("/api/drive/batches");
+    const data = await api(`/api/drive/batches${silent ? "" : "?manual=1"}`);
     const prevActive = getBatchObj();
     const nextBatches = data.batches || [];
     // Preserve already-fetched detailed counts for silent refreshes (manual refresh re-fetches active detail below)
@@ -2193,6 +2216,8 @@ function bindEvents() {
 
   $("btnClearLogs").onclick = () => { $("logStream").innerHTML = ""; };
   $("btnRefreshBatches").onclick = () => refreshBatches(false);
+  $("btnMismatchDriveAuth").onclick = () => $("btnDriveAuth").click();
+  $("btnMismatchColabLogin").onclick = () => $("btnLogin").click();
   $("btnUseActiveBatch").onclick = () => {
     if (!state.activeBatch) return toast("请先在上方选中一个批次", "err");
     $("uploadBatchName").value = state.activeBatch;

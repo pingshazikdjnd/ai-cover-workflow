@@ -122,6 +122,18 @@
             </div>
           </section>
 
+          <!-- Google Account Mismatch Banner -->
+          <section class="auth-banner gpu-guard-banner hidden" id="accountMismatchBanner">
+            <div class="auth-banner-body">
+              <div class="auth-title">⚠️ Google 云盘与 Colab 登录了不同账号</div>
+              <p class="auth-msg" id="accountMismatchMsg"></p>
+              <div class="auth-controls">
+                <button type="button" class="btn btn-primary btn-sm" id="btnMismatchDriveAuth">重新授权云盘</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnMismatchColabLogin">切换 Colab 账号</button>
+              </div>
+            </div>
+          </section>
+
           <!-- Connected 4-Step Workflow Timeline -->
           <div class="workflow-rail">
 
@@ -143,7 +155,7 @@
               </div>
 
               <details class="subtle-collapse" id="uploadSongsDetails">
-                <summary>本地直传歌曲到 Google Drive（原生 8MB 断点续传 · 0 GPU）</summary>
+                <summary>本地直传歌曲到 Google Drive（原生 64MB 分块断点续传 · 0 GPU）</summary>
                 <div class="upload-inline">
                   <input type="text" id="uploadBatchName" class="input" placeholder="新建或已有批次名（如：2026-新歌批次）" />
                   <button type="button" class="btn btn-ghost btn-xs" id="btnUseActiveBatch" title="填入当前选中批次名（原样保留前导空格）">填入当前批次</button>
@@ -321,7 +333,7 @@
                   <!-- Section B: Local Upload via rclone -->
                   <div class="import-block">
                     <div class="import-block-head">
-                      <strong>方式 B · 本地直传模型到 Google Drive（0 GPU · 8MB 分块直传）</strong>
+                      <strong>方式 B · 本地直传模型到 Google Drive（0 GPU · 64MB 分块直传）</strong>
                       <span class="muted">支持多选 <code>.pth</code>、<code>.index</code> 或包含模型的 <code>.zip</code> 压缩包</span>
                     </div>
                     <div class="upload-model-inline">

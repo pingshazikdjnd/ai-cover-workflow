@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from backend import config as cfg_mod
+from backend import drive_manager as dm_mod
 from backend import gpu_reaper as reaper_mod
 from backend import proc_utils as pu_mod
 from backend import server as srv_mod
@@ -462,3 +463,271 @@ def test_preview_audio_endpoint_validation_caching_and_range_requests(
         assert r_out.status_code == 200
         assert len(rclone_calls) == 2
         assert rclone_calls[1][-2] == "gdrive:推理后音频/ ok_batch/cover.mp3"
+
+
+def test_rclone_stream_tracker_surfaces_client_id_rate_limit_and_retry_inflation(isolated_env):
+    hub: LogHub = isolated_env["hub"]
+    gdrive: DriveManager = isolated_env["gdrive"]
+    job = hub.create_job("upload", "直传测试")
+    progress_events: list[dict[str, Any]] = []
+    orig_emit = hub.emit_progress
+
+    def spy_emit(job_id: str | None, *, percent: int | None = None, detail: str = "") -> None:
+        progress_events.append({"job_id": job_id, "percent": percent, "detail": detail})
+        orig_emit(job_id, percent=percent, detail=detail)
+
+    hub.emit_progress = spy_emit  # type: ignore[method-assign]
+
+    file_size = 43_915_544  # 41.881 MiB
+    tracker1 = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=job.id,
+        progress_range=(0, 50),
+        progress_prefix="[1/2] song1.flac ·",
+        expected_bytes=file_size,
+        client_id_warned_jobs=gdrive._client_id_warned_jobs,
+    )
+    tracker2 = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=job.id,
+        progress_range=(50, 100),
+        progress_prefix="[2/2] song2.flac ·",
+        expected_bytes=file_size,
+        client_id_warned_jobs=gdrive._client_id_warned_jobs,
+    )
+
+    sample_lines = [
+        '2026/12/07 15:43:13 DEBUG : rclone: Version "v1.76.0" starting with parameters ["rclone"]',
+        "2026/12/07 15:43:13 DEBUG : fs cache: switching user cache",
+        "2026/12/07 15:43:13 NOTICE: gdrive: This remote uses rclone's shared Google Drive client_id, which is being retired.",
+        "2026/12/07 15:43:16 DEBUG : pacer: low level retry 1/10 (error googleapi: Error 403: Quota exceeded for quota metric 'Queries'",
+        "Details:",
+        "[",
+        '  {"@type": "type.googleapis.com/google.rpc.ErrorInfo"}',
+        "]",
+        ", rateLimitExceeded)",
+        "2026/12/07 15:43:16 DEBUG : pacer: Rate limited, increasing sleep to 1.072s",
+        "2026/12/07 15:43:18 INFO  :    41.881 MiB / 41.881 MiB, 100%, 2.500 MiB/s, ETA 0s",
+        "2026/12/07 15:43:19 INFO  :    83.762 MiB / 83.762 MiB, 100%, 1.500 KiB/s, ETA 0s",
+        "2026/12/07 15:43:20 INFO  :    99.762 MiB / 125.643 MiB, 79%, 421.506 KiB/s, ETA 1m2s",
+        "2026/12/07 15:43:21 INFO  : song1.flac: Copied (new)",
+        "2026/12/07 15:43:22 ERROR : song1.flac: simulated fatal tail",
+    ]
+    for ln in sample_lines:
+        tracker1.handle_line(ln)
+    # Second file in same job emits shared client_id again -> deduplicated!
+    tracker2.handle_line(
+        "2026/12/07 15:44:00 NOTICE: gdrive: This remote uses rclone's shared Google Drive client_id, which is being retired."
+    )
+
+    msgs = [(x["level"], x["message"]) for x in hub.recent_logs(50)]
+    raw_texts = [m for _, m in msgs]
+    assert not any("DEBUG :" in m or '"@type"' in m or m.strip() == "Details:" for m in raw_texts)
+    assert not any("Copied (new)" in m for m in raw_texts)
+
+    client_id_warns = [m for lvl, m in msgs if lvl == "warn" and "公共共享 Google Drive client_id" in m]
+    assert len(client_id_warns) == 1
+
+    rate_warns = [m for lvl, m in msgs if lvl == "warn" and "触发接口限流" in m and "1/10" in m]
+    assert len(rate_warns) == 1
+
+    retry_round2_warns = [m for lvl, m in msgs if lvl == "warn" and "第 2 轮重传" in m]
+    retry_round3_warns = [m for lvl, m in msgs if lvl == "warn" and "第 3 轮重传" in m]
+    assert len(retry_round2_warns) == 1
+    assert len(retry_round3_warns) == 1
+    assert "本文件实际 41.9 MB" in retry_round3_warns[0]
+
+    assert any(lvl == "error" and "simulated fatal tail" in m for lvl, m in msgs)
+
+    assert len(progress_events) == 3
+    assert progress_events[0]["percent"] == 50
+    assert "41.881 MiB / 41.881 MiB (100%)" in progress_events[0]["detail"]
+    assert "第 2 轮重传 (100%)" in progress_events[1]["detail"]
+    assert "第 3 轮重传 (38%)" in progress_events[2]["detail"]
+    assert "16.0 / 41.9 MB" in progress_events[2]["detail"]
+    assert progress_events[2]["percent"] == 19  # round_pct=38% mapped over (0, 50)
+
+
+def test_upload_and_download_pass_64m_vv_and_expected_bytes(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    cfg = cfg_mod.load_config()
+
+    sample_file = tmp_path / "track.flac"
+    sample_file.write_bytes(b"fLaC" + b"\x00" * 4096)
+    calls: list[dict[str, Any]] = []
+
+    async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        calls.append({"args": list(extra_args), "kwargs": dict(kwargs)})
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+
+    res_up = asyncio.run(
+        gdrive.upload_files(
+            cfg,
+            "batchA",
+            [{"local_path": str(sample_file), "original_name": "track.flac"}],
+            job_id="job-up-1",
+        )
+    )
+    assert res_up["ok"] is True
+    assert len(calls) == 1
+    up_args = calls[0]["args"]
+    assert "--drive-chunk-size" in up_args
+    assert up_args[up_args.index("--drive-chunk-size") + 1] == "64M"
+    assert "-vv" in up_args
+    assert calls[0]["kwargs"]["expected_bytes"] == sample_file.stat().st_size
+
+    async def fake_list_outputs(_cfg, _batch):
+        return {
+            "ok": True,
+            "batch_name": "batchA",
+            "output_dir": "MyDrive/推理后音频/batchA",
+            "files": [
+                {"filename": "a.wav", "size_bytes": 1024000, "size_mb": 0.98, "full_path": "/a.wav"},
+                {"filename": "b.wav", "size_bytes": 2048000, "size_mb": 1.95, "full_path": "/b.wav"},
+            ],
+        }
+
+    monkeypatch.setattr(gdrive, "list_outputs", fake_list_outputs)
+    dest_dir = tmp_path / "dl_out"
+    asyncio.run(gdrive.download_outputs(cfg, "batchA", dest_dir, job_id="job-dl-1"))
+    assert len(calls) == 2
+    dl_args = calls[1]["args"]
+    assert "-vv" in dl_args
+    assert calls[1]["kwargs"]["expected_bytes"] == 3072000
+
+
+def test_manual_batch_refresh_and_detail_write_dedup_logs(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+
+    seen_args: list[list[str]] = []
+
+    async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        seen_args.append(list(extra_args))
+        tracker = kwargs.get("stream_tracker")
+        if tracker is not None:
+            tracker.handle_line(
+                "2026/12/07 15:58:00 NOTICE: gdrive: This remote uses rclone's shared Google Drive client_id."
+            )
+            tracker.handle_line(
+                "2026/12/07 15:58:01 DEBUG : pacer: low level retry 1/10 (error googleapi: Error 403: Quota exceeded)"
+            )
+        if "dirs-only" in extra_args or "--dirs-only" in extra_args:
+            return 0, json.dumps([{"Name": "batchOne", "IsDir": True}]), ""
+        return 0, json.dumps([{"Name": "song.wav", "Size": 102400, "IsDir": False}]), ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        # Silent auto-refresh stays quiet without -vv
+        r_auto = client.get("/api/drive/batches")
+        assert r_auto.status_code == 200
+        assert hub.recent_logs(20) == []
+        assert all("-vv" not in args for args in seen_args)
+
+        seen_args.clear()
+        r_man = client.get("/api/drive/batches", params={"manual": "1"})
+        assert r_man.status_code == 200
+        assert all("-vv" in args for args in seen_args)
+
+        r_det = client.get("/api/drive/batch-detail", params={"batch_name": "batchOne", "manual": "1"})
+        assert r_det.status_code == 200
+
+    msgs = [m["message"] for m in hub.recent_logs(50)]
+    assert any("正在刷新 Google Drive 云盘批次列表" in m for m in msgs)
+    assert any("云盘批次列表刷新完成：共 1 个批次" in m for m in msgs)
+    assert any("正在读取云盘批次「batchOne」详情" in m for m in msgs)
+    assert any("批次「batchOne」详情加载完成：原曲 1 首" in m for m in msgs)
+    # 3 concurrent lsjson calls in list_batches + batch detail within 60s emit client_id warning only once
+    assert sum(1 for m in msgs if "公共共享 Google Drive client_id" in m) == 1
+    assert any("触发接口限流" in m for m in msgs)
+
+
+def test_status_exposes_drive_email_and_detects_account_mismatch(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    colab = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+
+    state_holder = {"drive_email": "drive_user@gmail.com", "colab_email": "colab_user@gmail.com"}
+
+    async def fake_colab_status(_cfg, **_kw):
+        return {
+            "installed": True,
+            "logged_in": True,
+            "checking": False,
+            "email": state_holder["colab_email"],
+            "session_active": False,
+            "drive_mounted": False,
+        }
+
+    async def fake_drive_status(_cfg, **_kw):
+        return {
+            "installed": True,
+            "connected": True,
+            "remote": "gdrive",
+            "email": state_holder["drive_email"],
+            "free_gb": 12.5,
+        }
+
+    monkeypatch.setattr(colab, "get_account_status", fake_colab_status)
+    monkeypatch.setattr(gdrive, "get_status", fake_drive_status)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r1 = client.get("/api/status")
+        assert r1.status_code == 200
+        st1 = r1.json()["status"]
+        assert st1["gdrive"]["email"] == "drive_user@gmail.com"
+        assert st1["email"] == "colab_user@gmail.com"
+        assert st1["account_mismatch"] is True
+
+        # Second poll keeps mismatch True without duplicating the log warning
+        r2 = client.get("/api/status")
+        assert r2.status_code == 200
+        mismatch_logs = [x["message"] for x in hub.recent_logs(20) if "账号不一致警告" in x["message"]]
+        assert len(mismatch_logs) == 1
+
+        # Matching case-insensitively clears mismatch flag
+        state_holder["drive_email"] = "Colab_User@gmail.com"
+        r3 = client.get("/api/status")
+        assert r3.status_code == 200
+        assert r3.json()["status"]["account_mismatch"] is False
+
+
+def test_drive_manager_get_status_reads_email_from_userinfo(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    rclone_conf = tmp_path / "rclone.conf"
+    monkeypatch.setattr(dm_mod, "RCLONE_CONF", rclone_conf)
+    cfg = cfg_mod.load_config()
+    gdrive._write_remote_token(cfg, json.dumps({"access_token": "tok-abc", "token_type": "Bearer"}))
+
+    async def fake_run_rclone(_cfg, extra_args, **_kw):
+        assert extra_args[:2] == ["about", "gdrive:"]
+        return 0, json.dumps({"total": 15 * 1024**3, "used": 2 * 1024**3, "free": 13 * 1024**3}), ""
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"user": {"emailAddress": "my.drive@gmail.com"}}).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=8.0):
+            assert req.headers.get("Authorization") == "Bearer tok-abc"
+            return _FakeResp()
+
+    monkeypatch.setattr(gdrive, "is_installed", lambda: True)
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: _FakeOpener())
+
+    st = asyncio.run(gdrive.get_status(cfg, force=True, fast=False))
+    assert st["connected"] is True
+    assert st["email"] == "my.drive@gmail.com"
+    assert st["free_gb"] == 13.0

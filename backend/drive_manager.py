@@ -50,7 +50,202 @@ TOKEN_BLOCK_RE = re.compile(r"--->\s*(\{[\s\S]*?\})\s*<---End paste")
 RCLONE_STATS_RE = re.compile(
     r"INFO\s*:\s*([0-9.]+\s*\w+\s*/\s*[0-9.]+\s*\w+),\s*(\d+)%,\s*([^,]+),\s*ETA\s*(\S+)"
 )
+RCLONE_LOG_LINE_RE = re.compile(
+    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR)\s*:\s*(.*)$"
+)
+RCLONE_SIZE_PAIR_RE = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$"
+)
+RCLONE_LOW_LEVEL_RETRY_RE = re.compile(r"low level retry\s+(\d+/\d+)", re.IGNORECASE)
+_RCLONE_SIZE_UNITS: dict[str, int] = {
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+    "k": 1024,
+    "kib": 1024,
+    "kb": 1000,
+    "m": 1024**2,
+    "mib": 1024**2,
+    "mb": 1000**2,
+    "g": 1024**3,
+    "gib": 1024**3,
+    "gb": 1000**3,
+    "t": 1024**4,
+    "tib": 1024**4,
+    "tb": 1000**4,
+    "p": 1024**5,
+    "pib": 1024**5,
+    "pb": 1000**5,
+}
 SUBPROC_LIMIT = 1024 * 1024
+
+
+def _parse_rclone_size_pair(transferred: str) -> Optional[tuple[int, int]]:
+    """Parses rclone transferred strings like '99.762 MiB / 125.643 MiB' into byte counts."""
+    m = RCLONE_SIZE_PAIR_RE.match(transferred)
+    if not m:
+        return None
+    done_num, done_unit, tot_num, tot_unit = m.groups()
+    done_mul = _RCLONE_SIZE_UNITS.get(done_unit.lower())
+    tot_mul = _RCLONE_SIZE_UNITS.get(tot_unit.lower())
+    if done_mul is None or tot_mul is None:
+        return None
+    return int(round(float(done_num) * done_mul)), int(round(float(tot_num) * tot_mul))
+
+
+class _RcloneStreamTracker:
+    """Filters -vv rclone stderr noise while surfacing client_id, rate-limit, and retry-inflation logs."""
+
+    def __init__(
+        self,
+        hub: LogHub,
+        *,
+        job_id: Optional[str],
+        progress_range: Optional[tuple[int, int]],
+        progress_prefix: str,
+        expected_bytes: Optional[int],
+        client_id_warned_jobs: list[str],
+        anon_client_warn_state: Optional[list[float]] = None,
+    ) -> None:
+        self.hub = hub
+        self.job_id = job_id
+        self.progress_range = progress_range
+        self.progress_prefix = progress_prefix
+        self.expected_bytes = expected_bytes if expected_bytes and expected_bytes > 0 else None
+        self._client_id_warned_jobs = client_id_warned_jobs
+        self._anon_client_warn_state = anon_client_warn_state
+        self._in_debug_block = False
+        self._last_retry_round_logged = 1
+        self._last_rate_warn_ts = -1e9
+        self._last_retry_tag = ""
+
+    def _prefix(self) -> str:
+        return f"{self.progress_prefix} " if self.progress_prefix else ""
+
+    def _warn_shared_client_id(self) -> None:
+        if self.job_id:
+            if self.job_id in self._client_id_warned_jobs:
+                return
+            self._client_id_warned_jobs.append(self.job_id)
+            if len(self._client_id_warned_jobs) > 64:
+                del self._client_id_warned_jobs[:-64]
+        elif self._anon_client_warn_state is not None:
+            now = time.monotonic()
+            if (now - self._anon_client_warn_state[0]) < 60.0:
+                return
+            self._anon_client_warn_state[0] = now
+        self.hub.log(
+            "⚠️ 当前使用 rclone 公共共享 Google Drive client_id，高峰期极易触发 403 限流导致速度极慢或反复重传；建议在右上角 ⚙ 设置填写个人 Desktop OAuth Client ID 后重新授权云盘。",
+            level="warn",
+            job_id=self.job_id,
+        )
+
+    def _handle_debug_msg(self, msg: str) -> None:
+        lower = msg.lower()
+        is_retry = "low level retry" in lower or "reopening on read failure" in lower
+        is_rate = any(
+            kw in lower
+            for kw in ("rate limited", "ratelimit", "quota", "error 403", "error 429", "too many requests")
+        )
+        if not (is_retry or is_rate):
+            return
+        m_retry = RCLONE_LOW_LEVEL_RETRY_RE.search(msg)
+        retry_tag = m_retry.group(1) if m_retry else ""
+        now = time.monotonic()
+        if not ((retry_tag and retry_tag != self._last_retry_tag) or (now - self._last_rate_warn_ts >= 10.0)):
+            return
+        self._last_rate_warn_ts = now
+        if retry_tag:
+            self._last_retry_tag = retry_tag
+        detail_tag = f"（第 {retry_tag} 次低层重试）" if retry_tag else ""
+        if is_rate:
+            self.hub.log(
+                f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；若进度累计体积翻倍属同一文件重传叠加，并非额外文件。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
+                level="warn",
+                job_id=self.job_id,
+            )
+        else:
+            self.hub.log(
+                f"⚠️ {self._prefix()}传输遇到网络波动或连接中断，rclone 正在自动重试{detail_tag}。",
+                level="warn",
+                job_id=self.job_id,
+            )
+
+    def _map_pct(self, pct: int) -> int:
+        if self.progress_range is None:
+            return pct
+        lo, hi = self.progress_range
+        return int(lo + (hi - lo) * (pct / 100.0))
+
+    def _handle_stats(self, m_stat: re.Match[str]) -> None:
+        transferred, pct_str, speed, eta = m_stat.groups()
+        pct_val = int(pct_str)
+        if self.expected_bytes is not None:
+            parsed = _parse_rclone_size_pair(transferred)
+            if parsed is not None:
+                done_bytes, total_bytes = parsed
+                if total_bytes > self.expected_bytes * 1.05 + 4096:
+                    retry_round = max(2, round(total_bytes / self.expected_bytes))
+                    current_done = max(0, done_bytes - (total_bytes - self.expected_bytes))
+                    round_pct = max(0, min(100, int(round((current_done * 100) / self.expected_bytes))))
+                    expected_mb = self.expected_bytes / (1024 * 1024)
+                    current_mb = min(expected_mb, current_done / (1024 * 1024))
+                    total_part = transferred.split("/", 1)[1].strip() if "/" in transferred else transferred
+                    if retry_round > self._last_retry_round_logged:
+                        self._last_retry_round_logged = retry_round
+                        self.hub.log(
+                            f"⚠️ {self._prefix()}检测到 rclone 正在第 {retry_round} 轮重传（本文件实际 {expected_mb:.1f} MB，累计统计 {total_part} 为重传叠加计数，并非额外上传其他文件）。",
+                            level="warn",
+                            job_id=self.job_id,
+                        )
+                    self.hub.emit_progress(
+                        self.job_id,
+                        percent=self._map_pct(round_pct),
+                        detail=(
+                            f"{self._prefix()}第 {retry_round} 轮重传 ({round_pct}%) · "
+                            f"{current_mb:.1f} / {expected_mb:.1f} MB（累计统计 {transferred}）· "
+                            f"{speed.strip()} · 剩余 {eta}"
+                        ),
+                    )
+                    return
+
+        self.hub.emit_progress(
+            self.job_id,
+            percent=self._map_pct(pct_val),
+            detail=f"{self._prefix()}{transferred} ({pct_str}%) · {speed.strip()} · 剩余 {eta}",
+        )
+
+    def handle_line(self, line: str) -> None:
+        if not line.strip():
+            return
+        lvl = ""
+        m_log = RCLONE_LOG_LINE_RE.match(line)
+        if m_log:
+            lvl, msg = m_log.groups()
+            if lvl == "DEBUG":
+                self._in_debug_block = True
+                self._handle_debug_msg(msg)
+                return
+            self._in_debug_block = False
+        elif self._in_debug_block:
+            return
+
+        if "shared Google Drive client_id" in line:
+            self._warn_shared_client_id()
+            return
+        m_stat = RCLONE_STATS_RE.search(line)
+        if m_stat:
+            self._handle_stats(m_stat)
+            return
+        if "Copied (new)" in line or "Copied (replaced" in line:
+            return
+        if lvl == "ERROR":
+            log_lvl = "error"
+        elif lvl == "WARNING" or (lvl == "NOTICE" and "error" in line.lower()):
+            log_lvl = "warn"
+        else:
+            log_lvl = "info"
+        self.hub.log(line, level=log_lvl, job_id=self.job_id)
 
 
 def _is_audio_name(name: str) -> bool:
@@ -129,6 +324,66 @@ class DriveManager:
         self._live_procs: set[asyncio.subprocess.Process] = set()
         self._preview_locks: dict[Path, asyncio.Lock] = {}
         self._preview_cache_index: dict[tuple[str, str], set[Path]] = {}
+        self._client_id_warned_jobs: list[str] = []
+        self._anon_client_warn_state: list[float] = [-1e9]
+
+    def _make_anon_tracker(self, progress_prefix: str = "") -> _RcloneStreamTracker:
+        return _RcloneStreamTracker(
+            self.hub,
+            job_id=None,
+            progress_range=None,
+            progress_prefix=progress_prefix,
+            expected_bytes=None,
+            client_id_warned_jobs=self._client_id_warned_jobs,
+            anon_client_warn_state=self._anon_client_warn_state,
+        )
+
+    def _read_remote_access_token(self, remote: str) -> str:
+        if not RCLONE_CONF.exists():
+            return ""
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(RCLONE_CONF, encoding="utf-8")
+            raw_token = cp.get(remote, "token", fallback="").strip()
+            if not raw_token:
+                return ""
+            return str(json.loads(raw_token).get("access_token") or "").strip()
+        except Exception:
+            return ""
+
+    async def _fetch_drive_user_email(self, cfg: AppConfig) -> Optional[str]:
+        remote = cfg.rclone_remote or "gdrive"
+        access_token = self._read_remote_access_token(remote)
+        if not access_token:
+            return None
+        proxy = (cfg.proxy_url or "").strip()
+        if proxy and not proxy.lower().startswith(("http://", "https://")):
+            return None
+
+        def _query() -> Optional[str]:
+            handlers: list[Any] = [
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})
+            ]
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(
+                "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "User-Agent": "ai-cover-workflow/0.1",
+                },
+            )
+            with opener.open(req, timeout=8.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            user = payload.get("user") if isinstance(payload, dict) else None
+            if isinstance(user, dict):
+                email = str(user.get("emailAddress") or "").strip()
+                return email or None
+            return None
+
+        try:
+            return await asyncio.to_thread(_query)
+        except Exception:
+            return None
 
     def _preferred_rclone_bin(self) -> Path:
         bin_name = "rclone.exe" if platform.system() == "Windows" else "rclone"
@@ -407,6 +662,8 @@ class DriveManager:
         track_as_job: bool = False,
         progress_range: Optional[tuple[int, int]] = None,
         progress_prefix: str = "",
+        expected_bytes: Optional[int] = None,
+        stream_tracker: Optional[_RcloneStreamTracker] = None,
     ) -> tuple[int, str, str]:
         if extra_args and extra_args[0] not in ("version", "authorize", "config", "about"):
             await self._ensure_fresh_token(cfg)
@@ -419,6 +676,8 @@ class DriveManager:
             track_as_job=track_as_job,
             progress_range=progress_range,
             progress_prefix=progress_prefix,
+            expected_bytes=expected_bytes,
+            stream_tracker=stream_tracker,
         )
 
     async def _exec_rclone(
@@ -432,6 +691,8 @@ class DriveManager:
         track_as_job: bool = False,
         progress_range: Optional[tuple[int, int]] = None,
         progress_prefix: str = "",
+        expected_bytes: Optional[int] = None,
+        stream_tracker: Optional[_RcloneStreamTracker] = None,
     ) -> tuple[int, str, str]:
         cmd = self._base_args(cfg) + extra_args
         proc = await asyncio.create_subprocess_exec(
@@ -448,6 +709,19 @@ class DriveManager:
 
         stdout_chunks: list[bytes] = []
         stderr_lines: list[str] = []
+        tracker = stream_tracker or (
+            _RcloneStreamTracker(
+                self.hub,
+                job_id=job_id,
+                progress_range=progress_range,
+                progress_prefix=progress_prefix,
+                expected_bytes=expected_bytes,
+                client_id_warned_jobs=self._client_id_warned_jobs,
+                anon_client_warn_state=self._anon_client_warn_state,
+            )
+            if stream_stderr
+            else None
+        )
 
         async def _read_stdout() -> None:
             assert proc.stdout is not None
@@ -465,26 +739,8 @@ class DriveManager:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 stderr_lines.append(line)
-                if stream_stderr and line.strip():
-                    if "shared Google Drive client_id" in line:
-                        continue
-                    m_stat = RCLONE_STATS_RE.search(line)
-                    if m_stat:
-                        transferred, pct_str, speed, eta = m_stat.groups()
-                        pct_val = int(pct_str)
-                        if progress_range is not None:
-                            lo, hi = progress_range
-                            pct_val = int(lo + (hi - lo) * (pct_val / 100.0))
-                        prefix = f"{progress_prefix} " if progress_prefix else ""
-                        self.hub.emit_progress(
-                            job_id,
-                            percent=pct_val,
-                            detail=f"{prefix}{transferred} ({pct_str}%) · {speed.strip()} · 剩余 {eta}",
-                        )
-                        continue
-                    if "Copied (new)" in line or "Copied (replaced" in line:
-                        continue
-                    self.hub.log(line, job_id=job_id)
+                if tracker is not None:
+                    tracker.handle_line(line)
 
         try:
             task = asyncio.gather(_read_stdout(), _read_stderr())
@@ -645,10 +901,12 @@ class DriveManager:
             total_gb = round(info.get("total", 0) / (1024**3), 1)
             used_gb = round(info.get("used", 0) / (1024**3), 1)
             free_gb = round(info.get("free", 0) / (1024**3), 1)
+            drive_email = await self._fetch_drive_user_email(cfg)
             res = {
                 "installed": True,
                 "connected": True,
                 "remote": remote,
+                "email": drive_email,
                 "total_gb": total_gb,
                 "used_gb": used_gb,
                 "free_gb": free_gb,
@@ -767,6 +1025,7 @@ class DriveManager:
         dirs_only: bool = False,
         files_only: bool = False,
         extra_flags: Optional[list[str]] = None,
+        stream_tracker: Optional[_RcloneStreamTracker] = None,
     ) -> list[dict[str, Any]]:
         remote = cfg.rclone_remote or "gdrive"
         clean_sub = remote_subpath.strip("/")
@@ -782,7 +1041,15 @@ class DriveManager:
             args.append("--files-only")
         if extra_flags:
             args.extend(extra_flags)
-        rc, out, err = await self._run_rclone(cfg, args, timeout=90.0)
+        if stream_tracker is not None:
+            args.append("-vv")
+        rc, out, err = await self._run_rclone(
+            cfg,
+            args,
+            timeout=90.0,
+            stream_stderr=(stream_tracker is not None),
+            stream_tracker=stream_tracker,
+        )
         if rc != 0:
             if "directory not found" in err.lower() or "not found" in err.lower():
                 return []
@@ -790,14 +1057,23 @@ class DriveManager:
         out = out.strip()
         return json.loads(out) if out else []
 
-    async def list_batches(self, cfg: AppConfig) -> dict[str, Any]:
+    async def list_batches(self, cfg: AppConfig, *, manual: bool = False) -> dict[str, Any]:
         """Fast lightweight batch listing (dirs-only across music/De-reverb/output to avoid Drive rate limits)."""
         f = cfg.folders
-        m_dirs, d_dirs, o_dirs = await asyncio.gather(
-            self._lsjson(cfg, f.music_dir, dirs_only=True, extra_flags=["--no-modtime"]),
-            self._lsjson(cfg, f.dereverb_dir, dirs_only=True, extra_flags=["--no-modtime"]),
-            self._lsjson(cfg, f.output_dir, dirs_only=True, extra_flags=["--no-modtime"]),
-        )
+        t0 = time.monotonic()
+        tracker = self._make_anon_tracker("刷新云盘批次 ·") if manual else None
+        if manual:
+            self.hub.log("正在刷新 Google Drive 云盘批次列表（music/、De-reverb/、推理后音频/）...", level="info")
+        try:
+            m_dirs, d_dirs, o_dirs = await asyncio.gather(
+                self._lsjson(cfg, f.music_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker),
+                self._lsjson(cfg, f.dereverb_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker),
+                self._lsjson(cfg, f.output_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker),
+            )
+        except Exception as exc:
+            if manual:
+                self.hub.log(f"刷新云盘批次列表失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")
+            raise
 
         m_set = {x["Name"] for x in m_dirs if x.get("Name") and not x["Name"].startswith(".")}
         d_set = {x["Name"] for x in d_dirs if x.get("Name") and not x["Name"].startswith(".")}
@@ -823,25 +1099,46 @@ class DriveManager:
                     "summary_only": True,
                 }
             )
+        if manual:
+            dt = time.monotonic() - t0
+            self.hub.log(
+                f"云盘批次列表刷新完成：共 {len(batches)} 个批次（耗时 {dt:.1f}s）。",
+                level="success" if batches else "info",
+            )
         return {"ok": True, "source": "rclone_direct", "batches": batches}
 
-    async def get_batch_detail(self, cfg: AppConfig, batch_name: str) -> dict[str, Any]:
+    async def get_batch_detail(
+        self,
+        cfg: AppConfig,
+        batch_name: str,
+        *,
+        manual: bool = False,
+    ) -> dict[str, Any]:
         """Exact counts (all 3 UVR stages + dry vocals + outputs) for the ONE selected batch."""
         f = cfg.folders
         clean = batch_name.strip("/")
+        t0 = time.monotonic()
+        tracker = self._make_anon_tracker(f"读取批次「{clean}」·") if manual else None
+        if manual:
+            self.hub.log(f"正在读取云盘批次「{clean}」详情（原曲 / 分离阶段 / 干音 / 成品）...", level="info")
         sem = asyncio.Semaphore(3)
 
         async def _guarded(coro: Any) -> Any:
             async with sem:
                 return await coro
 
-        m_items, v_items, h_items, d_res, o_res = await asyncio.gather(
-            _guarded(self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"])),
-            _guarded(self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"])),
-            _guarded(self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"])),
-            _guarded(self.list_dry_vocals(cfg, clean)),
-            _guarded(self.list_outputs(cfg, clean)),
-        )
+        try:
+            m_items, v_items, h_items, d_res, o_res = await asyncio.gather(
+                _guarded(self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker)),
+                _guarded(self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker)),
+                _guarded(self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=tracker)),
+                _guarded(self.list_dry_vocals(cfg, clean, stream_tracker=tracker)),
+                _guarded(self.list_outputs(cfg, clean, stream_tracker=tracker)),
+            )
+        except Exception as exc:
+            if manual:
+                self.hub.log(f"读取批次「{clean}」详情失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")
+            raise
         music_files = [x for x in m_items if _is_audio_name(x.get("Name", ""))]
         vocal_files = [x for x in v_items if _is_audio_name(x.get("Name", ""))]
         deharm_files = [x for x in h_items if _is_audio_name(x.get("Name", ""))]
@@ -850,6 +1147,12 @@ class DriveManager:
         male_cnt = sum(1 for x in dry_files if x["group"] == "male")
         female_cnt = sum(1 for x in dry_files if x["group"] == "female")
         un_cnt = sum(1 for x in dry_files if x["group"] == "unassigned")
+        if manual:
+            dt = time.monotonic() - t0
+            self.hub.log(
+                f"批次「{clean}」详情加载完成：原曲 {len(music_files)} 首 · 干音 {len(dry_files)} 首 · 成品 {len(out_files)} 首（耗时 {dt:.1f}s）。",
+                level="info",
+            )
         return {
             "ok": True,
             "batch": {
@@ -887,7 +1190,8 @@ class DriveManager:
                 raise asyncio.CancelledError()
             local_path = Path(item["local_path"])
             orig_name = item["original_name"]
-            mb = round(local_path.stat().st_size / (1024 * 1024), 1)
+            file_size = local_path.stat().st_size
+            mb = round(file_size / (1024 * 1024), 1)
             target = f"{remote}:{clean_sub}/{orig_name}"
             lo = int(((idx - 1) / total) * 100)
             hi = int((idx / total) * 100)
@@ -902,13 +1206,13 @@ class DriveManager:
                     str(local_path),
                     target,
                     "--drive-chunk-size",
-                    "8M",
+                    "64M",
                     "--retries",
                     "3",
                     "--stats",
                     "1s",
                     "--stats-one-line",
-                    "-v",
+                    "-vv",
                 ],
                 timeout=None,
                 stream_stderr=True,
@@ -916,6 +1220,7 @@ class DriveManager:
                 track_as_job=True,
                 progress_range=(lo, hi),
                 progress_prefix=f"[{idx}/{len(items)}] {orig_name} ·",
+                expected_bytes=file_size,
             )
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
@@ -963,9 +1268,15 @@ class DriveManager:
         self.invalidate_cache()
         return {"ok": True, "folder_name": clean_folder, "uploaded": uploaded}
 
-    async def list_dry_vocals(self, cfg: AppConfig, batch_name: str) -> dict[str, Any]:
+    async def list_dry_vocals(
+        self,
+        cfg: AppConfig,
+        batch_name: str,
+        *,
+        stream_tracker: Optional[_RcloneStreamTracker] = None,
+    ) -> dict[str, Any]:
         subpath = f"{cfg.folders.dereverb_dir.strip('/')}/{batch_name.strip('/')}"
-        items = await self._lsjson(cfg, subpath, recursive=True, max_depth=2)
+        items = await self._lsjson(cfg, subpath, recursive=True, max_depth=2, stream_tracker=stream_tracker)
         files = []
         for it in items:
             if it.get("IsDir") or not _is_audio_name(it.get("Name", "")):
@@ -1193,10 +1504,16 @@ class DriveManager:
         self._models_cache = (time.time(), res)
         return res
 
-    async def list_outputs(self, cfg: AppConfig, batch_name: str) -> dict[str, Any]:
+    async def list_outputs(
+        self,
+        cfg: AppConfig,
+        batch_name: str,
+        *,
+        stream_tracker: Optional[_RcloneStreamTracker] = None,
+    ) -> dict[str, Any]:
         out_name = cfg.folders.output_dir.strip("/")
         subpath = f"{out_name}/{batch_name.strip('/')}"
-        items = await self._lsjson(cfg, subpath, recursive=False)
+        items = await self._lsjson(cfg, subpath, recursive=False, stream_tracker=stream_tracker)
         files = []
         for it in items:
             if it.get("IsDir") or not _is_audio_name(it.get("Name", "")):
@@ -1204,6 +1521,7 @@ class DriveManager:
             files.append(
                 {
                     "filename": it["Name"],
+                    "size_bytes": int(it.get("Size", 0) or 0),
                     "size_mb": round(it.get("Size", 0) / (1024 * 1024), 2),
                     "full_path": f"{cfg.folders.drive_root.rstrip('/')}/{subpath}/{it['Name']}",
                 }
@@ -1474,6 +1792,7 @@ class DriveManager:
             f"Google Drive 4 线程高速直下（共 {len(remote_files)} 首）：{out_name}/{clean_batch}/ -> {dest_dir}",
             job_id=job_id,
         )
+        expected_bytes = sum(int(f.get("size_bytes") or 0) for f in remote_files) or None
         rc, _, err = await self._run_rclone(
             cfg,
             [
@@ -1491,7 +1810,7 @@ class DriveManager:
                 "--stats",
                 "2s",
                 "--stats-one-line",
-                "-v",
+                "-vv",
                 "--",
                 src,
                 str(dest_dir),
@@ -1500,6 +1819,7 @@ class DriveManager:
             stream_stderr=True,
             job_id=job_id,
             track_as_job=True,
+            expected_bytes=expected_bytes,
         )
         if self.hub.is_cancelled(job_id):
             raise asyncio.CancelledError()

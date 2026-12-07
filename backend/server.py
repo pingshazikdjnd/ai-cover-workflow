@@ -221,6 +221,7 @@ _last_activity_ts: float = time.monotonic()
 _no_client_idle_since: Optional[float] = None
 _idle_warning_stage: int = 0
 _idle_reaper_task: Optional[asyncio.Task[Any]] = None
+_last_mismatch_log_pair: Optional[tuple[int, str, str]] = None
 
 
 def touch_activity() -> None:
@@ -794,10 +795,33 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
         status["gpu_active"] = colab.gpu_active
         status["orphan_detected"] = colab.orphan_detected
 
+    global _last_mismatch_log_pair
     if isinstance(drive_res, Exception):
         status["gdrive"] = {"installed": gdrive.is_installed(), "connected": False, "error": str(drive_res)}
     else:
         status["gdrive"] = drive_res
+
+    drive_info = status.get("gdrive") or {}
+    drive_email = str(drive_info.get("email") or "").strip()
+    colab_email = str(status.get("email") or "").strip()
+    account_mismatch = bool(
+        drive_info.get("connected")
+        and status.get("logged_in")
+        and drive_email
+        and colab_email
+        and drive_email.lower() != colab_email.lower()
+    )
+    status["account_mismatch"] = account_mismatch
+    if account_mismatch:
+        pair = (id(hub), drive_email.lower(), colab_email.lower())
+        if _last_mismatch_log_pair != pair:
+            _last_mismatch_log_pair = pair
+            hub.log(
+                f"⚠️ 账号不一致警告：Google 云盘当前授权为 {drive_email}，但 Colab 当前登录为 {colab_email}！请改为同一 Google 账号，否则 Colab 将找不到你的云盘文件。",
+                level="warn",
+            )
+    else:
+        _last_mismatch_log_pair = None
 
     active_job = hub.last_job_summary()
     return {
@@ -1010,19 +1034,23 @@ async def cancel_job() -> dict[str, Any]:
 
 
 @app.get("/api/drive/batches")
-async def list_drive_batches() -> dict[str, Any]:
+async def list_drive_batches(manual: bool = False) -> dict[str, Any]:
     cfg = load_config()
     try:
+        if _supports_kwarg(gdrive.list_batches, "manual"):
+            return await gdrive.list_batches(cfg, manual=manual)
         return await gdrive.list_batches(cfg)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/drive/batch-detail")
-async def get_drive_batch_detail(batch_name: str) -> dict[str, Any]:
+async def get_drive_batch_detail(batch_name: str, manual: bool = False) -> dict[str, Any]:
     clean_batch = _validate_single_folder_name(batch_name, "批次文件夹名")
     cfg = load_config()
     try:
+        if _supports_kwarg(gdrive.get_batch_detail, "manual"):
+            return await gdrive.get_batch_detail(cfg, clean_batch, manual=manual)
         return await gdrive.get_batch_detail(cfg, clean_batch)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

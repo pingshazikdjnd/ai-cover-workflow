@@ -248,6 +248,19 @@ code {
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
+  max-width: 300px;
+}
+
+.pill > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill.pill-warn-box {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: var(--amber-text);
 }
 
 .dot {
