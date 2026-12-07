@@ -60,7 +60,7 @@ flowchart LR
 
 1. 克隆本仓库：
    ```powershell
-   git clone [<your-repo-url>](https://github.com/pingshazikdjnd/ai-cover-workflow.git)
+   git clone (https://github.com/pingshazikdjnd/ai-cover-workflow.git)
    cd ai-cover-workflow
    ```
 2. （可选）如需使用本地 HTTP 代理，可复制 `config.example.json` 为 `config.json` 并填写 `proxy_url`（也可启动后在页面右上角 **⚙ 设置** 中填写）。
