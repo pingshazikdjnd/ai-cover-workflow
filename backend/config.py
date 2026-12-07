@@ -19,6 +19,8 @@ COLAB_SCRIPTS_DIR = PROJECT_ROOT / "colab_scripts"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 RCLONE_BIN = PROJECT_ROOT / "bin" / ("rclone.exe" if os.name == "nt" else "rclone")
 RCLONE_CONF = PROJECT_ROOT / "rclone.conf"
+GPU_STATE_PATH = PROJECT_ROOT / ".gpu_state.json"
+GPU_REAPER_LOG_PATH = PROJECT_ROOT / ".gpu_reaper.log"
 
 
 class DriveFolderConfig(BaseModel):
@@ -65,6 +67,8 @@ class AppConfig(BaseModel):
     high_mem: bool = False
     auto_stop_after_uvr: bool = False
     auto_stop_after_applio: bool = True
+    idle_timeout_minutes: int = Field(default=15, ge=0, le=1440)
+    no_client_timeout_minutes: int = Field(default=5, ge=0, le=1440)
     folders: DriveFolderConfig = Field(default_factory=DriveFolderConfig)
     uvr: UVRModelsConfig = Field(default_factory=UVRModelsConfig)
     last_batch: str = ""

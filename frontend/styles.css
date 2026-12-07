@@ -386,6 +386,14 @@ code {
   max-width: 500px;
 }
 
+.gpu-guard-banner {
+  background: var(--amber-soft);
+  border-color: var(--amber);
+}
+.gpu-guard-banner .auth-title {
+  color: var(--amber-text);
+}
+
 /* ==========================================================================
    Connected 4-Step Workflow Rail & Flow Cards
    ========================================================================== */
@@ -867,6 +875,79 @@ input[type="checkbox"] {
 .dry-item:hover {
   border-color: var(--border-strong);
   background: var(--surface);
+}
+.dry-item.is-previewing,
+.output-row.is-previewing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.preview-player-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+.preview-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.preview-tag {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.preview-tag-out {
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+.preview-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preview-status {
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+.preview-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.preview-controls audio {
+  flex: 1;
+  height: 34px;
+  min-width: 0;
+}
+.preview-btn {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.preview-btn.playing {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.output-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .dry-name { min-width: 0; flex: 1; }

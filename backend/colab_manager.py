@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 from backend.config import AppConfig, COLAB_SCRIPTS_DIR
+from backend.gpu_reaper import write_gpu_state
 from backend.jobs import LogHub
-from backend.proc_utils import kill_proc_tree_async, wait_proc_safe
+from backend.proc_utils import kill_pid_tree_sync, kill_proc_tree_async, wait_proc_safe
 
 URL_RE = re.compile(r"https://accounts\.google\.com/\S+")
 JSON_BLOCK_RE = re.compile(r"___JSON_START___\s*(.*?)\s*___JSON_END___", re.DOTALL)
@@ -129,6 +130,53 @@ class ColabManager:
         self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
         self._auth_reader_task: Optional[asyncio.Task[Any]] = None
+        self.gpu_active: bool = False
+        self.started_in_this_run: bool = False
+        self.orphan_detected: bool = False
+        self._live_procs: set[asyncio.subprocess.Process] = set()
+
+    def _mark_gpu_state(
+        self,
+        active: bool,
+        *,
+        session_name: Optional[str] = None,
+        started_here: Optional[bool] = None,
+        orphan: Optional[bool] = None,
+    ) -> None:
+        self.gpu_active = bool(active)
+        if started_here is not None:
+            self.started_in_this_run = started_here
+        if orphan is not None:
+            self.orphan_detected = orphan
+        try:
+            write_gpu_state(gpu_active=bool(active), session_name=session_name)
+        except Exception:
+            pass
+
+    def kill_active_procs_sync(self) -> bool:
+        """Synchronously kills any active/auth Colab subprocesses by PID."""
+        candidates: list[Optional[asyncio.subprocess.Process]] = [self._active_proc, self._auth_proc]
+        for _ in range(3):
+            try:
+                candidates.extend(list(self._live_procs))
+                break
+            except RuntimeError:
+                candidates = [self._active_proc, self._auth_proc]
+        seen_pids: set[int] = set()
+        for p in candidates:
+            if p is None or p.returncode is not None:
+                continue
+            pid = getattr(p, "pid", None)
+            if pid:
+                seen_pids.add(pid)
+        killed = False
+        for pid in seen_pids:
+            if kill_pid_tree_sync(pid):
+                killed = True
+        self._active_proc = None
+        self._auth_proc = None
+        self._live_procs.clear()
+        return killed or bool(seen_pids)
 
     def invalidate_status_cache(self) -> None:
         self._status_cache = None
@@ -184,6 +232,7 @@ class ColabManager:
             limit=SUBPROC_LIMIT,
         )
         self._active_proc = proc
+        self._live_procs.add(proc)
         lines: list[str] = []
         try:
             assert proc.stdout is not None
@@ -199,6 +248,7 @@ class ColabManager:
             await self._kill_proc_tree_async(proc)
             raise TimeoutError("安装 google-colab-cli 超时，请检查网络连接或本地 HTTP 代理。")
         finally:
+            self._live_procs.discard(proc)
             if self._active_proc is proc:
                 self._active_proc = None
 
@@ -264,6 +314,7 @@ class ColabManager:
         )
         if track_as_job:
             self._active_proc = proc
+        self._live_procs.add(proc)
         lines: list[str] = []
         in_json_block = False
         saw_any_line = False
@@ -335,6 +386,7 @@ class ColabManager:
                 return 1, "Connection was lost: remote kernel handshake timed out with no output"
             raise TimeoutError(f"命令超时: colab {' '.join(args[:4])}")
         finally:
+            self._live_procs.discard(proc)
             if track_as_job and self._active_proc is proc:
                 self._active_proc = None
 
@@ -452,6 +504,8 @@ class ColabManager:
                 "drive_mounted": False,
                 "pending_auth": self.pending_auth,
                 "raw_whoami": "",
+                "gpu_active": self.gpu_active,
+                "orphan_detected": self.orphan_detected,
             }
 
         if not force and self._status_cache and (time.time() - self._status_cache[0]) < 60.0:
@@ -459,6 +513,8 @@ class ColabManager:
             cached["checking"] = False
             cached["drive_mounted"] = self.drive_mounted and bool(cached.get("session_active"))
             cached["pending_auth"] = self.pending_auth
+            cached["gpu_active"] = self.gpu_active
+            cached["orphan_detected"] = self.orphan_detected
             return cached
 
         if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
@@ -466,6 +522,8 @@ class ColabManager:
             failed_cached["checking"] = False
             failed_cached["drive_mounted"] = False
             failed_cached["pending_auth"] = self.pending_auth
+            failed_cached["gpu_active"] = self.gpu_active
+            failed_cached["orphan_detected"] = self.orphan_detected
             return failed_cached
 
         if fast and not force:
@@ -510,6 +568,8 @@ class ColabManager:
                 "drive_mounted": False,
                 "pending_auth": self.pending_auth,
                 "raw_whoami": "",
+                "gpu_active": self.gpu_active,
+                "orphan_detected": self.orphan_detected,
             }
 
         whoami_res, sessions_res = await asyncio.gather(
@@ -533,6 +593,8 @@ class ColabManager:
                 "pending_auth": self.pending_auth,
                 "raw_whoami": "",
                 "error": str(whoami_res),
+                "gpu_active": self.gpu_active,
+                "orphan_detected": self.orphan_detected,
             }
             self._last_failed_status = (time.time(), err_res)
             return err_res
@@ -568,6 +630,8 @@ class ColabManager:
                     "pending_auth": self.pending_auth,
                     "raw_whoami": "",
                     "warning": str(sessions_res),
+                    "gpu_active": self.gpu_active,
+                    "orphan_detected": self.orphan_detected,
                 }
             err_res = {
                 "installed": True,
@@ -584,6 +648,8 @@ class ColabManager:
                 "pending_auth": self.pending_auth,
                 "raw_whoami": "",
                 "error": str(sessions_res),
+                "gpu_active": self.gpu_active,
+                "orphan_detected": self.orphan_detected,
             }
             self._last_failed_status = (time.time(), err_res)
             return err_res
@@ -605,8 +671,17 @@ class ColabManager:
                     if hw_m:
                         session_hardware = hw_m.group(1).strip()
                     break
-            if not session_active:
+            if session_active:
+                self._mark_gpu_state(
+                    True,
+                    session_name=cfg.session_name,
+                    orphan=(not self.started_in_this_run),
+                )
+            else:
                 self.drive_mounted = False
+                self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+        elif not logged_in and rc == 0:
+            self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
         elif sessions_failed:
             if self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
                 prev = self._status_cache[1]
@@ -630,6 +705,8 @@ class ColabManager:
             "drive_mounted": self.drive_mounted and session_active,
             "pending_auth": self.pending_auth,
             "raw_whoami": out if not logged_in else "",
+            "gpu_active": self.gpu_active,
+            "orphan_detected": self.orphan_detected,
         }
         if warning:
             res["warning"] = warning
@@ -655,6 +732,7 @@ class ColabManager:
             limit=SUBPROC_LIMIT,
         )
         self._auth_proc = proc
+        self._live_procs.add(proc)
 
         url_found = asyncio.Event()
         captured_url: dict[str, Optional[str]] = {"url": None, "done": None}
@@ -697,6 +775,7 @@ class ColabManager:
                 self.hub.log(f"Colab OAuth 登录监听异常：{exc}", level="error")
                 await self._kill_proc_tree_async(proc)
             finally:
+                self._live_procs.discard(proc)
                 if self._auth_proc is proc:
                     self._auth_proc = None
                     self._set_pending_auth(None)
@@ -753,11 +832,25 @@ class ColabManager:
             args.extend(["--gpu", gpu])
         if use_high_mem:
             args.append("--high-mem")
-        self.hub.log(f"正在申请 Colab 会话 `{cfg.session_name}`（硬件: {gpu}）...", job_id=job_id)
-        rc, out = await self._run_simple(
-            cfg, args, timeout=180.0, stream_logs=True, job_id=job_id, track_as_job=True
+        was_active = self.gpu_active
+        self._mark_gpu_state(
+            True,
+            session_name=cfg.session_name,
+            started_here=True,
+            orphan=False,
         )
+        self.hub.log(f"正在申请 Colab 会话 `{cfg.session_name}`（硬件: {gpu}）...", job_id=job_id)
+        try:
+            rc, out = await self._run_simple(
+                cfg, args, timeout=180.0, stream_logs=True, job_id=job_id, track_as_job=True
+            )
+        except Exception:
+            if not was_active:
+                self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+            raise
         if rc != 0:
+            if not was_active:
+                self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
             raise RuntimeError(f"创建 Colab 会话失败:\n{out}")
         self.drive_mounted = False
         self.invalidate_status_cache()
@@ -767,7 +860,13 @@ class ColabManager:
     async def stop_session(self, cfg: AppConfig, *, stop_all: bool = False) -> str:
         args = ["stop", "--all"] if stop_all else ["stop", "-s", cfg.session_name]
         rc, out = await self._run_simple(cfg, args, timeout=30.0, stream_logs=True)
+        low_out = (out or "").lower()
+        stopped_ok = rc == 0 or any(
+            tok in low_out for tok in ("not found", "no active session", "does not exist")
+        )
         self.drive_mounted = False
+        if stopped_ok:
+            self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
         self.invalidate_status_cache()
         self.hub.emit_event("status_refresh", {})
         return out or ("会话已停止。" if rc == 0 else f"停止会话返回 {rc}")
@@ -784,6 +883,12 @@ class ColabManager:
         if self._mount_in_progress:
             raise RuntimeError("当前已有 Google Drive 挂载流程正在等待浏览器授权，请先在顶部黄色横幅完成授权确认。")
         self._mount_in_progress = True
+        self._mark_gpu_state(
+            True,
+            session_name=cfg.session_name,
+            started_here=True,
+            orphan=False,
+        )
         colab_bin = self._resolve_colab_bin()
         self.hub.log(f"正在挂载 Google Drive 到 /content/drive（会话: {cfg.session_name}）...", job_id=job_id)
 
@@ -801,6 +906,7 @@ class ColabManager:
         )
         self._auth_proc = proc
         self._active_proc = proc
+        self._live_procs.add(proc)
         lines: list[str] = []
         propagated_after_prompt = False
         saw_mount_failed = False
@@ -845,6 +951,7 @@ class ColabManager:
             )
             raise TimeoutError("Google Drive 挂载等待超时，请重试并及时在浏览器完成授权。")
         finally:
+            self._live_procs.discard(proc)
             self._mount_in_progress = False
             self._set_pending_auth(None)
             if self._auth_proc is proc:
@@ -970,6 +1077,12 @@ class ColabManager:
 
         last_err = ""
         self._active_exec_session = cfg.session_name
+        self._mark_gpu_state(
+            True,
+            session_name=cfg.session_name,
+            started_here=True,
+            orphan=False,
+        )
         try:
             for attempt in range(1, max_attempts + 1):
                 if self.hub.is_cancelled(job_id):

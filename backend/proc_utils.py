@@ -2,10 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 from typing import Optional
 
 from backend.jobs import LogHub
+
+
+def kill_pid_tree_sync(pid: Optional[int], timeout: float = 3.0) -> bool:
+    """Synchronously terminates a process tree by PID without touching an event loop."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+            return res.returncode == 0
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        os.kill(pid, sig)
+        return True
+    except (ProcessLookupError, OSError, subprocess.SubprocessError):
+        return False
 
 
 async def wait_proc_safe(

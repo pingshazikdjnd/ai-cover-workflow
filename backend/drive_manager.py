@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import configparser
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -15,11 +16,12 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from backend import config as cfg_mod
 from backend.config import AppConfig, PROJECT_ROOT, RCLONE_BIN, RCLONE_CONF
 from backend.jobs import LogHub
-from backend.proc_utils import kill_proc_tree_async, wait_proc_safe
+from backend.proc_utils import kill_pid_tree_sync, kill_proc_tree_async, wait_proc_safe
 
 AUDIO_EXTS = {
     ".wav",
@@ -124,6 +126,9 @@ class DriveManager:
         self._auth_reader_task: Optional[asyncio.Task[Any]] = None
         self._token_refresh_lock = asyncio.Lock()
         self._last_token_refresh_fail_ts: float = 0.0
+        self._live_procs: set[asyncio.subprocess.Process] = set()
+        self._preview_locks: dict[Path, asyncio.Lock] = {}
+        self._preview_cache_index: dict[tuple[str, str], set[Path]] = {}
 
     def _preferred_rclone_bin(self) -> Path:
         bin_name = "rclone.exe" if platform.system() == "Windows" else "rclone"
@@ -439,6 +444,7 @@ class DriveManager:
         )
         if track_as_job:
             self._active_proc = proc
+        self._live_procs.add(proc)
 
         stdout_chunks: list[bytes] = []
         stderr_lines: list[str] = []
@@ -495,8 +501,34 @@ class DriveManager:
             await kill_proc_tree_async(proc, hub=self.hub)
             raise TimeoutError(f"rclone 命令超时: {' '.join(extra_args[:4])}")
         finally:
+            self._live_procs.discard(proc)
             if track_as_job and self._active_proc is proc:
                 self._active_proc = None
+
+    def kill_active_procs_sync(self) -> bool:
+        """Synchronously kills any active/auth/preview rclone subprocesses by PID."""
+        candidates: list[Optional[asyncio.subprocess.Process]] = [self._active_proc, self._auth_proc]
+        for _ in range(3):
+            try:
+                candidates.extend(list(self._live_procs))
+                break
+            except RuntimeError:
+                candidates = [self._active_proc, self._auth_proc]
+        seen_pids: set[int] = set()
+        for p in candidates:
+            if p is None or p.returncode is not None:
+                continue
+            pid = getattr(p, "pid", None)
+            if pid:
+                seen_pids.add(pid)
+        killed = False
+        for pid in seen_pids:
+            if kill_pid_tree_sync(pid):
+                killed = True
+        self._active_proc = None
+        self._auth_proc = None
+        self._live_procs.clear()
+        return killed or bool(seen_pids)
 
     async def cancel_auth(self) -> bool:
         """Cancels only the interactive rclone authorize process without touching active transfer jobs."""
@@ -1302,6 +1334,122 @@ class DriveManager:
                     job_id=job_id,
                 )
             await asyncio.sleep(min(max(0.0, interval), remaining))
+
+    def _validate_preview_target(
+        self,
+        kind: Literal["dry", "output"],
+        batch_name: str,
+        rel_path: str,
+    ) -> tuple[str, str, str]:
+        clean_batch = batch_name.strip("/")
+        if not clean_batch.strip() or clean_batch.strip() in (".", ".."):
+            raise ValueError("批次文件夹名不能为空或为 . / ..")
+        if "/" in clean_batch or "\\" in clean_batch or ".." in clean_batch or ":" in clean_batch:
+            raise ValueError("批次文件夹名包含非法路径字符")
+        if any(ord(ch) < 32 for ch in clean_batch):
+            raise ValueError("批次文件夹名包含非法控制字符")
+
+        raw_rel = str(rel_path or "")
+        if not raw_rel or raw_rel.startswith("/") or "\\" in raw_rel or ":" in raw_rel or any(ord(ch) < 32 for ch in raw_rel):
+            raise ValueError(f"非法音频相对路径：{rel_path!r}")
+        parts = [p for p in raw_rel.split("/") if p]
+        if not parts or raw_rel != "/".join(parts) or any(p in (".", "..") for p in parts):
+            raise ValueError(f"非法音频相对路径：{rel_path!r}")
+
+        if kind == "dry":
+            if not (len(parts) == 1 or (len(parts) == 2 and parts[0] in ("女声", "男声"))):
+                raise ValueError(f"干音预览路径仅允许根目录或 女声/男声 子目录：{rel_path!r}")
+        elif kind == "output":
+            if len(parts) != 1:
+                raise ValueError(f"成品预览路径仅允许单层文件名：{rel_path!r}")
+        else:
+            raise ValueError(f"不支持的试听类型：{kind!r}")
+
+        filename = parts[-1]
+        if not _is_audio_name(filename) or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename):
+            raise ValueError(f"不支持或非法的音频文件名：{filename!r}")
+        return clean_batch, "/".join(parts), filename
+
+    def _preview_cache_path(self, kind: str, clean_batch: str, filename: str) -> Path:
+        cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
+        cache_key = f"{kind}_{clean_batch}_{filename}"
+        sha_prefix = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).strip(" .") or "audio.wav"
+        return cache_dir / f"{sha_prefix}_{safe_name}"
+
+    def invalidate_preview_cache(
+        self,
+        *,
+        kind: Optional[str] = None,
+        batch_name: Optional[str] = None,
+        filenames: Optional[list[str]] = None,
+    ) -> None:
+        if kind and batch_name:
+            clean_batch = batch_name.strip("/")
+            tracked = self._preview_cache_index.pop((kind, clean_batch), set())
+            for p in tracked:
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            for fn in filenames or []:
+                leaf = Path(str(fn).replace("\\", "/")).name
+                if leaf:
+                    try:
+                        self._preview_cache_path(kind, clean_batch, leaf).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            return
+        cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        self._preview_cache_index.clear()
+
+    async def fetch_preview_audio(
+        self,
+        cfg: AppConfig,
+        kind: Literal["dry", "output"],
+        batch_name: str,
+        rel_path: str,
+    ) -> Path:
+        """Downloads a remote dry vocal or finished output to local temp cache for Range-seekable preview."""
+        clean_batch, clean_rel, filename = self._validate_preview_target(kind, batch_name, rel_path)
+        target_path = self._preview_cache_path(kind, clean_batch, filename)
+        self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
+        lock = self._preview_locks.setdefault(target_path, asyncio.Lock())
+
+        async with lock:
+            if target_path.is_file() and target_path.stat().st_size > 0:
+                return target_path
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            base_folder = (
+                cfg.folders.dereverb_dir.strip("/")
+                if kind == "dry"
+                else cfg.folders.output_dir.strip("/")
+            )
+            remote = cfg.rclone_remote or "gdrive"
+            remote_src = f"{remote}:{base_folder}/{clean_batch}/{clean_rel}"
+            tmp_part = target_path.with_name(f".part_{uuid.uuid4().hex}_{target_path.name}")
+            try:
+                rc, _, err = await self._run_rclone(
+                    cfg,
+                    ["copyto", "--retries", "2", "--", remote_src, str(tmp_part)],
+                    timeout=120.0,
+                    track_as_job=False,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"获取云盘试听音频失败 (exit={rc}): {err[-300:]}")
+                if not tmp_part.is_file() or tmp_part.stat().st_size <= 0:
+                    raise FileNotFoundError(f"云盘试听音频不存在或为空：{base_folder}/{clean_batch}/{clean_rel}")
+                os.replace(tmp_part, target_path)
+                return target_path
+            except Exception:
+                try:
+                    tmp_part.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
 
     async def download_outputs(
         self,

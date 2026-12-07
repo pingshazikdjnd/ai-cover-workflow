@@ -30,6 +30,12 @@ const state = {
   sseConnectedOnce: false,
   syncedSucceededJobs: new Set(),
   pendingApplioAutoStopSave: null,
+  gpuIdleRemaining: null,
+  lastKeepaliveSentAt: 0,
+  preview: {
+    dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null },
+    output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null },
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -598,6 +604,191 @@ function renderAuthBanner(pending) {
   }
 }
 
+function formatRemainingTime(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return mins > 0 ? `${mins} 分 ${rem} 秒` : `${rem} 秒`;
+}
+
+function renderGpuGuardBanner() {
+  const banner = $("gpuGuardBanner");
+  if (!banner) return;
+  const running = !!(state.activeJob && state.activeJob.status === "running");
+  const gpuOnline = !!(state.status?.session_active);
+  if (running || !gpuOnline) {
+    banner.classList.add("hidden");
+    return;
+  }
+  if (state.gpuIdleRemaining != null) {
+    banner.classList.remove("hidden");
+    $("gpuGuardTitle").textContent = "Colab GPU 空闲自动释放倒计时";
+    $("gpuGuardMsg").textContent = `当前 GPU 已长时间无操作，将于 ${formatRemainingTime(state.gpuIdleRemaining)} 后自动释放，防止持续空转消耗额度。`;
+    $("btnGpuKeepalive").textContent = "我还再用（重置 15 分钟）";
+    return;
+  }
+  if (state.status?.orphan_detected) {
+    banner.classList.remove("hidden");
+    $("gpuGuardTitle").textContent = "检测到上次遗留的在线 Colab GPU 运行时";
+    $("gpuGuardMsg").textContent = "程序启动时发现上次会话仍在线。如继续操作可点击右侧复用并重置计时；如已无需运行，建议立即释放以节省配额。";
+    $("btnGpuKeepalive").textContent = "继续复用该 GPU";
+    return;
+  }
+  banner.classList.add("hidden");
+}
+
+function notifyUserActivity(force = false) {
+  const gpuOnline = !!(state.status?.session_active || state.status?.gpu_active);
+  if (!gpuOnline) return;
+  const hasGuard = state.gpuIdleRemaining != null || !!state.status?.orphan_detected;
+  const now = Date.now();
+  if (!force && !hasGuard && now - state.lastKeepaliveSentAt < 30000) return;
+  state.lastKeepaliveSentAt = now;
+  if (hasGuard) {
+    state.gpuIdleRemaining = null;
+    if (state.status) state.status.orphan_detected = false;
+    renderGpuGuardBanner();
+  }
+  api("/api/session/keepalive", { method: "POST" }).catch(() => {});
+}
+
+function getPreviewRefs(kind) {
+  if (kind === "dry") {
+    return {
+      bar: $("dryPreviewBar"),
+      titleEl: $("dryPreviewTitle"),
+      statusEl: $("dryPreviewStatus"),
+      audioEl: $("dryPreviewAudio"),
+      closeBtn: $("btnCloseDryPreview"),
+      listEl: $("dryVocalList"),
+    };
+  }
+  return {
+    bar: $("outputPreviewBar"),
+    titleEl: $("outputPreviewTitle"),
+    statusEl: $("outputPreviewStatus"),
+    audioEl: $("outputPreviewAudio"),
+    closeBtn: $("btnCloseOutputPreview"),
+    listEl: $("outputList"),
+  };
+}
+
+function syncPreviewButtonsUI(kind) {
+  const refs = getPreviewRefs(kind);
+  const slot = state.preview[kind];
+  if (!refs.listEl) return;
+  refs.listEl.querySelectorAll(".preview-btn").forEach((btn) => {
+    const isThis = slot.key && btn.dataset.previewKey === slot.key;
+    btn.classList.toggle("playing", !!(isThis && slot.playing));
+    if (isThis && slot.loading) {
+      btn.textContent = "⏳ 加载中...";
+    } else if (isThis && slot.playing) {
+      btn.textContent = "⏸ 暂停";
+    } else {
+      btn.textContent = "▶ 试听";
+    }
+    const row = btn.closest(".dry-item, .output-row");
+    if (row) row.classList.toggle("is-previewing", !!isThis);
+  });
+}
+
+function stopPreview(kind, hideBar = true) {
+  const slot = state.preview[kind];
+  const refs = getPreviewRefs(kind);
+  slot.seq += 1;
+  if (slot.abort) {
+    try { slot.abort.abort(); } catch (_) {}
+    slot.abort = null;
+  }
+  slot.key = "";
+  slot.relPath = "";
+  slot.batch = "";
+  slot.title = "";
+  slot.loading = false;
+  slot.playing = false;
+  if (refs.audioEl) {
+    try { refs.audioEl.pause(); } catch (_) {}
+    refs.audioEl.removeAttribute("src");
+    try { refs.audioEl.load(); } catch (_) {}
+  }
+  if (refs.statusEl) refs.statusEl.textContent = "";
+  if (refs.bar && hideBar) refs.bar.classList.add("hidden");
+  syncPreviewButtonsUI(kind);
+}
+
+async function togglePreviewAudio(kind, key, relPath, title) {
+  if (!state.activeBatch) return;
+  notifyUserActivity();
+  const otherKind = kind === "dry" ? "output" : "dry";
+  const otherRefs = getPreviewRefs(otherKind);
+  if (otherRefs.audioEl && !otherRefs.audioEl.paused) {
+    try { otherRefs.audioEl.pause(); } catch (_) {}
+  }
+
+  const slot = state.preview[kind];
+  const refs = getPreviewRefs(kind);
+  if (slot.key === key && slot.batch === state.activeBatch && refs.audioEl && refs.audioEl.getAttribute("src")) {
+    if (refs.audioEl.paused) {
+      try {
+        await refs.audioEl.play();
+      } catch (err) {
+        toast(`无法播放音频：${err.message || err}`, "err");
+      }
+    } else {
+      refs.audioEl.pause();
+    }
+    return;
+  }
+
+  const seq = slot.seq + 1;
+  if (slot.abort) {
+    try { slot.abort.abort(); } catch (_) {}
+  }
+  const abortCtrl = new AbortController();
+  slot.seq = seq;
+  slot.abort = abortCtrl;
+  slot.key = key;
+  slot.relPath = relPath;
+  slot.batch = state.activeBatch;
+  slot.title = title;
+  slot.loading = true;
+  slot.playing = false;
+
+  if (refs.bar) refs.bar.classList.remove("hidden");
+  if (refs.titleEl) refs.titleEl.textContent = title;
+  if (refs.statusEl) refs.statusEl.textContent = "正在从云盘缓冲到本地（0 GPU）...";
+  if (refs.audioEl) {
+    try { refs.audioEl.pause(); } catch (_) {}
+  }
+  syncPreviewButtonsUI(kind);
+
+  const url = `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(state.activeBatch)}&rel_path=${encodeURIComponent(relPath)}`;
+  try {
+    const probe = await fetch(url, {
+      headers: { Range: "bytes=0-0" },
+      signal: abortCtrl.signal,
+    });
+    if (!probe.ok) {
+      const errData = await probe.json().catch(() => ({}));
+      throw new Error(errData.detail || errData.error || `试听加载失败 (${probe.status})`);
+    }
+    if (slot.seq !== seq) return;
+    slot.abort = null;
+    if (refs.statusEl) refs.statusEl.textContent = "支持拖拽进度条快进";
+    refs.audioEl.src = url;
+    refs.audioEl.load();
+    await refs.audioEl.play();
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (slot.seq !== seq) return;
+    slot.loading = false;
+    slot.playing = false;
+    if (refs.statusEl) refs.statusEl.textContent = "加载失败";
+    syncPreviewButtonsUI(kind);
+    toast(err?.message || "加载试听音频失败", "err");
+  }
+}
+
 async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
   if (!job || job.status !== "succeeded" || !job.id) return;
   if (state.syncedSucceededJobs.has(job.id)) return;
@@ -696,9 +887,11 @@ function renderStatus(status, activeJob, recentJobs = null) {
   } else {
     $("sessionDot").className = "dot dot-muted";
     $("sessionText").textContent = "GPU 待机（按需启动）";
+    state.gpuIdleRemaining = null;
   }
 
   renderAuthBanner(status?.pending_auth || null);
+  renderGpuGuardBanner();
 
   const running = !!(state.activeJob && state.activeJob.status === "running");
   let headerTxt = "当前无任务";
@@ -846,6 +1039,8 @@ async function onSelectBatch(name, silent = false) {
   state.activeBatch = nextBatch;
   if (nextBatch !== prevBatch) {
     state.prevGroupCounts = { female: null, male: null };
+    stopPreview("dry");
+    stopPreview("output");
   }
   state.dryVocals = [];
   state.genderAssignments = {};
@@ -988,6 +1183,15 @@ function renderDryVocals() {
     row.className = "dry-item";
     row.innerHTML = `<div class="dry-name"><strong title="${escapeHtml(item.filename)}">${escapeHtml(title)}</strong><small title="${escapeHtml(item.rel_path)}">${item.size_mb} MB · ${escapeHtml(item.rel_path)}</small></div>`;
 
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
+    previewBtn.dataset.previewKind = "dry";
+    previewBtn.dataset.previewKey = key;
+    previewBtn.textContent = "▶ 试听";
+    previewBtn.onclick = () => togglePreviewAudio("dry", key, item.rel_path, title);
+    row.appendChild(previewBtn);
+
     const seg = document.createElement("div");
     seg.className = "seg-group";
     for (const opt of [
@@ -1000,6 +1204,7 @@ function renderDryVocals() {
       btn.className = `seg-btn ${cur === opt.key ? `active-${opt.key}` : ""}`;
       btn.textContent = opt.label;
       btn.onclick = () => {
+        notifyUserActivity();
         state.genderAssignments[key] = opt.key;
         renderDryVocals();
       };
@@ -1008,6 +1213,7 @@ function renderDryVocals() {
     row.appendChild(seg);
     list.appendChild(row);
   }
+  syncPreviewButtonsUI("dry");
   updateGenderCountsUI();
   renderStatus(state.status, state.activeJob);
 }
@@ -1552,9 +1758,33 @@ function renderOutputs() {
     const title = extractSongTitle(f.filename);
     const div = document.createElement("div");
     div.className = "output-row";
-    div.innerHTML = `<div class="output-info"><strong title="${escapeHtml(f.filename)}">${escapeHtml(title)}</strong><small title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</small></div><span class="output-size">${f.size_mb} MB</span>`;
+
+    const info = document.createElement("div");
+    info.className = "output-info";
+    info.innerHTML = `<strong title="${escapeHtml(f.filename)}">${escapeHtml(title)}</strong><small title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</small>`;
+    div.appendChild(info);
+
+    const actions = document.createElement("div");
+    actions.className = "output-actions";
+
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
+    previewBtn.dataset.previewKind = "output";
+    previewBtn.dataset.previewKey = f.filename;
+    previewBtn.textContent = "▶ 试听";
+    previewBtn.onclick = () => togglePreviewAudio("output", f.filename, f.filename, title);
+    actions.appendChild(previewBtn);
+
+    const sizeEl = document.createElement("span");
+    sizeEl.className = "output-size";
+    sizeEl.textContent = `${f.size_mb} MB`;
+    actions.appendChild(sizeEl);
+
+    div.appendChild(actions);
     list.appendChild(div);
   }
+  syncPreviewButtonsUI("output");
   renderStatus(state.status, state.activeJob);
 }
 
@@ -1709,6 +1939,22 @@ function connectSSE() {
         updateGuideAndFocus();
       } else if (msg.type === "status_refresh") {
         refreshStatus();
+      } else if (msg.type === "gpu_idle_warning") {
+        state.gpuIdleRemaining = msg.payload?.remaining_sec ?? 180;
+        renderGpuGuardBanner();
+      } else if (msg.type === "gpu_idle_cleared") {
+        state.gpuIdleRemaining = null;
+        renderGpuGuardBanner();
+      } else if (msg.type === "gpu_idle_stopped") {
+        state.gpuIdleRemaining = null;
+        if (state.status) {
+          state.status.session_active = false;
+          state.status.gpu_active = false;
+          state.status.orphan_detected = false;
+        }
+        renderGpuGuardBanner();
+        toast("Colab GPU 已因长时间闲置自动释放");
+        refreshStatus();
       } else if (msg.type === "job") {
         const isNewJob = !state.activeJob || state.activeJob.id !== msg.payload.id;
         if (isNewJob) {
@@ -1848,12 +2094,89 @@ function bindEvents() {
   $("btnStopSession").onclick = async () => {
     try {
       await api("/api/session/stop", { method: "POST" });
+      state.gpuIdleRemaining = null;
+      if (state.status) state.status.orphan_detected = false;
+      renderGpuGuardBanner();
       toast("已释放 GPU");
       refreshStatus();
     } catch (err) {
       toast(err.message, "err");
     }
   };
+
+  $("btnGpuKeepalive").onclick = async () => {
+    try {
+      await api("/api/session/keepalive", { method: "POST" });
+      state.lastKeepaliveSentAt = Date.now();
+      state.gpuIdleRemaining = null;
+      if (state.status) state.status.orphan_detected = false;
+      renderGpuGuardBanner();
+      toast("已确认继续使用，GPU 空闲计时已重置（15 分钟）");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+
+  $("btnGpuGuardStop").onclick = () => $("btnStopSession").click();
+
+  for (const kind of ["dry", "output"]) {
+    const refs = getPreviewRefs(kind);
+    if (refs.closeBtn) {
+      refs.closeBtn.onclick = () => stopPreview(kind);
+    }
+    if (refs.audioEl) {
+      refs.audioEl.addEventListener("play", () => {
+        notifyUserActivity();
+        const slot = state.preview[kind];
+        slot.loading = false;
+        slot.playing = true;
+        if (refs.statusEl) refs.statusEl.textContent = "播放中（支持拖拽进度条快进）";
+        syncPreviewButtonsUI(kind);
+      });
+      refs.audioEl.addEventListener("pause", () => {
+        const slot = state.preview[kind];
+        slot.playing = false;
+        if (!slot.loading && refs.statusEl && slot.key) {
+          refs.statusEl.textContent = refs.audioEl.ended ? "播放结束" : "已暂停";
+        }
+        syncPreviewButtonsUI(kind);
+      });
+      refs.audioEl.addEventListener("waiting", () => {
+        const slot = state.preview[kind];
+        if (slot.key) {
+          slot.loading = true;
+          syncPreviewButtonsUI(kind);
+        }
+      });
+      refs.audioEl.addEventListener("canplay", () => {
+        const slot = state.preview[kind];
+        if (slot.loading) {
+          slot.loading = false;
+          syncPreviewButtonsUI(kind);
+        }
+      });
+      refs.audioEl.addEventListener("seeking", () => {
+        notifyUserActivity();
+      });
+      refs.audioEl.addEventListener("error", () => {
+        const slot = state.preview[kind];
+        if (!slot.key) return;
+        slot.loading = false;
+        slot.playing = false;
+        if (refs.statusEl) refs.statusEl.textContent = "音频解码失败";
+        syncPreviewButtonsUI(kind);
+      });
+    }
+  }
+
+  window.addEventListener("beforeunload", (e) => {
+    const running = !!(state.activeJob && state.activeJob.status === "running");
+    const gpuOnline = !!(state.status?.session_active || state.status?.gpu_active);
+    if (running || gpuOnline) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 
   $("btnCancelJob").onclick = async () => {
     const btn = $("btnCancelJob");
@@ -1942,25 +2265,44 @@ function bindEvents() {
   $("btnPickCfgDownloadDir").onclick = () => pickLocalFolder("cfgDownloadDir");
 
   $("btnAllFemale").onclick = () => {
+    notifyUserActivity();
     for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = "female";
     renderDryVocals();
   };
   $("btnAllMale").onclick = () => {
+    notifyUserActivity();
     for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = "male";
     renderDryVocals();
   };
   $("chkApplioAutoStop").addEventListener("change", () => {
+    notifyUserActivity();
     saveApplioAutoStopConfig().catch((err) => toast(err.message, "err"));
   });
 
   for (const g of ["female", "male"]) {
     $(`${g}Enabled`).addEventListener("change", (e) => {
+      notifyUserActivity();
       $(`${g}Card`).classList.toggle("dimmed", !e.target.checked);
     });
-    $(`${g}Model`).addEventListener("change", () => updateModelIndexHint(g));
-    $(`${g}Preset`).addEventListener("change", (e) => applyPresetToGroup(g, e.target.value));
-    $(`${g}FormantPreset`).addEventListener("change", (e) => applyFormantToGroup(g, e.target.value));
+    $(`${g}Model`).addEventListener("change", () => {
+      notifyUserActivity();
+      updateModelIndexHint(g);
+    });
+    $(`${g}Preset`).addEventListener("change", (e) => {
+      notifyUserActivity();
+      applyPresetToGroup(g, e.target.value);
+    });
+    $(`${g}FormantPreset`).addEventListener("change", (e) => {
+      notifyUserActivity();
+      applyFormantToGroup(g, e.target.value);
+    });
+    $(`${g}Pitch`).addEventListener("input", () => notifyUserActivity());
+    $(`${g}F0`).addEventListener("change", () => notifyUserActivity());
+    $(`${g}IndexRate`).addEventListener("input", () => notifyUserActivity());
+    $(`${g}RmsRate`).addEventListener("input", () => notifyUserActivity());
+    $(`${g}Protect`).addEventListener("input", () => notifyUserActivity());
     const markCustomFormant = () => {
+      notifyUserActivity();
       if ($(`${g}FormantPreset`).value !== "custom") {
         $(`${g}FormantPreset`).value = "custom";
       }
@@ -1969,7 +2311,10 @@ function bindEvents() {
     $(`${g}Timbre`).addEventListener("input", markCustomFormant);
   }
   document.querySelectorAll(".pill-btn").forEach((btn) => {
-    btn.addEventListener("click", () => { $(btn.dataset.target).value = btn.dataset.val; });
+    btn.addEventListener("click", () => {
+      notifyUserActivity();
+      $(btn.dataset.target).value = btn.dataset.val;
+    });
   });
 
   const closeModal = () => $("settingsModal").classList.add("hidden");

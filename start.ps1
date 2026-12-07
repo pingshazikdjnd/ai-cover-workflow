@@ -127,7 +127,7 @@ $pids = @(
 foreach ($procId in $pids) {
     if ($procId -gt 0 -and $procId -ne $PID) {
         Write-Host "[AI Cover Workflow] 检测到旧服务占用端口 $Port (PID=$procId)，正在自动关闭..." -ForegroundColor Yellow
-        Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        taskkill /F /T /PID $procId 2>$null | Out-Null
     }
 }
 if ($pids.Count -gt 0) {
@@ -138,4 +138,29 @@ $Url = "http://127.0.0.1:$Port"
 Write-Host "[AI Cover Workflow] 正在启动本地控制台：$Url" -ForegroundColor Green
 $env:AI_COVER_OPEN_BROWSER = "1"
 $env:AI_COVER_URL = $Url
-& $VenvPython -m uvicorn backend.server:app --host 127.0.0.1 --port $Port --no-use-colors
+$ServerExitCode = 0
+try {
+    & $VenvPython -m uvicorn backend.server:app --host 127.0.0.1 --port $Port --no-use-colors
+    if ($null -ne $LASTEXITCODE) {
+        $ServerExitCode = [int]$LASTEXITCODE
+    }
+} finally {
+    $GpuStatePath = Join-Path $ProjectRoot ".gpu_state.json"
+    if (Test-Path $GpuStatePath) {
+        try {
+            $gpuState = Get-Content -Path $GpuStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($gpuState -and ($gpuState.gpu_active -eq $true)) {
+                $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                $lastReaperTs = 0.0
+                if ($null -ne $gpuState.reaper_started_ts) {
+                    $lastReaperTs = [double]$gpuState.reaper_started_ts
+                }
+                if (($lastReaperTs -le 0) -or (($nowEpoch - $lastReaperTs) -gt 35)) {
+                    Write-Host "[AI Cover Workflow] 检测到 Colab GPU 仍可能在线，正在执行兜底释放..." -ForegroundColor Yellow
+                    & $VenvPython -m backend.gpu_reaper
+                }
+            }
+        } catch {}
+    }
+}
+exit $ServerExitCode

@@ -45,8 +45,14 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cfg_file.write_text(json.dumps(orig_cfg.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", cfg_file)
+    monkeypatch.setattr(cfg_mod, "GPU_STATE_PATH", tmp_path / ".gpu_state.json")
+    monkeypatch.setattr(cfg_mod, "GPU_REAPER_LOG_PATH", tmp_path / ".gpu_reaper.log")
     monkeypatch.setattr(srv_mod, "DOWNLOADS_DIR", dl_dir)
     monkeypatch.setattr(cfg_mod, "DOWNLOADS_DIR", dl_dir)
+    monkeypatch.setattr(cfg_mod, "UPLOAD_TMP_DIR", tmp_path / ".tmp_uploads")
+    monkeypatch.setattr(srv_mod, "UPLOAD_TMP_DIR", tmp_path / ".tmp_uploads")
+    monkeypatch.setattr(srv_mod, "_shutdown_triggered", False)
+    monkeypatch.setattr(srv_mod, "spawn_detached_gpu_reaper", lambda *_a, **_kw: None)
 
     fresh_hub = LogHub()
     fresh_colab = srv_mod.ColabManager(fresh_hub)

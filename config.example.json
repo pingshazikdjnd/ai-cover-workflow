@@ -8,6 +8,8 @@
   "high_mem": false,
   "auto_stop_after_uvr": false,
   "auto_stop_after_applio": true,
+  "idle_timeout_minutes": 15,
+  "no_client_timeout_minutes": 5,
   "folders": {
     "drive_root": "/content/drive/MyDrive",
     "music_dir": "music",

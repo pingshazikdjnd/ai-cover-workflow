@@ -110,6 +110,18 @@
             </div>
           </section>
 
+          <!-- GPU Orphan & Idle Countdown Guard Banner -->
+          <section class="auth-banner gpu-guard-banner hidden" id="gpuGuardBanner">
+            <div class="auth-banner-body">
+              <div class="auth-title" id="gpuGuardTitle">检测到 Colab GPU 运行时仍在线</div>
+              <p class="auth-msg" id="gpuGuardMsg"></p>
+              <div class="auth-controls">
+                <button type="button" class="btn btn-primary btn-sm" id="btnGpuKeepalive">我还再用（重置 15 分钟）</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnGpuGuardStop">立即释放 GPU</button>
+              </div>
+            </div>
+          </section>
+
           <!-- Connected 4-Step Workflow Timeline -->
           <div class="workflow-rail">
 
@@ -201,6 +213,18 @@
                   <button class="btn btn-ghost btn-xs" id="btnAllFemale">全女声</button>
                   <button class="btn btn-ghost btn-xs" id="btnAllMale">全男声</button>
                   <button class="btn btn-primary btn-sm" id="btnSaveGrouping" disabled>保存分组</button>
+                </div>
+              </div>
+
+              <div class="preview-player-bar hidden" id="dryPreviewBar">
+                <div class="preview-meta">
+                  <span class="preview-tag">干音试听</span>
+                  <strong class="preview-title" id="dryPreviewTitle">-</strong>
+                  <span class="preview-status muted" id="dryPreviewStatus"></span>
+                </div>
+                <div class="preview-controls">
+                  <audio id="dryPreviewAudio" controls preload="auto"></audio>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnCloseDryPreview" title="收起试听">✕</button>
                 </div>
               </div>
 
@@ -464,6 +488,17 @@
                     <input type="checkbox" id="chkCreateBatchSubdir" checked />
                     <span>自动建批次子文件夹</span>
                   </label>
+                </div>
+                <div class="preview-player-bar hidden" id="outputPreviewBar">
+                  <div class="preview-meta">
+                    <span class="preview-tag preview-tag-out">成品试听</span>
+                    <strong class="preview-title" id="outputPreviewTitle">-</strong>
+                    <span class="preview-status muted" id="outputPreviewStatus"></span>
+                  </div>
+                  <div class="preview-controls">
+                    <audio id="outputPreviewAudio" controls preload="auto"></audio>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnCloseOutputPreview" title="收起试听">✕</button>
+                  </div>
                 </div>
                 <div class="output-list" id="outputList">
                   <div class="muted">暂无成品（完成后可直接去 Google Drive 的 <code>推理后音频</code> 下载，也可点右上角高速直下到本地）。</div>

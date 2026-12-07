@@ -32,6 +32,7 @@ from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
 from backend.drive_manager import AUDIO_EXTS, DriveManager, validate_local_target_dir
+from backend.gpu_reaper import read_gpu_state, spawn_detached_gpu_reaper
 from backend.hf_manager import EPOCH_RE, inspect_hf_repo, parse_hf_url
 from backend.config import (
     AppConfig,
@@ -84,16 +85,23 @@ def _cleanup_upload_tmp_dir() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _cancel_in_progress, _cancel_done_event, _session_stop_in_progress
+    global _shutdown_triggered, _last_activity_ts, _no_client_idle_since, _idle_warning_stage, _idle_reaper_task
     _disable_windows_quick_edit()
+    _register_windows_console_handler()
     _cancel_in_progress = False
     _cancel_done_event = None
     _session_stop_in_progress = False
+    _shutdown_triggered = False
+    _last_activity_ts = time.monotonic()
+    _no_client_idle_since = None
+    _idle_warning_stage = 0
     load_config()
     cfg_warn = consume_config_warning()
     if cfg_warn:
         hub.log(cfg_warn, level="error")
     # Clean leftover temp uploads from any previous abrupt shutdown
     _cleanup_upload_tmp_dir()
+    _idle_reaper_task = asyncio.create_task(_idle_reaper_loop())
     if os.environ.get("AI_COVER_OPEN_BROWSER") == "1" and os.name == "nt":
         url = os.environ.get("AI_COVER_URL", "http://127.0.0.1:8765")
 
@@ -108,6 +116,13 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if _idle_reaper_task is not None and not _idle_reaper_task.done():
+            _idle_reaper_task.cancel()
+            try:
+                await asyncio.wait_for(_idle_reaper_task, timeout=1.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+        _idle_reaper_task = None
         try:
             await asyncio.gather(
                 colab.cancel_active(),
@@ -137,6 +152,7 @@ async def lifespan(_app: FastAPI):
             _cancel_done_event = None
         _session_stop_in_progress = False
         _cleanup_upload_tmp_dir()
+        _emergency_shutdown_sync("lifespan_exit")
 
 
 _LOCAL_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost)(:\d+)?\Z", re.IGNORECASE)
@@ -197,6 +213,211 @@ _job_lock = asyncio.Lock()
 _cancel_in_progress: bool = False
 _cancel_done_event: Optional[asyncio.Event] = None
 _session_stop_in_progress: bool = False
+_shutdown_lock = threading.Lock()
+_shutdown_triggered: bool = False
+_console_ctrl_handler_ref: Any = None
+_console_handler_registered: bool = False
+_last_activity_ts: float = time.monotonic()
+_no_client_idle_since: Optional[float] = None
+_idle_warning_stage: int = 0
+_idle_reaper_task: Optional[asyncio.Task[Any]] = None
+
+
+def touch_activity() -> None:
+    """Resets the GPU idle countdown timer and dismisses active idle warnings."""
+    global _last_activity_ts, _no_client_idle_since, _idle_warning_stage
+    _last_activity_ts = time.monotonic()
+    _no_client_idle_since = None
+    if _idle_warning_stage != 0:
+        _idle_warning_stage = 0
+        hub.emit_event("gpu_idle_cleared", {})
+
+
+def _emergency_shutdown_sync(reason: str = "shutdown") -> None:
+    """Idempotently kills active local subprocess trees and stops online Colab GPU via detached reaper."""
+    global _shutdown_triggered
+    with _shutdown_lock:
+        if _shutdown_triggered:
+            return
+        _shutdown_triggered = True
+
+    try:
+        colab.kill_active_procs_sync()
+    except Exception:
+        pass
+    try:
+        gdrive.kill_active_procs_sync()
+    except Exception:
+        pass
+
+    try:
+        state = read_gpu_state()
+    except Exception:
+        state = {}
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = None
+
+    gpu_needed = bool(colab.gpu_active or state.get("gpu_active"))
+    if not gpu_needed:
+        return
+
+    now = time.time()
+    last_reaper_ts = float(state.get("reaper_started_ts") or 0.0)
+    if last_reaper_ts > 0.0 and (now - last_reaper_ts) < 35.0:
+        return
+
+    session_name = (
+        (cfg.session_name if cfg is not None else "")
+        or str(state.get("session_name") or "")
+        or "ai-cover"
+    )
+    proc = None
+    try:
+        proc = spawn_detached_gpu_reaper(session_name)
+    except Exception:
+        proc = None
+    if proc is not None:
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
+
+
+def _register_windows_console_handler() -> None:
+    """Registers a Windows SetConsoleCtrlHandler callback kept alive at module scope."""
+    global _console_ctrl_handler_ref, _console_handler_registered
+    if os.name != "nt" or _console_handler_registered:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        HANDLER_ROUTINE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _ctrl_handler(ctrl_type: int) -> bool:
+            if ctrl_type in (2, 5, 6):
+                try:
+                    _emergency_shutdown_sync(f"win_ctrl_{ctrl_type}")
+                except Exception:
+                    pass
+                return False
+            return False
+
+        ref = HANDLER_ROUTINE(_ctrl_handler)
+        if ctypes.windll.kernel32.SetConsoleCtrlHandler(ref, True):
+            _console_ctrl_handler_ref = ref
+            _console_handler_registered = True
+    except Exception:
+        pass
+
+
+async def _stop_idle_session_safely(cfg: AppConfig, reason: str, warn_msg: str) -> bool:
+    global _session_stop_in_progress
+    async with _job_lock:
+        if (
+            hub.active_job_id is not None
+            or _cancel_in_progress
+            or _session_stop_in_progress
+            or colab._mount_in_progress
+            or not colab.gpu_active
+        ):
+            return False
+        _session_stop_in_progress = True
+    try:
+        hub.log(warn_msg, level="warn")
+        await colab.stop_session(cfg)
+        hub.emit_event("gpu_idle_stopped", {"reason": reason})
+        return True
+    except Exception as exc:
+        hub.log(f"自动释放 Colab GPU 遇到异常（稍后重试）：{exc}", level="warn")
+        return False
+    finally:
+        async with _job_lock:
+            _session_stop_in_progress = False
+
+
+async def _idle_reaper_tick(now: Optional[float] = None) -> None:
+    global _last_activity_ts, _no_client_idle_since, _idle_warning_stage
+    now_ts = time.monotonic() if now is None else now
+    is_busy = (
+        hub.active_job_id is not None
+        or _cancel_in_progress
+        or _session_stop_in_progress
+        or colab._mount_in_progress
+    )
+    if is_busy or not colab.gpu_active:
+        _last_activity_ts = now_ts
+        _no_client_idle_since = None
+        if _idle_warning_stage != 0:
+            _idle_warning_stage = 0
+            hub.emit_event("gpu_idle_cleared", {})
+        return
+
+    cfg = load_config()
+    if cfg.no_client_timeout_minutes > 0:
+        if len(hub._subscribers) == 0:
+            if _no_client_idle_since is None:
+                _no_client_idle_since = now_ts
+            elif (now_ts - _no_client_idle_since) >= cfg.no_client_timeout_minutes * 60.0:
+                _no_client_idle_since = now_ts - max(0.0, cfg.no_client_timeout_minutes * 60.0 - 30.0)
+                _idle_warning_stage = 0
+                stopped = await _stop_idle_session_safely(
+                    cfg,
+                    "no_client_timeout",
+                    f"检测到已连续 {cfg.no_client_timeout_minutes} 分钟无网页控制台连接且 GPU 闲置，正在自动释放 Colab GPU...",
+                )
+                if stopped:
+                    _last_activity_ts = time.monotonic()
+                    _no_client_idle_since = None
+                return
+        else:
+            _no_client_idle_since = None
+
+    if cfg.idle_timeout_minutes > 0:
+        remaining = cfg.idle_timeout_minutes * 60.0 - (now_ts - _last_activity_ts)
+        if remaining <= 0:
+            _last_activity_ts = now_ts - max(0.0, cfg.idle_timeout_minutes * 60.0 - 30.0)
+            _idle_warning_stage = 0
+            stopped = await _stop_idle_session_safely(
+                cfg,
+                "idle_timeout",
+                f"Colab GPU 已连续闲置满 {cfg.idle_timeout_minutes} 分钟无操作，正在自动释放以防止空转扣费...",
+            )
+            if stopped:
+                _last_activity_ts = time.monotonic()
+                _no_client_idle_since = None
+            return
+        if remaining <= 180.0:
+            rem_sec = max(1, int(remaining))
+            if _idle_warning_stage == 0:
+                _idle_warning_stage = 1
+                hub.log(
+                    f"Colab GPU 已长时间闲置，将在 {rem_sec} 秒后自动释放（在网页操作或点击顶部确认可重置倒计时）。",
+                    level="warn",
+                )
+            elif _idle_warning_stage == 1 and remaining <= 60.0:
+                _idle_warning_stage = 2
+                hub.log(
+                    f"Colab GPU 将在 {rem_sec} 秒后自动释放，如仍需使用请立即在网页续期。",
+                    level="warn",
+                )
+            hub.emit_event("gpu_idle_warning", {"remaining_sec": rem_sec})
+        elif _idle_warning_stage != 0:
+            _idle_warning_stage = 0
+            hub.emit_event("gpu_idle_cleared", {})
+
+
+async def _idle_reaper_loop(interval: float = 1.0) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await _idle_reaper_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
 WIN_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WIN_RESERVED_NAMES = {
@@ -494,6 +715,7 @@ async def get_config() -> dict[str, Any]:
 
 @app.put("/api/config")
 async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
+    touch_activity()
     proxy = (new_cfg.proxy_url or "").strip()
     if proxy and not proxy.lower().startswith(("http://", "https://")):
         raise HTTPException(
@@ -563,10 +785,14 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
             "drive_mounted": False,
             "pending_auth": colab.pending_auth or gdrive.pending_auth,
             "error": str(colab_res),
+            "gpu_active": colab.gpu_active,
+            "orphan_detected": colab.orphan_detected,
         }
     else:
         status = colab_res
         status["pending_auth"] = colab.pending_auth or gdrive.pending_auth
+        status["gpu_active"] = colab.gpu_active
+        status["orphan_detected"] = colab.orphan_detected
 
     if isinstance(drive_res, Exception):
         status["gdrive"] = {"installed": gdrive.is_installed(), "connected": False, "error": str(drive_res)}
@@ -666,6 +892,7 @@ async def auth_logout() -> dict[str, Any]:
 
 @app.post("/api/session/start")
 async def session_start(req: SessionStartRequest) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         cfg = load_config()
@@ -682,6 +909,7 @@ async def session_start(req: SessionStartRequest) -> dict[str, Any]:
 
 @app.post("/api/session/mount")
 async def session_mount() -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         cfg = load_config()
@@ -696,12 +924,14 @@ async def session_mount() -> dict[str, Any]:
 @app.post("/api/session/stop")
 async def session_stop(stop_all: bool = False) -> dict[str, Any]:
     global _session_stop_in_progress
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         _session_stop_in_progress = True
         cfg = load_config()
     try:
         msg = await colab.stop_session(cfg, stop_all=stop_all)
+        touch_activity()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
@@ -710,9 +940,17 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
     return {"ok": True, "message": msg}
 
 
+@app.post("/api/session/keepalive")
+async def session_keepalive() -> dict[str, Any]:
+    touch_activity()
+    colab.orphan_detected = False
+    return {"ok": True}
+
+
 @app.post("/api/jobs/cancel")
 async def cancel_job() -> dict[str, Any]:
     global _cancel_in_progress, _cancel_done_event
+    touch_activity()
     wait_event: Optional[asyncio.Event] = None
     job_id: Optional[str] = None
     exec_session: Optional[str] = None
@@ -1018,6 +1256,7 @@ async def upload_to_batch(
     batch_name: str = Form(...),
     files: list[UploadFile] = File(...),
 ) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(batch_name, "批次文件夹名")
@@ -1115,6 +1354,7 @@ async def upload_model_to_drive(
     folder_name: str = Form(""),
     files: list[UploadFile] = File(...),
 ) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         if not files:
@@ -1318,6 +1558,7 @@ async def _verify_remote_and_auto_stop(
 
 @app.post("/api/uvr/run")
 async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
@@ -1343,6 +1584,12 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
                 stream_logs=True,
             )
             written_files = res.get("written_files") or []
+            if written_files or req.overwrite:
+                gdrive.invalidate_preview_cache(
+                    kind="dry",
+                    batch_name=clean_batch,
+                    filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+                )
             await _verify_remote_and_auto_stop(
                 cfg,
                 "",
@@ -1369,6 +1616,7 @@ async def list_dry_vocals(batch_name: str) -> dict[str, Any]:
 
 @app.post("/api/drive/group-gender")
 async def apply_gender_grouping(req: GenderGroupRequest) -> dict[str, Any]:
+    touch_activity()
     clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
     cfg = load_config()
     try:
@@ -1393,6 +1641,7 @@ async def list_applio_models(force: bool = False) -> dict[str, Any]:
 
 @app.post("/api/hf/inspect")
 async def inspect_hf_models(req: HFInspectRequest) -> dict[str, Any]:
+    touch_activity()
     cfg = load_config()
     try:
         return await inspect_hf_repo(cfg, req.repo_url)
@@ -1402,6 +1651,7 @@ async def inspect_hf_models(req: HFInspectRequest) -> dict[str, Any]:
 
 @app.post("/api/applio/import-hf")
 async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         try:
@@ -1469,6 +1719,7 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
 
 @app.post("/api/applio/run")
 async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
@@ -1507,6 +1758,12 @@ async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
                 stream_logs=True,
             )
             written_files = res.get("written_files") or []
+            if written_files or req.overwrite:
+                gdrive.invalidate_preview_cache(
+                    kind="output",
+                    batch_name=clean_batch,
+                    filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+                )
             remote_dir = f"{cfg.folders.output_dir.strip('/')}/{clean_batch}"
             await _verify_remote_and_auto_stop(
                 cfg,
@@ -1528,6 +1785,25 @@ async def list_outputs(batch_name: str) -> dict[str, Any]:
     cfg = load_config()
     try:
         return await gdrive.list_outputs(cfg, clean_batch)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/drive/preview-audio")
+async def preview_audio(
+    kind: Literal["dry", "output"],
+    batch_name: str,
+    rel_path: str,
+) -> FileResponse:
+    touch_activity()
+    cfg = load_config()
+    try:
+        local_path = await gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path)
+        return FileResponse(local_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1590,6 +1866,7 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
 
 @app.post("/api/drive/download")
 async def download_outputs(req: DownloadBatchRequest) -> dict[str, Any]:
+    touch_activity()
     async with _job_lock:
         _ensure_not_busy()
         cfg = load_config()

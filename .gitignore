@@ -17,6 +17,8 @@ downloads/
 rclone.conf
 config.json
 config.json.bak
+.gpu_state.json
+.gpu_reaper.log
 .env
 .env.*
 *.log
