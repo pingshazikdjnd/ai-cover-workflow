@@ -195,7 +195,7 @@ def run_reaper(session_name: Optional[str] = None, *, timeout: float = 30.0) -> 
         raw_out = (res.stdout or b"").decode("utf-8", errors="replace").strip()
         low_out = raw_out.lower()
         already_gone = any(
-            tok in low_out for tok in ("not found", "no active session", "does not exist", "stopped")
+            tok in low_out for tok in ("not found", "no active session", "does not exist")
         )
         _append_reaper_log(
             f"colab stop finished (exit={res.returncode}) for session={target_session}"

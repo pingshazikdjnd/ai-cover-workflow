@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import configparser
 import datetime
 import hashlib
@@ -18,7 +19,7 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from backend import config as cfg_mod
 from backend.config import AppConfig, PROJECT_ROOT, RCLONE_BIN, RCLONE_CONF
@@ -53,16 +54,69 @@ RCLONE_STATS_RE = re.compile(
     r"INFO\s*:\s*([0-9.]+\s*\w+\s*/\s*[0-9.]+\s*\w+),\s*(\d+)%,\s*([^,]+),\s*ETA\s*(\S+)"
 )
 RCLONE_LOG_LINE_RE = re.compile(
-    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR)\s*:\s*(.*)$"
+    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL)\s*:\s*(.*)$"
 )
+RCLONE_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(.*)$")
 RCLONE_SIZE_PAIR_RE = re.compile(
     r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$"
 )
 RCLONE_LOW_LEVEL_RETRY_RE = re.compile(r"low level retry\s+(\d+/\d+)", re.IGNORECASE)
 _LSJSON_DIR_NOT_FOUND_RE = re.compile(
-    r"(?:directory not found|error\s+(?:in\s+listjson|listing)\s*:[^\n]*\bnot found\b)",
+    r"(?:directory not found|"
+    r"(?:error\s+(?:in\s+listjson|listing)|failed to lsjson)\s*:(?!.*\b(?:config\s+file|executable)\b)[^\n]*\bnot found\b)",
     re.IGNORECASE,
 )
+
+
+def _summarize_rclone_error(err: str, limit: int = 400) -> str:
+    """Extracts concise non-debug error details from verbose (-vv) rclone stderr output."""
+    raw = (err or "").strip()
+    if not raw:
+        return ""
+    non_debug: list[str] = []
+    fatal_lines: list[str] = []
+    in_debug = False
+    in_fatal_block = False
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if "finishing with parameters" in low or "starting with parameters" in low or "debug :" in low:
+            in_debug = True
+            in_fatal_block = False
+            continue
+        m_log = RCLONE_LOG_LINE_RE.match(line)
+        if m_log:
+            lvl, _msg = m_log.groups()
+            if lvl == "DEBUG":
+                in_debug = True
+                in_fatal_block = False
+                continue
+            in_debug = False
+            is_fatal = lvl in ("ERROR", "CRITICAL") or "failed to " in low
+            in_fatal_block = is_fatal
+        elif RCLONE_TIMESTAMP_PREFIX_RE.match(line):
+            in_debug = False
+            is_fatal = "failed to " in low or "error " in low or "critical" in low
+            in_fatal_block = is_fatal
+        elif in_debug:
+            continue
+        else:
+            is_fatal = in_fatal_block or "failed to " in low or "error " in low
+        if RCLONE_STATS_RE.search(line) or "copied (new)" in low or "copied (replaced" in low:
+            continue
+        non_debug.append(line)
+        if is_fatal:
+            fatal_lines.append(line)
+
+    chosen = fatal_lines if fatal_lines else non_debug
+    if not chosen:
+        return raw[-limit:]
+    joined = "\n".join(chosen)
+    if len(joined) > limit:
+        return joined[-limit:]
+    return joined
 _RCLONE_SIZE_UNITS: dict[str, int] = {
     "b": 1,
     "byte": 1,
@@ -186,6 +240,10 @@ class _RcloneStreamTracker:
             if (now - self._shared_rate_warn_state[0]) < 10.0:
                 return
             self._shared_rate_warn_state[0] = now
+        elif not self.single_file:
+            if (now - self._last_rate_warn_ts) < 10.0:
+                return
+            self._last_rate_warn_ts = now
         else:
             if not ((retry_tag and retry_tag != self._last_retry_tag) or (now - self._last_rate_warn_ts >= 10.0)):
                 return
@@ -194,11 +252,18 @@ class _RcloneStreamTracker:
                 self._last_retry_tag = retry_tag
         detail_tag = f"（第 {retry_tag} 次低层重试）" if retry_tag else ""
         if is_rate:
-            self.hub.log(
-                f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；若进度累计体积翻倍属同一文件重传叠加，并非额外文件。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
-                level="warn",
-                job_id=self.job_id,
-            )
+            if self.single_file:
+                self.hub.log(
+                    f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；若进度累计体积翻倍属同一文件重传叠加，并非额外文件。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
+                    level="warn",
+                    job_id=self.job_id,
+                )
+            else:
+                self.hub.log(
+                    f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；若下载进度累计体积偏高属多文件并发重试叠加，并非额外下载其他文件。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
+                    level="warn",
+                    job_id=self.job_id,
+                )
         else:
             self.hub.log(
                 f"⚠️ {self._prefix()}传输遇到网络波动或连接中断，rclone 正在自动重试{detail_tag}。",
@@ -283,12 +348,13 @@ class _RcloneStreamTracker:
                 self._handle_debug_msg(msg)
                 return
             self._in_debug_block = False
+        elif RCLONE_TIMESTAMP_PREFIX_RE.match(line):
+            self._in_debug_block = False
         elif self._in_debug_block:
             return
 
-        if self.ignore_dir_not_found and "directory not found" in line.lower():
-            if lvl in ("ERROR", "NOTICE") or "error listing" in line.lower() or "failed to lsjson" in line.lower():
-                return
+        if self.ignore_dir_not_found and _LSJSON_DIR_NOT_FOUND_RE.search(line):
+            return
 
         if "shared Google Drive client_id" in line:
             self._warn_shared_client_id()
@@ -299,9 +365,10 @@ class _RcloneStreamTracker:
             return
         if "Copied (new)" in line or "Copied (replaced" in line:
             return
-        if lvl == "ERROR":
+        lower_line = line.lower()
+        if lvl in ("ERROR", "CRITICAL") or "failed to " in lower_line:
             log_lvl = "error"
-        elif lvl == "WARNING" or (lvl == "NOTICE" and "error" in line.lower()):
+        elif lvl == "WARNING" or (lvl == "NOTICE" and "error" in lower_line):
             log_lvl = "warn"
         else:
             log_lvl = "info"
@@ -380,13 +447,19 @@ class DriveManager:
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
         self._auth_reader_task: Optional[asyncio.Task[Any]] = None
         self._token_refresh_lock = asyncio.Lock()
+        self._auth_lock = asyncio.Lock()
+        self._auth_starting: int = 0
         self._last_token_refresh_fail_ts: float = 0.0
         self._live_procs: set[asyncio.subprocess.Process] = set()
         self._preview_locks: dict[Path, asyncio.Lock] = {}
         self._preview_cache_index: dict[tuple[str, str], set[Path]] = {}
+        self._preview_epoch: int = 0
+        self._preview_batch_epochs: dict[tuple[str, str], int] = {}
         self._client_id_warned_jobs: list[str] = []
         self._anon_client_warn_state: list[float] = [-1e9]
         self._status_token_fp: str = ""
+        self._cache_epoch: int = 0
+        self._auth_epoch: int = 0
 
     def _make_anon_tracker(
         self,
@@ -426,7 +499,7 @@ class DriveManager:
                     return hashlib.sha256(f"at:{at}".encode("utf-8")).hexdigest()
             return hashlib.sha256(f"raw:{raw_token}".encode("utf-8")).hexdigest()
         except Exception:
-            return hashlib.sha256(remote.encode("utf-8")).hexdigest()
+            return ""
 
     def _read_remote_access_token(self, remote: str) -> str:
         if not RCLONE_CONF.exists():
@@ -685,6 +758,7 @@ class DriveManager:
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
+        self._auth_epoch += 1
         self.invalidate_cache()
         self.invalidate_preview_cache()
 
@@ -815,7 +889,10 @@ class DriveManager:
         self._live_procs.add(proc)
 
         stdout_chunks: list[bytes] = []
-        stderr_lines: list[str] = []
+        stderr_tail: collections.deque[tuple[int, str]] = collections.deque(maxlen=400)
+        stderr_priority: collections.deque[tuple[int, str]] = collections.deque(maxlen=120)
+        stderr_in_debug = False
+        stderr_seq = 0
         tracker = stream_tracker or (
             _RcloneStreamTracker(
                 self.hub,
@@ -840,13 +917,35 @@ class DriveManager:
                 stdout_chunks.append(chunk)
 
         async def _read_stderr() -> None:
+            nonlocal stderr_in_debug, stderr_seq
             assert proc.stderr is not None
             while True:
                 raw = await proc.stderr.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                stderr_lines.append(line)
+                idx = stderr_seq
+                stderr_seq += 1
+                stderr_tail.append((idx, line))
+                if line.strip():
+                    low = line.lower()
+                    m_log = RCLONE_LOG_LINE_RE.match(line)
+                    keep_priority = False
+                    if m_log:
+                        lvl, _ = m_log.groups()
+                        stderr_in_debug = lvl == "DEBUG"
+                        keep_priority = lvl in ("ERROR", "CRITICAL", "WARNING", "NOTICE")
+                    elif RCLONE_TIMESTAMP_PREFIX_RE.match(line):
+                        stderr_in_debug = False
+                        keep_priority = True
+                    elif not stderr_in_debug:
+                        keep_priority = not (
+                            RCLONE_STATS_RE.search(line)
+                            or "copied (new)" in low
+                            or "copied (replaced" in low
+                        )
+                    if keep_priority and "finishing with parameters" not in low:
+                        stderr_priority.append((idx, line))
                 if tracker is not None:
                     tracker.handle_line(line)
 
@@ -857,7 +956,12 @@ class DriveManager:
             else:
                 await task
             rc = await wait_proc_safe(proc, hub=self.hub)
-            return rc, b"".join(stdout_chunks).decode("utf-8", errors="replace"), "\n".join(stderr_lines)
+            merged_stderr = sorted({**dict(stderr_priority), **dict(stderr_tail)}.items())
+            return (
+                rc,
+                b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+                "\n".join(ln for _, ln in merged_stderr),
+            )
         except asyncio.CancelledError:
             await kill_proc_tree_async(proc, hub=self.hub)
             raise
@@ -916,7 +1020,11 @@ class DriveManager:
         self.hub.emit_event("auth_prompt", None)
         return killed
 
+    def bump_workspace_epoch(self) -> None:
+        self._auth_epoch += 1
+
     def invalidate_cache(self) -> None:
+        self._cache_epoch += 1
         self._status_cache = None
         self._last_failed_status = None
         self._models_cache = None
@@ -938,6 +1046,8 @@ class DriveManager:
                 "installed": False,
                 "connected": False,
                 "remote": remote,
+                "auth_epoch": self._auth_epoch,
+                "token_fp": "",
                 "pending_auth": self.pending_auth,
                 "message": "未检测到 rclone，请点击一键自动下载官方 rclone",
             }
@@ -947,6 +1057,9 @@ class DriveManager:
                 cached["installed"] = True
                 cached["checking"] = False
                 cached["pending_auth"] = self.pending_auth
+                cached["auth_epoch"] = self._auth_epoch
+                if not cached.get("token_fp"):
+                    cached["token_fp"] = (self._status_token_fp or self._read_remote_token_fingerprint(remote))[:16]
                 return cached
 
         if not self._has_remote(remote):
@@ -956,6 +1069,8 @@ class DriveManager:
                 "installed": True,
                 "connected": False,
                 "remote": remote,
+                "auth_epoch": self._auth_epoch,
+                "token_fp": "",
                 "pending_auth": self.pending_auth,
                 "message": "尚未授权直连 Google Drive",
             }
@@ -963,6 +1078,8 @@ class DriveManager:
         if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
             failed_cached = dict(self._last_failed_status[1])
             failed_cached["pending_auth"] = self.pending_auth
+            failed_cached["auth_epoch"] = self._auth_epoch
+            failed_cached.setdefault("token_fp", self._read_remote_token_fingerprint(remote)[:16])
             return failed_cached
 
         if fast and not force:
@@ -979,11 +1096,14 @@ class DriveManager:
                 "installed": True,
                 "connected": False,
                 "remote": remote,
+                "auth_epoch": self._auth_epoch,
+                "token_fp": self._read_remote_token_fingerprint(remote)[:16],
                 "free_gb": None,
                 "checking": True,
                 "pending_auth": self.pending_auth,
             }
 
+        epoch = self._cache_epoch
         prev_cache = self._status_cache[1] if self._status_cache else None
         prev_token_fp = self._status_token_fp
         token_fp = self._read_remote_token_fingerprint(remote)
@@ -992,33 +1112,49 @@ class DriveManager:
             if rc != 0:
                 low_err = err.lower()
                 is_auth_err = any(k in low_err for k in ("invalid_grant", "token expired", "unauthorized", "401"))
-                if not is_auth_err and self._status_cache is not None and self._has_remote(remote):
+                if (
+                    not is_auth_err
+                    and epoch == self._cache_epoch
+                    and self._status_cache is not None
+                    and self._status_cache[1].get("remote") == remote
+                    and self._has_remote(remote)
+                ):
                     # Transient proxy blip after a previous successful check: keep cached status with warning
                     fallback = dict(self._status_cache[1])
                     fallback["installed"] = True
                     fallback["connected"] = True
-                    fallback["warning"] = err[-200:]
+                    fallback["warning"] = _summarize_rclone_error(err, 200) or err[-200:]
                     fallback["pending_auth"] = self.pending_auth
+                    fallback["auth_epoch"] = self._auth_epoch
+                    fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
                     return fallback
-                self._status_cache = None
-                self._status_token_fp = ""
+                if epoch == self._cache_epoch:
+                    self._status_cache = None
+                    self._status_token_fp = ""
                 err_res = {
                     "installed": True,
                     "connected": False,
                     "remote": remote,
+                    "auth_epoch": self._auth_epoch,
+                    "token_fp": self._read_remote_token_fingerprint(remote)[:16],
                     "pending_auth": self.pending_auth,
-                    "error": err[-300:] or "rclone 无法连接 Google Drive，请检查代理或网络。",
+                    "error": _summarize_rclone_error(err, 300) or "rclone 无法连接 Google Drive，请检查代理或网络。",
                 }
-                self._last_failed_status = (time.time(), err_res)
+                if epoch == self._cache_epoch:
+                    self._last_failed_status = (time.time(), err_res)
                 return err_res
             info = json.loads(out)
             total_gb = round(info.get("total", 0) / (1024**3), 1)
             used_gb = round(info.get("used", 0) / (1024**3), 1)
             free_gb = round(info.get("free", 0) / (1024**3), 1)
             drive_email = await self._fetch_drive_user_email(cfg)
-            post_token_fp = self._read_remote_token_fingerprint(remote) or token_fp
+            post_token_fp = self._read_remote_token_fingerprint(remote)
+            token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
+            effective_fp = post_token_fp or token_fp
             if (
                 not drive_email
+                and epoch == self._cache_epoch
+                and token_ok
                 and prev_cache is not None
                 and prev_cache.get("remote") == remote
                 and token_fp
@@ -1031,111 +1167,153 @@ class DriveManager:
                 "connected": True,
                 "remote": remote,
                 "email": drive_email,
+                "token_fp": effective_fp[:16],
+                "auth_epoch": self._auth_epoch,
                 "total_gb": total_gb,
                 "used_gb": used_gb,
                 "free_gb": free_gb,
                 "pending_auth": self.pending_auth,
             }
-            now = time.time()
-            cache_ts = now if drive_email else (now - 270.0)
-            self._status_cache = (cache_ts, res)
-            self._status_token_fp = post_token_fp
-            self._last_failed_status = None
+            if epoch == self._cache_epoch and token_ok:
+                now = time.time()
+                cache_ts = now if drive_email else (now - 270.0)
+                self._status_cache = (cache_ts, res)
+                self._status_token_fp = effective_fp
+                self._last_failed_status = None
             return res
         except Exception as exc:
-            if self._status_cache is not None and self._has_remote(remote):
+            if (
+                epoch == self._cache_epoch
+                and self._status_cache is not None
+                and self._status_cache[1].get("remote") == remote
+                and self._has_remote(remote)
+            ):
                 fallback = dict(self._status_cache[1])
                 fallback["installed"] = True
                 fallback["connected"] = True
                 fallback["warning"] = str(exc)
                 fallback["pending_auth"] = self.pending_auth
+                fallback["auth_epoch"] = self._auth_epoch
+                fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
                 return fallback
             err_res = {
                 "installed": True,
                 "connected": False,
                 "remote": remote,
+                "auth_epoch": self._auth_epoch,
+                "token_fp": self._read_remote_token_fingerprint(remote)[:16],
                 "pending_auth": self.pending_auth,
                 "error": str(exc),
             }
-            self._last_failed_status = (time.time(), err_res)
+            if epoch == self._cache_epoch:
+                self._last_failed_status = (time.time(), err_res)
             return err_res
 
-    async def start_auth(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
+    async def start_auth(
+        self,
+        cfg: AppConfig,
+        *,
+        timeout: float = 300.0,
+        can_commit_token: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, Any]:
         """Launches `rclone authorize drive` so the user clicks Allow once in browser (no copy-paste)."""
-        if self._auth_proc and self._auth_proc.returncode is None:
-            await kill_proc_tree_async(self._auth_proc, hub=self.hub)
-
-        cmd = [self._resolve_rclone(), "authorize", "drive"]
-        if cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip():
-            cmd.extend([cfg.rclone_client_id.strip(), cfg.rclone_client_secret.strip()])
-
-        self.hub.log("正在启动 Google Drive 直连授权（浏览器将自动打开）...", level="info")
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=self._build_env(cfg),
-            limit=SUBPROC_LIMIT,
-        )
-        self._auth_proc = proc
         url_event = asyncio.Event()
         holder: dict[str, Any] = {"url": None}
 
-        async def _reader() -> None:
-            collected: list[str] = []
-            try:
-                assert proc.stdout is not None
-                while True:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
-                    if not raw:
-                        break
-                    text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                    collected.append(text)
-                    m = RCLONE_AUTH_URL_RE.search(text)
-                    if m and not holder["url"]:
-                        holder["url"] = m.group(0)
-                        self.pending_auth = {
-                            "kind": "rclone",
-                            "url": holder["url"],
-                            "message": "请在弹出的浏览器页面选择对应的 Google 账号并点击“允许”（看到 Success! 即自动完成，无需复制授权码）。",
-                        }
-                        self.hub.emit_event("auth_prompt", self.pending_auth)
-                        url_event.set()
-                rc = await wait_proc_safe(proc, hub=self.hub)
-                full = "\n".join(collected)
-                is_current = self._auth_proc is proc
-                if rc == 0:
-                    m_tok = TOKEN_BLOCK_RE.search(full)
-                    if m_tok:
-                        self._write_remote_token(cfg, m_tok.group(1))
-                        self.hub.log("Google Drive 直连授权成功！现在无需开 GPU 即可直接读写云盘。", level="success")
-                        self.hub.emit_event("status_refresh", {})
-                    else:
-                        self.hub.log("授权结束但未解析到令牌，请重试。", level="error")
-                elif is_current:
-                    tail = " | ".join(ln.strip() for ln in collected[-3:] if ln.strip())
-                    self.hub.log(
-                        f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
-                        level="warn",
-                    )
-            except asyncio.TimeoutError:
-                self.hub.log(f"Google Drive 授权等待超时（{timeout:.0f}s），已终止授权进程。", level="warn")
-                await kill_proc_tree_async(proc, hub=self.hub)
-            except asyncio.CancelledError:
-                await kill_proc_tree_async(proc, hub=self.hub)
-                raise
-            except Exception as exc:
-                self.hub.log(f"Google Drive 授权监听异常：{exc}", level="error")
-                await kill_proc_tree_async(proc, hub=self.hub)
-            finally:
-                if self._auth_proc is proc:
-                    self._auth_proc = None
-                    self.pending_auth = None
-                    self.hub.emit_event("auth_prompt", None)
-                url_event.set()
+        async with self._auth_lock:
+            old_proc = self._auth_proc
+            old_task = self._auth_reader_task
+            if old_proc and old_proc.returncode is None:
+                await kill_proc_tree_async(old_proc, hub=self.hub)
+            if old_task is not None and not old_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(old_task), timeout=1.0)
+                except Exception:
+                    pass
 
-        self._auth_reader_task = asyncio.create_task(_reader())
+            cmd = [self._resolve_rclone(), "authorize", "drive"]
+            if cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip():
+                cmd.extend([cfg.rclone_client_id.strip(), cfg.rclone_client_secret.strip()])
+
+            self.hub.log("正在启动 Google Drive 直连授权（浏览器将自动打开）...", level="info")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._build_env(cfg),
+                limit=SUBPROC_LIMIT,
+            )
+            self._auth_proc = proc
+            self._live_procs.add(proc)
+
+            async def _reader() -> None:
+                collected: list[str] = []
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
+                        if not raw:
+                            break
+                        text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                        collected.append(text)
+                        m = RCLONE_AUTH_URL_RE.search(text)
+                        if m and not holder["url"]:
+                            holder["url"] = m.group(0)
+                            self.pending_auth = {
+                                "kind": "rclone",
+                                "url": holder["url"],
+                                "message": "请在弹出的浏览器页面选择对应的 Google 账号并点击“允许”（看到 Success! 即自动完成，无需复制授权码）。",
+                            }
+                            self.hub.emit_event("auth_prompt", self.pending_auth)
+                            url_event.set()
+                    rc = await wait_proc_safe(proc, hub=self.hub)
+                    full = "\n".join(collected)
+                    is_current = self._auth_proc is proc
+                    if rc == 0:
+                        m_tok = TOKEN_BLOCK_RE.search(full)
+                        if m_tok and is_current:
+                            allowed = (
+                                can_commit_token()
+                                if can_commit_token is not None
+                                else (self.hub.active_job_id is None)
+                            )
+                            if allowed:
+                                self._write_remote_token(cfg, m_tok.group(1))
+                                self.hub.log("Google Drive 直连授权成功！现在无需开 GPU 即可直接读写云盘。", level="success")
+                                self.hub.emit_event("status_refresh", {})
+                            else:
+                                self.hub.log(
+                                    "检测到当前仍有任务正在运行或挂载云盘，已拒绝写入新的 Google Drive 授权令牌以免账号混用。",
+                                    level="error",
+                                )
+                        elif not m_tok:
+                            self.hub.log("授权结束但未解析到令牌，请重试。", level="error")
+                    elif is_current:
+                        tail = " | ".join(ln.strip() for ln in collected[-3:] if ln.strip())
+                        self.hub.log(
+                            f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
+                            level="warn",
+                        )
+                except asyncio.TimeoutError:
+                    self.hub.log(f"Google Drive 授权等待超时（{timeout:.0f}s），已终止授权进程。", level="warn")
+                    await kill_proc_tree_async(proc, hub=self.hub)
+                except asyncio.CancelledError:
+                    await kill_proc_tree_async(proc, hub=self.hub)
+                    raise
+                except Exception as exc:
+                    self.hub.log(f"Google Drive 授权监听异常：{exc}", level="error")
+                    await kill_proc_tree_async(proc, hub=self.hub)
+                finally:
+                    self._live_procs.discard(proc)
+                    if self._auth_proc is proc:
+                        self._auth_proc = None
+                        self.pending_auth = None
+                        self.hub.emit_event("auth_prompt", None)
+                    url_event.set()
+
+            self._auth_reader_task = asyncio.create_task(_reader())
+
         try:
             await asyncio.wait_for(url_event.wait(), timeout=15.0)
         except asyncio.TimeoutError:
@@ -1185,9 +1363,24 @@ class DriveManager:
         if rc != 0:
             if _LSJSON_DIR_NOT_FOUND_RE.search(err or ""):
                 return []
-            raise RuntimeError(f"读取云盘目录失败 ({remote_subpath}): {err[-400:]}")
+            raise RuntimeError(f"读取云盘目录失败 ({remote_subpath}): {_summarize_rclone_error(err, 400)}")
         out = out.strip()
         return json.loads(out) if out else []
+
+    async def _gather_cancel_on_error(self, *coros: Any) -> list[Any]:
+        tasks = [asyncio.create_task(c) for c in coros]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            pending = [t for t in tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for t in tasks:
+                if t.done() and not t.cancelled():
+                    t.exception()
+            raise
 
     async def list_batches(self, cfg: AppConfig, *, manual: bool = False) -> dict[str, Any]:
         """Fast lightweight batch listing (dirs-only across music/De-reverb/output to avoid Drive rate limits)."""
@@ -1213,7 +1406,7 @@ class DriveManager:
         if manual:
             self.hub.log("正在刷新 Google Drive 云盘批次列表（music/、De-reverb/、推理后音频/）...", level="info")
         try:
-            m_dirs, d_dirs, o_dirs = await asyncio.gather(
+            m_dirs, d_dirs, o_dirs = await self._gather_cancel_on_error(
                 self._lsjson(cfg, f.music_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=m_tracker),
                 self._lsjson(cfg, f.dereverb_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=d_tracker),
                 self._lsjson(cfg, f.output_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=o_tracker),
@@ -1289,7 +1482,7 @@ class DriveManager:
                 return await coro
 
         try:
-            m_items, v_items, h_items, d_res, o_res = await asyncio.gather(
+            m_items, v_items, h_items, d_res, o_res = await self._gather_cancel_on_error(
                 _guarded(self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
                 _guarded(self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
                 _guarded(self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
@@ -1386,7 +1579,7 @@ class DriveManager:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
             if rc != 0:
-                raise RuntimeError(f"直传 Google Drive 失败 ({orig_name}): {err[-500:]}")
+                raise RuntimeError(f"直传 Google Drive 失败 ({orig_name}): {_summarize_rclone_error(err, 500)}")
             uploaded.append(orig_name)
             self.hub.log(f"[{idx}/{len(items)}] 上传完成: {orig_name}", level="success", job_id=job_id)
 
@@ -1476,6 +1669,7 @@ class DriveManager:
         by_filename: dict[str, list[dict[str, Any]]] = {}
         for f in cur["files"]:
             by_filename.setdefault(f["filename"], []).append(f)
+        has_dup_names = any(len(v) > 1 for v in by_filename.values())
 
         desired: dict[str, str] = {}
         for key, target_group in assignments.items():
@@ -1551,9 +1745,12 @@ class DriveManager:
                 cfg, ["moveto", src, dst, "--retries", "3"], timeout=120.0
             )
             if rc != 0:
-                raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {err[-300:]}")
+                raise RuntimeError(f"云盘移动失败 ({src} -> {dst}): {_summarize_rclone_error(err, 300)}")
 
         updated = await self.list_dry_vocals(cfg, batch_name)
+        updated_names = [x["filename"] for x in updated["files"]]
+        if has_dup_names or len(set(updated_names)) < len(updated_names):
+            self.invalidate_preview_cache(kind="dry", batch_name=batch_name)
         counts = {
             "male": sum(1 for x in updated["files"] if x["group"] == "male"),
             "female": sum(1 for x in updated["files"] if x["group"] == "female"),
@@ -1849,9 +2046,13 @@ class DriveManager:
             raise ValueError(f"不支持或非法的音频文件名：{filename!r}")
         return clean_batch, "/".join(parts), filename
 
+    def _preview_epochs_for(self, kind: str, clean_batch: str) -> tuple[int, int]:
+        return self._preview_epoch, self._preview_batch_epochs.get((kind, clean_batch), 0)
+
     def _preview_cache_path(self, kind: str, clean_batch: str, filename: str) -> Path:
         cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
-        cache_key = f"{kind}_{clean_batch}_{filename}"
+        g_ep, b_ep = self._preview_epochs_for(kind, clean_batch)
+        cache_key = f"{g_ep}_{b_ep}_{kind}_{clean_batch}_{filename}"
         sha_prefix = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).strip(" .") or "audio.wav"
         return cache_dir / f"{sha_prefix}_{safe_name}"
@@ -1878,7 +2079,11 @@ class DriveManager:
                         self._preview_cache_path(kind, clean_batch, leaf).unlink(missing_ok=True)
                     except Exception:
                         pass
+            key = (kind, clean_batch)
+            self._preview_batch_epochs[key] = self._preview_batch_epochs.get(key, 0) + 1
             return
+        self._preview_epoch += 1
+        self._preview_batch_epochs.clear()
         cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
         if cache_dir.exists():
             shutil.rmtree(cache_dir, ignore_errors=True)
@@ -1893,42 +2098,63 @@ class DriveManager:
     ) -> Path:
         """Downloads a remote dry vocal or finished output to local temp cache for Range-seekable preview."""
         clean_batch, clean_rel, filename = self._validate_preview_target(kind, batch_name, rel_path)
-        target_path = self._preview_cache_path(kind, clean_batch, filename)
-        self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
-        lock = self._preview_locks.setdefault(target_path, asyncio.Lock())
+        for attempt in range(2):
+            expected_epochs = self._preview_epochs_for(kind, clean_batch)
+            target_path = self._preview_cache_path(kind, clean_batch, filename)
+            lock = self._preview_locks.setdefault(target_path, asyncio.Lock())
 
-        async with lock:
-            if target_path.is_file() and target_path.stat().st_size > 0:
-                return target_path
+            async with lock:
+                if expected_epochs != self._preview_epochs_for(kind, clean_batch):
+                    if attempt == 0:
+                        continue
+                    raise RuntimeError("试听音频缓存已失效，请重新点击试听。")
+                if target_path.is_file() and target_path.stat().st_size > 0:
+                    self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
+                    return target_path
 
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            base_folder = (
-                cfg.folders.dereverb_dir.strip("/")
-                if kind == "dry"
-                else cfg.folders.output_dir.strip("/")
-            )
-            remote = cfg.rclone_remote or "gdrive"
-            remote_src = f"{remote}:{base_folder}/{clean_batch}/{clean_rel}"
-            tmp_part = target_path.with_name(f".part_{uuid.uuid4().hex}_{target_path.name}")
-            try:
-                rc, _, err = await self._run_rclone(
-                    cfg,
-                    ["copyto", "--retries", "2", "--", remote_src, str(tmp_part)],
-                    timeout=120.0,
-                    track_as_job=False,
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                base_folder = (
+                    cfg.folders.dereverb_dir.strip("/")
+                    if kind == "dry"
+                    else cfg.folders.output_dir.strip("/")
                 )
-                if rc != 0:
-                    raise RuntimeError(f"获取云盘试听音频失败 (exit={rc}): {err[-300:]}")
-                if not tmp_part.is_file() or tmp_part.stat().st_size <= 0:
-                    raise FileNotFoundError(f"云盘试听音频不存在或为空：{base_folder}/{clean_batch}/{clean_rel}")
-                os.replace(tmp_part, target_path)
-                return target_path
-            except BaseException:
+                remote = cfg.rclone_remote or "gdrive"
+                remote_src = f"{remote}:{base_folder}/{clean_batch}/{clean_rel}"
+                tmp_part = target_path.with_name(f".part_{uuid.uuid4().hex}_{target_path.name}")
+                retry_stale = False
                 try:
-                    tmp_part.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                raise
+                    rc, _, err = await self._run_rclone(
+                        cfg,
+                        ["copyto", "--retries", "2", "--", remote_src, str(tmp_part)],
+                        timeout=120.0,
+                        track_as_job=False,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"获取云盘试听音频失败 (exit={rc}): {_summarize_rclone_error(err, 300)}")
+                    if not tmp_part.is_file() or tmp_part.stat().st_size <= 0:
+                        raise FileNotFoundError(f"云盘试听音频不存在或为空：{base_folder}/{clean_batch}/{clean_rel}")
+                    if expected_epochs != self._preview_epochs_for(kind, clean_batch):
+                        try:
+                            tmp_part.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        if attempt == 0:
+                            retry_stale = True
+                        else:
+                            raise RuntimeError("试听音频下载期间云盘文件已更新，请重新点击试听。")
+                    else:
+                        os.replace(tmp_part, target_path)
+                        self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
+                        return target_path
+                except BaseException:
+                    try:
+                        tmp_part.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    raise
+            if retry_stale:
+                continue
+        raise RuntimeError("试听音频下载期间云盘文件已更新，请重新点击试听。")
 
     async def download_outputs(
         self,
@@ -1986,7 +2212,7 @@ class DriveManager:
         if self.hub.is_cancelled(job_id):
             raise asyncio.CancelledError()
         if rc != 0:
-            raise RuntimeError(f"从 Google Drive 下载失败: {err[-500:]}")
+            raise RuntimeError(f"从 Google Drive 下载失败: {_summarize_rclone_error(err, 500)}")
         remote_names = {f["filename"] for f in remote_files}
         downloaded = [name for name in remote_names if (dest_dir / name).is_file()]
         return {"ok": True, "local_dir": str(dest_dir), "file_count": len(downloaded)}

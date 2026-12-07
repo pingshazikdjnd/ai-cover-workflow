@@ -365,16 +365,19 @@ async def _idle_reaper_tick(now: Optional[float] = None) -> None:
             if _no_client_idle_since is None:
                 _no_client_idle_since = now_ts
             elif (now_ts - _no_client_idle_since) >= cfg.no_client_timeout_minutes * 60.0:
-                _no_client_idle_since = now_ts - max(0.0, cfg.no_client_timeout_minutes * 60.0 - 30.0)
-                _idle_warning_stage = 0
                 stopped = await _stop_idle_session_safely(
                     cfg,
                     "no_client_timeout",
                     f"检测到已连续 {cfg.no_client_timeout_minutes} 分钟无网页控制台连接且 GPU 闲置，正在自动释放 Colab GPU...",
                 )
+                after_ts = time.monotonic() if now is None else now_ts
                 if stopped:
-                    _last_activity_ts = time.monotonic()
+                    _last_activity_ts = after_ts
                     _no_client_idle_since = None
+                    _idle_warning_stage = 0
+                else:
+                    _no_client_idle_since = after_ts - max(0.0, cfg.no_client_timeout_minutes * 60.0 - 30.0)
+                    _idle_warning_stage = 2
                 return
         else:
             _no_client_idle_since = None
@@ -382,16 +385,19 @@ async def _idle_reaper_tick(now: Optional[float] = None) -> None:
     if cfg.idle_timeout_minutes > 0:
         remaining = cfg.idle_timeout_minutes * 60.0 - (now_ts - _last_activity_ts)
         if remaining <= 0:
-            _last_activity_ts = now_ts - max(0.0, cfg.idle_timeout_minutes * 60.0 - 30.0)
-            _idle_warning_stage = 0
             stopped = await _stop_idle_session_safely(
                 cfg,
                 "idle_timeout",
                 f"Colab GPU 已连续闲置满 {cfg.idle_timeout_minutes} 分钟无操作，正在自动释放以防止空转扣费...",
             )
+            after_ts = time.monotonic() if now is None else now_ts
             if stopped:
-                _last_activity_ts = time.monotonic()
+                _last_activity_ts = after_ts
                 _no_client_idle_since = None
+                _idle_warning_stage = 0
+            else:
+                _last_activity_ts = after_ts - max(0.0, cfg.idle_timeout_minutes * 60.0 - 30.0)
+                _idle_warning_stage = 2
             return
         if remaining <= 180.0:
             rem_sec = max(1, int(remaining))
@@ -642,6 +648,16 @@ def _ensure_not_busy() -> None:
             status_code=409,
             detail="正在释放 Colab GPU 会话，请稍候完成后再试。",
         )
+    if (
+        gdrive.pending_auth is not None
+        or getattr(gdrive, "_auth_starting", 0) > 0
+        or (gdrive._auth_proc is not None and gdrive._auth_proc.returncode is None)
+        or colab.pending_auth is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="当前正在等待 Google 授权，请先完成或取消授权后再启动任务。",
+        )
     if hub.active_job_id is not None:
         active = hub.jobs.get(hub.active_job_id)
         if active and active.status == "running":
@@ -759,6 +775,11 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     )
     if drive_settings_changed:
         gdrive.invalidate_cache()
+        if (
+            old_cfg.rclone_remote != saved.rclone_remote
+            or old_cfg.folders != saved.folders
+        ) and hasattr(gdrive, "bump_workspace_epoch"):
+            gdrive.bump_workspace_epoch()
     if old_cfg.session_name != saved.session_name or old_cfg.folders.drive_root != saved.folders.drive_root:
         colab.drive_mounted = False
     if (
@@ -829,6 +850,11 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
             and not drive_info.get("checking")
             and not status.get("error")
             and not drive_info.get("error")
+            and (
+                not drive_info.get("connected")
+                or not status.get("logged_in")
+                or (drive_email and colab_email)
+            )
         ):
             _last_mismatch_log_pair = None
 
@@ -874,11 +900,22 @@ async def drive_auth() -> dict[str, Any]:
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再授权或切换云盘账号。",
             )
+        gdrive._auth_starting = getattr(gdrive, "_auth_starting", 0) + 1
     cfg = load_config()
     try:
+        can_commit = lambda: not (
+            _cancel_in_progress
+            or _session_stop_in_progress
+            or hub.active_job_id is not None
+            or colab._mount_in_progress
+        )
+        if _supports_kwarg(gdrive.start_auth, "can_commit_token"):
+            return await gdrive.start_auth(cfg, can_commit_token=can_commit)
         return await gdrive.start_auth(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        gdrive._auth_starting = max(0, getattr(gdrive, "_auth_starting", 1) - 1)
 
 
 @app.post("/api/auth/login")
@@ -973,6 +1010,8 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
         touch_activity()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     finally:
@@ -1598,7 +1637,14 @@ async def _verify_remote_and_auto_stop(
 
     if not hub.is_cancelled(job_id):
         hub.log(stop_log_msg, job_id=job_id)
-        await colab.stop_session(cfg)
+        try:
+            await colab.stop_session(cfg)
+        except Exception as exc:
+            hub.log(
+                f"任务已完成并确认落盘，但自动释放 Colab GPU 失败，请手动释放或等待空闲守护重试：{exc}",
+                level="warn",
+                job_id=job_id,
+            )
 
 
 @app.post("/api/uvr/run")
@@ -1614,27 +1660,30 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_uvr if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-            res = await colab.exec_json_script(
-                cfg,
-                COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
-                {
-                    "folders": cfg.folders.model_dump(),
-                    "uvr": cfg.uvr.model_dump(),
-                    "batch_name": clean_batch,
-                    "overwrite": req.overwrite,
-                    "stages": req.stages,
-                },
-                job_id=job_id,
-                stream_logs=True,
-            )
-            written_files = res.get("written_files") or []
-            if written_files or req.overwrite:
-                gdrive.invalidate_preview_cache(
-                    kind="dry",
-                    batch_name=clean_batch,
-                    filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+            written_files: list[dict[str, Any]] = []
+            try:
+                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+                res = await colab.exec_json_script(
+                    cfg,
+                    COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
+                    {
+                        "folders": cfg.folders.model_dump(),
+                        "uvr": cfg.uvr.model_dump(),
+                        "batch_name": clean_batch,
+                        "overwrite": req.overwrite,
+                        "stages": req.stages,
+                    },
+                    job_id=job_id,
+                    stream_logs=True,
                 )
+                written_files = res.get("written_files") or []
+            finally:
+                if written_files or req.overwrite:
+                    gdrive.invalidate_preview_cache(
+                        kind="dry",
+                        batch_name=clean_batch,
+                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+                    )
             await _verify_remote_and_auto_stop(
                 cfg,
                 "",
@@ -1788,27 +1837,30 @@ async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_applio if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-            res = await colab.exec_json_script(
-                cfg,
-                COLAB_SCRIPTS_DIR / "run_applio_batch.py",
-                {
-                    "folders": cfg.folders.model_dump(),
-                    "batch_name": clean_batch,
-                    "groups": [g.model_dump() for g in enabled_groups],
-                    "overwrite": req.overwrite,
-                    "append_model_name": req.append_model_name,
-                },
-                job_id=job_id,
-                stream_logs=True,
-            )
-            written_files = res.get("written_files") or []
-            if written_files or req.overwrite:
-                gdrive.invalidate_preview_cache(
-                    kind="output",
-                    batch_name=clean_batch,
-                    filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+            written_files: list[dict[str, Any]] = []
+            try:
+                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+                res = await colab.exec_json_script(
+                    cfg,
+                    COLAB_SCRIPTS_DIR / "run_applio_batch.py",
+                    {
+                        "folders": cfg.folders.model_dump(),
+                        "batch_name": clean_batch,
+                        "groups": [g.model_dump() for g in enabled_groups],
+                        "overwrite": req.overwrite,
+                        "append_model_name": req.append_model_name,
+                    },
+                    job_id=job_id,
+                    stream_logs=True,
                 )
+                written_files = res.get("written_files") or []
+            finally:
+                if written_files or req.overwrite:
+                    gdrive.invalidate_preview_cache(
+                        kind="output",
+                        batch_name=clean_batch,
+                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
+                    )
             remote_dir = f"{cfg.folders.output_dir.strip('/')}/{clean_batch}"
             await _verify_remote_and_auto_stop(
                 cfg,

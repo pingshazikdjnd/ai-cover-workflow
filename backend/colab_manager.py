@@ -154,8 +154,9 @@ class ColabManager:
             pass
 
     def acknowledge_orphan(self) -> None:
+        if self.orphan_detected or self.gpu_active:
+            self.started_in_this_run = True
         self.orphan_detected = False
-        self.started_in_this_run = True
 
     def kill_active_procs_sync(self) -> bool:
         """Synchronously kills any active/auth Colab subprocesses by PID."""
@@ -814,6 +815,8 @@ class ColabManager:
 
     async def logout(self, cfg: AppConfig) -> str:
         self.drive_mounted = False
+        self.started_in_this_run = False
+        self.orphan_detected = False
         self.invalidate_status_cache()
         self._set_pending_auth(None)
         rc, out = await self._run_simple(cfg, ["logout"], timeout=20.0, stream_logs=True)

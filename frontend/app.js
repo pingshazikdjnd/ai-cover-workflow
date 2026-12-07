@@ -28,6 +28,9 @@ const state = {
   outputs: [],
   autoLoadedOnce: false,
   lastDriveEmail: "",
+  lastDriveTokenFp: "",
+  lastDriveAuthEpoch: null,
+  pendingWorkspaceReload: false,
   sseConnectedOnce: false,
   syncedSucceededJobs: new Set(),
   pendingApplioAutoStopSave: null,
@@ -852,14 +855,31 @@ function renderStatus(status, activeJob, recentJobs = null) {
   const driveOk = driveInstalled && !!status?.gdrive?.connected;
   const driveEmail = (status?.gdrive?.email || "").trim();
   const prevDriveEmail = (state.lastDriveEmail || "").trim();
-  const accountSwitched = Boolean(
-    driveOk
-    && driveEmail
-    && prevDriveEmail
-    && prevDriveEmail.toLowerCase() !== driveEmail.toLowerCase()
+  const driveTokenFp = (status?.gdrive?.token_fp || "").trim();
+  const rawAuthEpoch = status?.gdrive?.auth_epoch;
+  const driveAuthEpoch = rawAuthEpoch !== undefined && rawAuthEpoch !== null ? rawAuthEpoch : null;
+  const prevDriveTokenFp = (state.lastDriveTokenFp || "").trim();
+  const prevDriveAuthEpoch = state.lastDriveAuthEpoch;
+  const emailChanged = Boolean(
+    driveEmail && prevDriveEmail && prevDriveEmail.toLowerCase() !== driveEmail.toLowerCase()
   );
-  if (driveOk && driveEmail) {
-    state.lastDriveEmail = driveEmail;
+  const tokenFpChanged = Boolean(
+    driveTokenFp && prevDriveTokenFp && prevDriveTokenFp !== driveTokenFp
+  );
+  const authEpochChanged = (
+    prevDriveAuthEpoch !== null && driveAuthEpoch !== null && prevDriveAuthEpoch !== driveAuthEpoch
+  );
+  const workspaceSwitched = driveOk && (tokenFpChanged || authEpochChanged || emailChanged);
+  if (driveOk) {
+    if (workspaceSwitched) {
+      state.lastDriveEmail = driveEmail;
+      state.lastDriveTokenFp = driveTokenFp;
+      state.lastDriveAuthEpoch = driveAuthEpoch;
+    } else {
+      if (driveEmail) state.lastDriveEmail = driveEmail;
+      if (driveTokenFp) state.lastDriveTokenFp = driveTokenFp;
+      if (driveAuthEpoch !== null) state.lastDriveAuthEpoch = driveAuthEpoch;
+    }
   }
   const colabEmail = (status?.email || "").trim();
   const mismatch = Boolean(
@@ -944,8 +964,8 @@ function renderStatus(status, activeJob, recentJobs = null) {
   $("activeJobStatus").textContent = headerTxt;
   $("btnCancelJob").classList.toggle("hidden", !running);
 
-  const driveReady = driveOk && !running;
-  const computeReady = driveOk && !!status?.logged_in && !running;
+  const driveReady = driveOk && !running && !status?.pending_auth;
+  const computeReady = driveOk && !!status?.logged_in && !running && !status?.pending_auth;
   const curBatchObj = getBatchObj();
   const isKnownEmptyBatch = !!(
     curBatchObj
@@ -955,7 +975,7 @@ function renderStatus(status, activeJob, recentJobs = null) {
     && (curBatchObj.deharmony_count || 0) === 0
     && (curBatchObj.dereverb_total || 0) === 0
   );
-  $("btnStartSession").disabled = running || !status?.logged_in;
+  $("btnStartSession").disabled = running || !status?.logged_in || !!status?.pending_auth;
   $("btnStopSession").disabled = running || !colabInstalled || !status?.session_active;
   $("btnUploadSongs").disabled = !driveReady;
   $("btnUploadModel").disabled = !driveReady;
@@ -969,7 +989,12 @@ function renderStatus(status, activeJob, recentJobs = null) {
   updateGuideAndFocus();
 
   let triggeredAutoLoad = false;
-  if (accountSwitched) {
+  if (workspaceSwitched && running) {
+    state.pendingWorkspaceReload = true;
+  }
+  const shouldWorkspaceReload = driveOk && !running && (workspaceSwitched || state.pendingWorkspaceReload);
+  if (shouldWorkspaceReload) {
+    state.pendingWorkspaceReload = false;
     state.preview.dry.cacheVer += 1;
     state.preview.output.cacheVer += 1;
     stopPreview("dry");
@@ -990,8 +1015,8 @@ function renderStatus(status, activeJob, recentJobs = null) {
     triggeredAutoLoad = true;
     if (state.config) state.config.last_batch = "";
     renderBatches();
-    renderDryVocals();
-    renderOutputs();
+    renderDryVocals(true);
+    renderOutputs(true);
     renderApplioModels();
     refreshBatches(true);
     loadApplioModels(true, true);
@@ -1228,18 +1253,18 @@ function updateGenderCountsUI() {
   syncUnsavedGroupingUI();
 }
 
-function renderDryVocals() {
+function renderDryVocals(skipStatusSync = false) {
   const list = $("dryVocalList");
   if (state.loadingBatchDetail) {
     list.innerHTML = `<div class="empty-box">正在从 Google Drive 读取干音列表...</div>`;
     updateGenderCountsUI();
-    renderStatus(state.status, state.activeJob);
+    if (!skipStatusSync) renderStatus(state.status, state.activeJob);
     return;
   }
   if (!state.dryVocals.length) {
     list.innerHTML = `<div class="empty-box">${state.activeBatch ? `批次「${escapeHtml(state.activeBatch)}」还没有去混响干音，请先点第 2 步【开始三段分离】。` : "请先在第 1 步选中批次。"}</div>`;
     updateGenderCountsUI();
-    renderStatus(state.status, state.activeJob);
+    if (!skipStatusSync) renderStatus(state.status, state.activeJob);
     return;
   }
   list.innerHTML = "";
@@ -1283,7 +1308,7 @@ function renderDryVocals() {
   }
   syncPreviewButtonsUI("dry");
   updateGenderCountsUI();
-  renderStatus(state.status, state.activeJob);
+  if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
 
 async function loadDryVocals(silent = false) {
@@ -1328,13 +1353,21 @@ async function saveGenderGrouping() {
       const previewSlot = state.preview.dry;
       if (previewSlot.key && previewSlot.batch === reqBatch) {
         const oldLeaf = (previewSlot.relPath || previewSlot.key).split("/").pop();
-        const matched = state.dryVocals.find((f) => f.filename === oldLeaf || dryKey(f) === previewSlot.key);
+        let matched = state.dryVocals.find((f) => dryKey(f) === previewSlot.key);
+        if (!matched && oldLeaf) {
+          const leafMatches = state.dryVocals.filter((f) => f.filename === oldLeaf);
+          if (leafMatches.length === 1) {
+            matched = leafMatches[0];
+          }
+        }
         if (matched) {
           previewSlot.key = dryKey(matched);
           previewSlot.relPath = matched.rel_path || matched.filename;
+        } else {
+          stopPreview("dry");
         }
       }
-      renderDryVocals();
+      renderDryVocals(true);
       syncPreviewButtonsUI("dry");
     }
     renderBatches();
@@ -1386,7 +1419,7 @@ function updateHfImportBtnState() {
   const count = state.hfSelectedFiles.size;
   if (hint) hint.classList.toggle("hidden", loggedIn);
   btn.textContent = count > 0 ? `Colab 直拉到云盘 (${count})` : "Colab 直拉到云盘";
-  btn.disabled = running || !loggedIn || count === 0;
+  btn.disabled = running || !loggedIn || !!state.status?.pending_auth || count === 0;
 }
 
 function syncHfDropdownsFromSelection() {
@@ -1819,16 +1852,16 @@ async function runApplio() {
   }
 }
 
-function renderOutputs() {
+function renderOutputs(skipStatusSync = false) {
   const list = $("outputList");
   if (state.loadingBatchDetail) {
     list.innerHTML = `<div class="muted">正在从 Google Drive 读取成品列表...</div>`;
-    renderStatus(state.status, state.activeJob);
+    if (!skipStatusSync) renderStatus(state.status, state.activeJob);
     return;
   }
   if (!state.outputs.length) {
     list.innerHTML = `<div class="muted">暂无成品（完成后可直接去云盘 <code>推理后音频/${escapeHtml(state.activeBatch || "-")}</code> 下载，也可点右上角高速直下到本地）。</div>`;
-    renderStatus(state.status, state.activeJob);
+    if (!skipStatusSync) renderStatus(state.status, state.activeJob);
     return;
   }
   list.innerHTML = "";
@@ -1863,7 +1896,7 @@ function renderOutputs() {
     list.appendChild(div);
   }
   syncPreviewButtonsUI("output");
-  renderStatus(state.status, state.activeJob);
+  if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
 
 async function loadOutputs(silent = false) {
@@ -2012,9 +2045,13 @@ function connectSSE() {
       } else if (msg.type === "progress") {
         updateJobProgress(msg.payload?.percent ?? null, msg.payload?.detail || "");
       } else if (msg.type === "auth_prompt") {
-        if (state.status) state.status.pending_auth = msg.payload;
-        renderAuthBanner(msg.payload);
-        updateGuideAndFocus();
+        if (state.status) {
+          state.status.pending_auth = msg.payload;
+          renderStatus(state.status, state.activeJob);
+        } else {
+          renderAuthBanner(msg.payload);
+          updateGuideAndFocus();
+        }
       } else if (msg.type === "status_refresh") {
         refreshStatus();
       } else if (msg.type === "gpu_idle_warning") {
