@@ -27,14 +27,15 @@ const state = {
   autoOpenedEmptyUpload: false,
   outputs: [],
   autoLoadedOnce: false,
+  lastDriveEmail: "",
   sseConnectedOnce: false,
   syncedSucceededJobs: new Set(),
   pendingApplioAutoStopSave: null,
   gpuIdleRemaining: null,
   lastKeepaliveSentAt: 0,
   preview: {
-    dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null },
-    output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null },
+    dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
+    output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
   },
 };
 
@@ -762,7 +763,8 @@ async function togglePreviewAudio(kind, key, relPath, title) {
   }
   syncPreviewButtonsUI(kind);
 
-  const url = `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(state.activeBatch)}&rel_path=${encodeURIComponent(relPath)}`;
+  const ver = slot.cacheVer || 0;
+  const url = `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(state.activeBatch)}&rel_path=${encodeURIComponent(relPath)}&v=${ver}`;
   try {
     const probe = await fetch(url, {
       headers: { Range: "bytes=0-0" },
@@ -808,6 +810,13 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
     }
   }
   if (st?.gdrive?.connected) {
+    if (job.kind === "uvr") {
+      state.preview.dry.cacheVer += 1;
+      stopPreview("dry");
+    } else if (job.kind === "applio") {
+      state.preview.output.cacheVer += 1;
+      stopPreview("output");
+    }
     if (job.kind === "upload" && job.result?.batch_name) {
       state.activeBatch = job.result.batch_name;
     }
@@ -842,6 +851,16 @@ function renderStatus(status, activeJob, recentJobs = null) {
   const driveChecking = driveInstalled && !!status?.gdrive?.checking;
   const driveOk = driveInstalled && !!status?.gdrive?.connected;
   const driveEmail = (status?.gdrive?.email || "").trim();
+  const prevDriveEmail = (state.lastDriveEmail || "").trim();
+  const accountSwitched = Boolean(
+    driveOk
+    && driveEmail
+    && prevDriveEmail
+    && prevDriveEmail.toLowerCase() !== driveEmail.toLowerCase()
+  );
+  if (driveOk && driveEmail) {
+    state.lastDriveEmail = driveEmail;
+  }
   const colabEmail = (status?.email || "").trim();
   const mismatch = Boolean(
     status?.account_mismatch
@@ -950,7 +969,33 @@ function renderStatus(status, activeJob, recentJobs = null) {
   updateGuideAndFocus();
 
   let triggeredAutoLoad = false;
-  if (driveOk && !state.autoLoadedOnce && !running) {
+  if (accountSwitched) {
+    state.preview.dry.cacheVer += 1;
+    state.preview.output.cacheVer += 1;
+    stopPreview("dry");
+    stopPreview("output");
+    state.batches = [];
+    state.activeBatch = "";
+    state.selectSeq += 1;
+    state.prevGroupCounts = { female: null, male: null };
+    state.dryVocals = [];
+    state.genderAssignments = {};
+    state.hasUnsavedGrouping = false;
+    state.outputs = [];
+    state.applioModels = [];
+    state.modelsLoadedOnce = false;
+    state.autoOpenedEmptyImport = false;
+    state.autoOpenedEmptyUpload = false;
+    state.autoLoadedOnce = true;
+    triggeredAutoLoad = true;
+    if (state.config) state.config.last_batch = "";
+    renderBatches();
+    renderDryVocals();
+    renderOutputs();
+    renderApplioModels();
+    refreshBatches(true);
+    loadApplioModels(true, true);
+  } else if (driveOk && !state.autoLoadedOnce && !running) {
     state.autoLoadedOnce = true;
     triggeredAutoLoad = true;
     autoLoadWorkspaceData();
@@ -1280,7 +1325,17 @@ async function saveGenderGrouping() {
       state.dryVocals = data.files || [];
       state.genderAssignments = {};
       for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
+      const previewSlot = state.preview.dry;
+      if (previewSlot.key && previewSlot.batch === reqBatch) {
+        const oldLeaf = (previewSlot.relPath || previewSlot.key).split("/").pop();
+        const matched = state.dryVocals.find((f) => f.filename === oldLeaf || dryKey(f) === previewSlot.key);
+        if (matched) {
+          previewSlot.key = dryKey(matched);
+          previewSlot.relPath = matched.rel_path || matched.filename;
+        }
+      }
       renderDryVocals();
+      syncPreviewButtonsUI("dry");
     }
     renderBatches();
     updateGuideAndFocus();
@@ -2049,8 +2104,6 @@ function bindEvents() {
       return installRcloneTool();
     }
     try {
-      state.autoLoadedOnce = false;
-      state.modelsLoadedOnce = false;
       const res = await api("/api/drive/auth", { method: "POST" });
       if (res.pending_auth) renderAuthBanner(res.pending_auth);
       toast("已启动 Google Drive 授权，请在浏览器点“允许”");

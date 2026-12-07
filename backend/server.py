@@ -329,6 +329,9 @@ async def _stop_idle_session_safely(cfg: AppConfig, reason: str, warn_msg: str) 
     try:
         hub.log(warn_msg, level="warn")
         await colab.stop_session(cfg)
+        if colab.gpu_active:
+            hub.log("释放 Colab GPU 请求返回但会话仍处于活跃状态，稍后将继续重试停机。", level="warn")
+            return False
         hub.emit_event("gpu_idle_stopped", {"reason": reason})
         return True
     except Exception as exc:
@@ -821,7 +824,13 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
                 level="warn",
             )
     else:
-        _last_mismatch_log_pair = None
+        if (
+            not status.get("checking")
+            and not drive_info.get("checking")
+            and not status.get("error")
+            and not drive_info.get("error")
+        ):
+            _last_mismatch_log_pair = None
 
     active_job = hub.last_job_summary()
     return {
@@ -859,6 +868,12 @@ async def install_colab_tool() -> dict[str, Any]:
 
 @app.post("/api/drive/auth")
 async def drive_auth() -> dict[str, Any]:
+    async with _job_lock:
+        if _cancel_in_progress or _session_stop_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
+            raise HTTPException(
+                status_code=409,
+                detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再授权或切换云盘账号。",
+            )
     cfg = load_config()
     try:
         return await gdrive.start_auth(cfg)
@@ -958,6 +973,8 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
         touch_activity()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     finally:
         async with _job_lock:
             _session_stop_in_progress = False
@@ -967,7 +984,7 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
 @app.post("/api/session/keepalive")
 async def session_keepalive() -> dict[str, Any]:
     touch_activity()
-    colab.orphan_detected = False
+    colab.acknowledge_orphan()
     return {"ok": True}
 
 
@@ -1819,21 +1836,55 @@ async def list_outputs(batch_name: str) -> dict[str, Any]:
 
 @app.get("/api/drive/preview-audio")
 async def preview_audio(
+    request: Request,
     kind: Literal["dry", "output"],
     batch_name: str,
     rel_path: str,
 ) -> FileResponse:
     touch_activity()
     cfg = load_config()
+    fetch_task = asyncio.create_task(gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path))
+    disconnected = False
+
+    async def _watch_disconnect() -> None:
+        nonlocal disconnected
+        while not fetch_task.done():
+            try:
+                if await request.is_disconnected():
+                    disconnected = True
+                    if not fetch_task.done():
+                        fetch_task.cancel()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(_watch_disconnect())
     try:
-        local_path = await gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path)
-        return FileResponse(local_path)
+        local_path = await fetch_task
+        if disconnected or await request.is_disconnected():
+            disconnected = True
+            raise asyncio.CancelledError()
+        return FileResponse(local_path, headers={"Cache-Control": "no-store"})
+    except asyncio.CancelledError:
+        if not fetch_task.done():
+            fetch_task.cancel()
+        await _wait_task_handle_release(fetch_task, 5.0)
+        if disconnected:
+            raise HTTPException(status_code=499, detail="试听请求已取消")
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
 
 @app.post("/api/local/pick-folder")

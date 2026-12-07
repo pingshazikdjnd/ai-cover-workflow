@@ -5,10 +5,13 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -62,6 +65,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(srv_mod, "_last_activity_ts", time.monotonic())
     monkeypatch.setattr(srv_mod, "_no_client_idle_since", None)
     monkeypatch.setattr(srv_mod, "_idle_warning_stage", 0)
+    monkeypatch.setattr(srv_mod, "_last_mismatch_log_pair", None)
 
     yield {
         "tmp_path": tmp_path,
@@ -731,3 +735,528 @@ def test_drive_manager_get_status_reads_email_from_userinfo(isolated_env, monkey
     assert st["connected"] is True
     assert st["email"] == "my.drive@gmail.com"
     assert st["free_gb"] == 13.0
+
+
+def test_concurrent_lsjson_interleaved_debug_and_error_isolation(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+    cfg = cfg_mod.load_config()
+
+    tracker_ids: list[int] = []
+
+    async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        tracker = kwargs.get("stream_tracker")
+        assert tracker is not None
+        assert "-vv" in extra_args
+        assert tracker.ignore_dir_not_found is True
+        tracker_ids.append(id(tracker))
+        target = extra_args[1]
+        if target.endswith(cfg.folders.music_dir):
+            tracker.handle_line(
+                "2026/12/07 16:00:00 DEBUG : pacer: low level retry 1/10 (error googleapi: Error 403: Quota exceeded"
+            )
+            tracker.handle_line("Details:")
+            await asyncio.sleep(0)
+            tracker.handle_line("[")
+            tracker.handle_line('  {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "rateLimitExceeded"}')
+            await asyncio.sleep(0)
+            tracker.handle_line("]")
+            tracker.handle_line(", rateLimitExceeded)")
+            return 0, json.dumps([{"Name": "batchA", "IsDir": True}]), ""
+        if target.endswith(cfg.folders.dereverb_dir):
+            await asyncio.sleep(0)
+            tracker.handle_line(
+                "2026/12/07 16:00:00 DEBUG : pacer: low level retry 2/10 (error googleapi: Error 403: rateLimitExceeded)"
+            )
+            tracker.handle_line("Details:")
+            tracker.handle_line('{"leak": "must_never_appear"}')
+            await asyncio.sleep(0)
+            tracker.handle_line("2026/12/07 16:00:01 ERROR : dereverb: critical access denied")
+            return 0, "[]", ""
+        await asyncio.sleep(0)
+        tracker.handle_line(
+            "2026/12/07 16:00:00 DEBUG : pacer: low level retry 3/10 (error googleapi: Error 429: Too Many Requests)"
+        )
+        tracker.handle_line("2026/12/07 16:00:02 ERROR : output: permission failed")
+        return 0, "[]", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    res = asyncio.run(gdrive.list_batches(cfg, manual=True))
+    assert res["ok"] is True
+    assert len(set(tracker_ids)) == 3
+
+    logs = hub.recent_logs(100)
+    msgs = [e["message"] for e in logs]
+    assert not any(
+        tok in m
+        for m in msgs
+        for tok in ("DEBUG :", "Details:", "type.googleapis.com", "must_never_appear", ", rateLimitExceeded)")
+    )
+    assert any(e["level"] == "error" and "critical access denied" in e["message"] for e in logs)
+    assert any(e["level"] == "error" and "permission failed" in e["message"] for e in logs)
+    assert sum(1 for m in msgs if "触发接口限流" in m) == 1
+
+
+def test_lsjson_directory_not_found_suppression_and_config_not_found_error(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+    cfg = cfg_mod.load_config()
+
+    async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        tracker = kwargs.get("stream_tracker")
+        target = extra_args[1]
+        if target.startswith(f"gdrive:{cfg.folders.music_dir}/"):
+            return 0, json.dumps([{"Name": "song1.flac", "Size": 102400, "IsDir": False}]), ""
+        err_lines = [
+            "2026/12/07 16:01:00 ERROR : : error listing: directory not found",
+            "2026/12/07 16:01:00 NOTICE: Failed to lsjson: directory not found",
+        ]
+        if tracker is not None:
+            for ln in err_lines:
+                tracker.handle_line(ln)
+        return 1, "", "\n".join(err_lines)
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    detail = asyncio.run(gdrive.get_batch_detail(cfg, "fresh_batch", manual=True))
+    assert detail["ok"] is True
+    assert detail["batch"]["music_count"] == 1
+    assert detail["batch"]["vocal_count"] == 0
+    assert detail["dry_vocals"] == []
+
+    logs = hub.recent_logs(100)
+    assert not any(e["level"] == "error" for e in logs)
+    assert not any("directory not found" in e["message"].lower() for e in logs)
+
+    # Non-directory "not found" errors (such as missing rclone.conf) must raise RuntimeError
+    async def missing_conf_rclone(_cfg, _extra_args, **_kwargs):
+        return (
+            1,
+            "",
+            '2026/12/07 16:01:10 NOTICE: Config file "/missing/rclone.conf" not found - using defaults\n'
+            '2026/12/07 16:01:10 Failed to lsjson: config file "rclone.conf" not found',
+        )
+
+    monkeypatch.setattr(gdrive, "_run_rclone", missing_conf_rclone)
+    with pytest.raises(RuntimeError, match="读取云盘目录失败"):
+        asyncio.run(gdrive._lsjson(cfg, "music/fresh_batch"))
+
+
+def test_write_remote_token_clears_all_caches_and_drive_auth_blocks_busy_409(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    colab: ColabManager = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    tmp_up: Path = isolated_env["tmp_up"]
+
+    monkeypatch.setattr(dm_mod, "RCLONE_CONF", tmp_path / "rclone.conf")
+    cfg = cfg_mod.load_config()
+
+    gdrive._models_cache = (time.time(), {"ok": True, "models": [{"name": "old-model"}]})
+    gdrive._status_cache = (time.time(), {"connected": True, "email": "old@gmail.com", "remote": "gdrive"})
+    cache_file = tmp_up / "preview_cache" / "old_preview.wav"
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_bytes(b"RIFF1234")
+    gdrive._preview_cache_index[("dry", "b1")] = {cache_file}
+
+    gdrive._write_remote_token(
+        cfg,
+        json.dumps({"access_token": "new-tok", "refresh_token": "new-rt", "token_type": "Bearer"}),
+    )
+    assert gdrive._models_cache is None
+    assert gdrive._status_cache is None
+    assert not cache_file.exists()
+    assert gdrive._preview_cache_index == {}
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        job = hub.create_job("upload", "uploading")
+        assert client.post("/api/drive/auth", headers=HDRS).status_code == 409
+        hub.finish_job(job.id, status="succeeded")
+
+        colab._mount_in_progress = True
+        assert client.post("/api/drive/auth", headers=HDRS).status_code == 409
+        colab._mount_in_progress = False
+
+        srv_mod._cancel_in_progress = True
+        assert client.post("/api/drive/auth", headers=HDRS).status_code == 409
+        srv_mod._cancel_in_progress = False
+
+        srv_mod._session_stop_in_progress = True
+        assert client.post("/api/drive/auth", headers=HDRS).status_code == 409
+        srv_mod._session_stop_in_progress = False
+
+
+def test_fetch_email_retry_preserved_fallback_short_ttl_and_checking_mismatch_dedup(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    colab: ColabManager = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+    tmp_path: Path = isolated_env["tmp_path"]
+
+    monkeypatch.setattr(dm_mod, "RCLONE_CONF", tmp_path / "rclone.conf")
+    cfg = cfg_mod.load_config()
+    gdrive._write_remote_token(
+        cfg,
+        json.dumps({"access_token": "tok-1", "refresh_token": "rt-same", "token_type": "Bearer"}),
+    )
+
+    monkeypatch.setattr(gdrive, "is_installed", lambda: True)
+
+    async def fake_about(_cfg, extra_args, **_kw):
+        assert extra_args[:2] == ["about", "gdrive:"]
+        return 0, json.dumps({"total": 10 * 1024**3, "used": 1024**3, "free": 9 * 1024**3}), ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_about)
+
+    class _JsonResp:
+        def __init__(self, email: str) -> None:
+            self._email = email
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"user": {"emailAddress": self._email}}).encode("utf-8")
+
+    # 1. First attempt 403 -> retry succeeds
+    attempts = 0
+
+    class _RetryThenOkOpener:
+        def open(self, _req, timeout=8.0):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError("https://www.googleapis.com/drive/v3/about", 403, "Forbidden", None, None)
+            return _JsonResp("retry.ok@gmail.com")
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: _RetryThenOkOpener())
+    st1 = asyncio.run(gdrive.get_status(cfg, force=True, fast=False))
+    assert attempts == 2
+    assert st1["email"] == "retry.ok@gmail.com"
+
+    # 2. All 3 attempts fail -> same remote & token fingerprint retains cached email
+    class _Always403Opener:
+        def open(self, _req, timeout=8.0):
+            raise urllib.error.HTTPError("https://www.googleapis.com/drive/v3/about", 403, "Forbidden", None, None)
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: _Always403Opener())
+    st2 = asyncio.run(gdrive.get_status(cfg, force=True, fast=False))
+    assert st2["email"] == "retry.ok@gmail.com"
+
+    # 3. Without prior cached email (new token) -> shortens _status_cache TTL (expires within ~30s instead of 300s)
+    gdrive._write_remote_token(
+        cfg,
+        json.dumps({"access_token": "tok-2", "refresh_token": "rt-other", "token_type": "Bearer"}),
+    )
+    st3 = asyncio.run(gdrive.get_status(cfg, force=True, fast=False))
+    assert st3["email"] is None
+    assert gdrive._status_cache is not None
+    assert 260.0 <= (time.time() - gdrive._status_cache[0]) <= 280.0
+
+    # Advancing 31s expires the short cache and fetches newly available email
+    class _OkOpener:
+        def open(self, _req, timeout=8.0):
+            return _JsonResp("recovered@gmail.com")
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: _OkOpener())
+    gdrive._status_cache = (gdrive._status_cache[0] - 31.0, gdrive._status_cache[1])
+    st4 = asyncio.run(gdrive.get_status(cfg, force=False, fast=False))
+    assert st4["email"] == "recovered@gmail.com"
+
+    # 4. Transient checking=True on /api/status must NOT clear _last_mismatch_log_pair
+    colab_holder = {"checking": False, "logged_in": True, "email": "colab_other@gmail.com"}
+
+    async def fake_colab_status(_cfg, **_kw):
+        return {"installed": True, "session_active": False, "drive_mounted": False, **colab_holder}
+
+    async def fake_drive_status(_cfg, **_kw):
+        return {"installed": True, "connected": True, "remote": "gdrive", "email": "drive_one@gmail.com"}
+
+    monkeypatch.setattr(colab, "get_account_status", fake_colab_status)
+    monkeypatch.setattr(gdrive, "get_status", fake_drive_status)
+    srv_mod._last_mismatch_log_pair = None
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        assert client.get("/api/status").json()["status"]["account_mismatch"] is True
+        saved_pair = srv_mod._last_mismatch_log_pair
+        assert saved_pair is not None
+
+        colab_holder.update({"checking": True, "logged_in": False, "email": None})
+        r_chk = client.get("/api/status").json()["status"]
+        assert r_chk["checking"] is True
+        assert r_chk["account_mismatch"] is False
+        assert srv_mod._last_mismatch_log_pair == saved_pair
+
+        colab_holder.update({"checking": False, "logged_in": True, "email": "colab_other@gmail.com"})
+        assert client.get("/api/status").json()["status"]["account_mismatch"] is True
+        mismatch_logs = [x["message"] for x in hub.recent_logs(20) if "账号不一致警告" in x["message"]]
+        assert len(mismatch_logs) == 1
+
+
+def test_single_file_mid_round_retry_and_multifile_download_stats(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    hub: LogHub = isolated_env["hub"]
+    gdrive: DriveManager = isolated_env["gdrive"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    progress_events: list[dict[str, Any]] = []
+    orig_emit = hub.emit_progress
+
+    def spy_emit(job_id: str | None, *, percent: int | None = None, detail: str = "") -> None:
+        progress_events.append({"job_id": job_id, "percent": percent, "detail": detail})
+        orig_emit(job_id, percent=percent, detail=detail)
+
+    hub.emit_progress = spy_emit  # type: ignore[method-assign]
+
+    # 1. >64MB single file mid-round failure: 64/200 -> 64/400 -> 164/400 -> 264/400 => 0% -> 50% -> 100%
+    job_up = hub.create_job("upload", "big upload")
+    expected_200m = 200 * 1024 * 1024
+    tracker_up = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=job_up.id,
+        progress_range=(0, 100),
+        progress_prefix="[1/1] big.wav ·",
+        expected_bytes=expected_200m,
+        client_id_warned_jobs=gdrive._client_id_warned_jobs,
+    )
+    for ln in [
+        "2026/12/07 16:10:00 INFO  :   64.000 MiB / 200.000 MiB, 32%, 10.000 MiB/s, ETA 13s",
+        "2026/12/07 16:10:02 INFO  :   64.000 MiB / 400.000 MiB, 16%, 0.000 MiB/s, ETA -",
+        "2026/12/07 16:10:04 INFO  :  164.000 MiB / 400.000 MiB, 41%, 10.000 MiB/s, ETA 10s",
+        "2026/12/07 16:10:06 INFO  :  264.000 MiB / 400.000 MiB, 66%, 10.000 MiB/s, ETA 0s",
+    ]:
+        tracker_up.handle_line(ln)
+    assert [e["percent"] for e in progress_events] == [32, 0, 50, 100]
+    assert "第 2 轮重传 (0%)" in progress_events[1]["detail"]
+    assert "第 2 轮重传 (50%)" in progress_events[2]["detail"]
+    assert "第 2 轮重传 (100%)" in progress_events[3]["detail"]
+
+    # 2. Multi-file download_outputs passes single_file=False and keeps native progress + download wording
+    progress_events.clear()
+    job_dl = hub.create_job("download", "multi dl")
+    tracker_dl = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=job_dl.id,
+        progress_range=(0, 100),
+        progress_prefix="下载成品 ·",
+        expected_bytes=expected_200m,
+        client_id_warned_jobs=gdrive._client_id_warned_jobs,
+        single_file=False,
+    )
+    for ln in [
+        "2026/12/07 16:11:00 INFO  :   64.000 MiB / 200.000 MiB, 32%, 8.000 MiB/s, ETA 17s",
+        "2026/12/07 16:11:02 INFO  :  100.000 MiB / 300.000 MiB, 33%, 8.000 MiB/s, ETA 25s",
+        "2026/12/07 16:11:04 INFO  :  200.000 MiB / 300.000 MiB, 67%, 8.000 MiB/s, ETA 12s",
+        "2026/12/07 16:11:06 INFO  :  300.000 MiB / 300.000 MiB, 100%, 8.000 MiB/s, ETA 0s",
+    ]:
+        tracker_dl.handle_line(ln)
+    assert [e["percent"] for e in progress_events] == [32, 33, 67, 100]
+    dl_warns = [x["message"] for x in hub.recent_logs(50) if x["level"] == "warn" and x.get("job_id") == job_dl.id]
+    assert len(dl_warns) == 1
+    assert "下载" in dl_warns[0]
+    assert "额外上传" not in dl_warns[0] and "本文件" not in dl_warns[0]
+
+    dl_calls: list[dict[str, Any]] = []
+
+    async def fake_list_outputs(_cfg, _batch):
+        return {
+            "ok": True,
+            "batch_name": "b1",
+            "output_dir": "MyDrive/推理后音频/b1",
+            "files": [{"filename": "out.wav", "size_bytes": 102400, "size_mb": 0.1, "full_path": "/out.wav"}],
+        }
+
+    async def fake_run_rclone(_cfg, extra_args, **kwargs):
+        dl_calls.append({"args": list(extra_args), "kwargs": dict(kwargs)})
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "list_outputs", fake_list_outputs)
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    asyncio.run(gdrive.download_outputs(cfg_mod.load_config(), "b1", tmp_path / "dl", job_id=job_dl.id))
+    assert len(dl_calls) == 1 and dl_calls[0]["kwargs"].get("single_file") is False
+
+
+def test_stop_session_failure_raises_502_and_idle_reaper_keeps_30s_backoff(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+    cfg = cfg_mod.load_config()
+    stop_attempt_results = {"rc": 1, "out": "API Error 500: internal stop failure", "calls": 0}
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        assert args[:2] == ["stop", "-s"]
+        stop_attempt_results["calls"] += 1
+        return stop_attempt_results["rc"], stop_attempt_results["out"]
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        colab.gpu_active = True
+        r_err = client.post("/api/session/stop", headers=HDRS)
+        assert r_err.status_code == 502
+        assert "停止 Colab 会话失败" in r_err.json()["detail"]
+        assert colab.gpu_active is True
+        assert srv_mod._session_stop_in_progress is False
+
+    async def scenario() -> None:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        hub._subscribers.add(q)
+        try:
+            stop_attempt_results["calls"] = 0
+            colab.gpu_active = True
+            t0 = 1000.0
+            srv_mod._last_activity_ts = t0
+            srv_mod._no_client_idle_since = None
+
+            # Failure at 15m05s -> must NOT emit gpu_idle_stopped, keeps gpu_active=True
+            await srv_mod._idle_reaper_tick(now=t0 + 15 * 60 + 5)
+            assert stop_attempt_results["calls"] == 1
+            assert colab.gpu_active is True
+            events1: list[dict[str, Any]] = []
+            while not q.empty():
+                events1.append(q.get_nowait())
+            assert not any(e.get("type") == "gpu_idle_stopped" for e in events1)
+
+            # +10s later (inside 30s backoff) -> must NOT retry yet
+            await srv_mod._idle_reaper_tick(now=t0 + 15 * 60 + 15)
+            assert stop_attempt_results["calls"] == 1
+
+            # +31s later (30s backoff elapsed) -> retries and succeeds cleanly
+            stop_attempt_results["rc"] = 0
+            stop_attempt_results["out"] = "Session stopped"
+            await srv_mod._idle_reaper_tick(now=t0 + 15 * 60 + 36)
+            assert stop_attempt_results["calls"] == 2
+            assert colab.gpu_active is False
+            events2: list[dict[str, Any]] = []
+            while not q.empty():
+                events2.append(q.get_nowait())
+            assert any(e.get("type") == "gpu_idle_stopped" for e in events2)
+        finally:
+            hub._subscribers.discard(q)
+
+    asyncio.run(scenario())
+
+
+def test_keepalive_acknowledges_orphan_across_status_cache_expiry(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com\n"
+        if args == ["sessions"]:
+            return 0, "Session: ai-cover | Hardware: T4\n"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+    st1 = asyncio.run(colab.get_account_status(cfg, force=True))
+    assert st1["session_active"] is True
+    assert st1["orphan_detected"] is True
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/session/keepalive", headers=HDRS)
+        assert r.status_code == 200
+        assert colab.orphan_detected is False
+        assert colab.started_in_this_run is True
+
+    # Simulate 60s status cache expiry and forced re-poll while remote session is still running
+    colab._status_cache = None
+    st2 = asyncio.run(colab.get_account_status(cfg, force=True))
+    assert st2["session_active"] is True
+    assert st2["gpu_active"] is True
+    assert st2["orphan_detected"] is False
+
+
+def test_preview_audio_no_store_header_and_disconnect_cancels_fetch(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    tmp_up: Path = isolated_env["tmp_up"]
+
+    async def fast_rclone(_cfg, extra_args, **_kwargs):
+        dst_path = Path(extra_args[-1])
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        dst_path.write_bytes(b"RIFF" + b"A" * 128)
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fast_rclone)
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r_ok = client.get(
+            "/api/drive/preview-audio",
+            params={"kind": "output", "batch_name": "b1", "rel_path": "song.wav"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get("cache-control") == "no-store"
+
+    # Invalidate cache and verify client disconnect / cancel aborts underlying rclone download & cleans .part_*
+    gdrive.invalidate_preview_cache()
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def slow_rclone(_cfg, _extra_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(30.0)
+                return 0, "", ""
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        monkeypatch.setattr(gdrive, "_run_rclone", slow_rclone)
+
+        # Case A: HTTP client closes request (request task CancelledError via ASGI transport)
+        transport = httpx.ASGITransport(app=srv_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as aclient:
+            req_task = asyncio.create_task(
+                aclient.get(
+                    "/api/drive/preview-audio",
+                    params={"kind": "output", "batch_name": "b1", "rel_path": "slow1.wav"},
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            req_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await req_task
+            assert cancelled.is_set()
+
+        # Case B: request.is_disconnected() returns True inside watcher -> cancels fetch_task -> 499
+        started.clear()
+        cancelled.clear()
+        disc_flag = {"value": False}
+
+        class _StubRequest:
+            async def is_disconnected(self) -> bool:
+                return disc_flag["value"]
+
+        call_task = asyncio.create_task(
+            srv_mod.preview_audio(
+                _StubRequest(),  # type: ignore[arg-type]
+                kind="output",
+                batch_name="b1",
+                rel_path="slow2.wav",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        disc_flag["value"] = True
+        with pytest.raises(HTTPException) as exc_info:
+            await call_task
+        assert exc_info.value.status_code == 499
+        assert cancelled.is_set()
+        assert not list((tmp_up / "preview_cache").glob(".part_*"))
+
+    asyncio.run(scenario())

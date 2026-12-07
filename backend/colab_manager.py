@@ -153,6 +153,10 @@ class ColabManager:
         except Exception:
             pass
 
+    def acknowledge_orphan(self) -> None:
+        self.orphan_detected = False
+        self.started_in_this_run = True
+
     def kill_active_procs_sync(self) -> bool:
         """Synchronously kills any active/auth Colab subprocesses by PID."""
         candidates: list[Optional[asyncio.subprocess.Process]] = [self._active_proc, self._auth_proc]
@@ -864,12 +868,15 @@ class ColabManager:
         stopped_ok = rc == 0 or any(
             tok in low_out for tok in ("not found", "no active session", "does not exist")
         )
+        if not stopped_ok:
+            self.invalidate_status_cache()
+            self.hub.emit_event("status_refresh", {})
+            raise RuntimeError(f"停止 Colab 会话失败 (exit={rc}): {(out or '').strip()[-200:]}")
         self.drive_mounted = False
-        if stopped_ok:
-            self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+        self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
         self.invalidate_status_cache()
         self.hub.emit_event("status_refresh", {})
-        return out or ("会话已停止。" if rc == 0 else f"停止会话返回 {rc}")
+        return out or "会话已停止。"
 
     async def mount_drive(
         self,
