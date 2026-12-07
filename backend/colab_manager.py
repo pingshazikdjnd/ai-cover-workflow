@@ -134,6 +134,8 @@ class ColabManager:
         self.started_in_this_run: bool = False
         self.orphan_detected: bool = False
         self._live_procs: set[asyncio.subprocess.Process] = set()
+        self._auth_lock = asyncio.Lock()
+        self._auth_starting: int = 0
 
     def _mark_gpu_state(
         self,
@@ -722,71 +724,80 @@ class ColabManager:
 
     async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
         """Launches interactive `colab whoami` and captures the OAuth URL for the UI."""
-        if self._auth_proc and self._auth_proc.returncode is None:
-            await self._kill_proc_tree_async(self._auth_proc)
-
-        colab_bin = self._resolve_colab_bin()
-        self.hub.log("正在启动 Google OAuth2 登录流程...", level="info")
-        proc = await asyncio.create_subprocess_exec(
-            colab_bin,
-            "whoami",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=self._build_env(cfg),
-            limit=SUBPROC_LIMIT,
-        )
-        self._auth_proc = proc
-        self._live_procs.add(proc)
-
         url_found = asyncio.Event()
         captured_url: dict[str, Optional[str]] = {"url": None, "done": None}
 
-        async def _reader() -> None:
-            collected: list[str] = []
-            try:
-                assert proc.stdout is not None
-                async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
-                    collected.append(text)
-                    if text.strip():
-                        self.hub.log(text)
-                    m = URL_RE.search(text)
-                    if m and not captured_url["url"]:
-                        captured_url["url"] = m.group(0)
-                        self._set_pending_auth(
-                            {
-                                "kind": "oauth",
-                                "url": captured_url["url"],
-                                "message": "请在浏览器中打开下方授权链接，选择对应的 Google 账号同意授权，然后把页面显示的授权码粘贴到下方提交。",
-                            }
-                        )
-                        url_found.set()
-                rc = await self._wait_proc_safe(proc)
-                is_current = self._auth_proc is proc
-                captured_url["done"] = f"exit={rc}"
-                if rc == 0:
-                    self.invalidate_status_cache()
-                    self.hub.log("Google 账号授权登录成功！", level="success")
-                    self.hub.emit_event("status_refresh", {})
-                elif is_current:
-                    self.hub.log(f"登录流程结束（退出码 {rc}）", level="warn")
-            except asyncio.TimeoutError:
-                self.hub.log(f"Colab OAuth 登录等待超时（{timeout:.0f}s），已终止登录进程。", level="warn")
-                await self._kill_proc_tree_async(proc)
-            except asyncio.CancelledError:
-                await self._kill_proc_tree_async(proc)
-                raise
-            except Exception as exc:
-                self.hub.log(f"Colab OAuth 登录监听异常：{exc}", level="error")
-                await self._kill_proc_tree_async(proc)
-            finally:
-                self._live_procs.discard(proc)
-                if self._auth_proc is proc:
-                    self._auth_proc = None
-                    self._set_pending_auth(None)
-                url_found.set()
+        async with self._auth_lock:
+            old_proc = self._auth_proc
+            old_task = self._auth_reader_task
+            if old_proc and old_proc.returncode is None:
+                await self._kill_proc_tree_async(old_proc)
+            if old_task is not None and not old_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(old_task), timeout=1.0)
+                except Exception:
+                    pass
 
-        self._auth_reader_task = asyncio.create_task(_reader())
+            colab_bin = self._resolve_colab_bin()
+            self.hub.log("正在启动 Google OAuth2 登录流程...", level="info")
+            proc = await asyncio.create_subprocess_exec(
+                colab_bin,
+                "whoami",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._build_env(cfg),
+                limit=SUBPROC_LIMIT,
+            )
+            self._auth_proc = proc
+            self._live_procs.add(proc)
+
+            async def _reader() -> None:
+                collected: list[str] = []
+                try:
+                    assert proc.stdout is not None
+                    async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
+                        collected.append(text)
+                        if text.strip():
+                            self.hub.log(text)
+                        m = URL_RE.search(text)
+                        if m and not captured_url["url"]:
+                            captured_url["url"] = m.group(0)
+                            self._set_pending_auth(
+                                {
+                                    "kind": "oauth",
+                                    "url": captured_url["url"],
+                                    "message": "请在浏览器中打开下方授权链接，选择对应的 Google 账号同意授权，然后把页面显示的授权码粘贴到下方提交。",
+                                }
+                            )
+                            url_found.set()
+                    rc = await self._wait_proc_safe(proc)
+                    is_current = self._auth_proc is proc
+                    captured_url["done"] = f"exit={rc}"
+                    if rc == 0:
+                        self.invalidate_status_cache()
+                        self.hub.log("Google 账号授权登录成功！", level="success")
+                        self.hub.emit_event("status_refresh", {})
+                    elif is_current:
+                        self.hub.log(f"登录流程结束（退出码 {rc}）", level="warn")
+                except asyncio.TimeoutError:
+                    self.hub.log(f"Colab OAuth 登录等待超时（{timeout:.0f}s），已终止登录进程。", level="warn")
+                    await self._kill_proc_tree_async(proc)
+                except asyncio.CancelledError:
+                    await self._kill_proc_tree_async(proc)
+                    raise
+                except Exception as exc:
+                    self.hub.log(f"Colab OAuth 登录监听异常：{exc}", level="error")
+                    await self._kill_proc_tree_async(proc)
+                finally:
+                    self._live_procs.discard(proc)
+                    if self._auth_proc is proc:
+                        self._auth_proc = None
+                        self._set_pending_auth(None)
+                    url_found.set()
+
+            self._auth_reader_task = asyncio.create_task(_reader())
+
         try:
             await asyncio.wait_for(url_found.wait(), timeout=20.0)
         except asyncio.TimeoutError:

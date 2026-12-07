@@ -63,7 +63,8 @@ RCLONE_SIZE_PAIR_RE = re.compile(
 RCLONE_LOW_LEVEL_RETRY_RE = re.compile(r"low level retry\s+(\d+/\d+)", re.IGNORECASE)
 _LSJSON_DIR_NOT_FOUND_RE = re.compile(
     r"(?:directory not found|"
-    r"(?:error\s+(?:in\s+listjson|listing)|failed to lsjson)\s*:(?!.*\b(?:config\s+file|executable)\b)[^\n]*\bnot found\b)",
+    r"error\s+(?:in\s+listjson|listing)\s*:[^\n]*\bnot found\b|"
+    r"failed to lsjson\s*:[^\n]*\b(?:directory|object)\s+not found\b)",
     re.IGNORECASE,
 )
 
@@ -82,7 +83,7 @@ def _summarize_rclone_error(err: str, limit: int = 400) -> str:
         if not line:
             continue
         low = line.lower()
-        if "finishing with parameters" in low or "starting with parameters" in low or "debug :" in low:
+        if "finishing with parameters" in low or "starting with parameters" in low:
             in_debug = True
             in_fatal_block = False
             continue
@@ -956,7 +957,11 @@ class DriveManager:
             else:
                 await task
             rc = await wait_proc_safe(proc, hub=self.hub)
-            merged_stderr = sorted({**dict(stderr_priority), **dict(stderr_tail)}.items())
+            tail_items = list(stderr_tail)
+            if stderr_seq > len(tail_items):
+                while tail_items and not RCLONE_TIMESTAMP_PREFIX_RE.match(tail_items[0][1]):
+                    tail_items.pop(0)
+            merged_stderr = sorted({**dict(stderr_priority), **dict(tail_items)}.items())
             return (
                 rc,
                 b"".join(stdout_chunks).decode("utf-8", errors="replace"),
@@ -1103,111 +1108,149 @@ class DriveManager:
                 "pending_auth": self.pending_auth,
             }
 
-        epoch = self._cache_epoch
-        prev_cache = self._status_cache[1] if self._status_cache else None
-        prev_token_fp = self._status_token_fp
-        token_fp = self._read_remote_token_fingerprint(remote)
-        try:
-            rc, out, err = await self._run_rclone(cfg, ["about", f"{remote}:", "--json"], timeout=35.0)
-            if rc != 0:
-                low_err = err.lower()
-                is_auth_err = any(k in low_err for k in ("invalid_grant", "token expired", "unauthorized", "401"))
-                if (
-                    not is_auth_err
-                    and epoch == self._cache_epoch
-                    and self._status_cache is not None
-                    and self._status_cache[1].get("remote") == remote
-                    and self._has_remote(remote)
-                ):
-                    # Transient proxy blip after a previous successful check: keep cached status with warning
-                    fallback = dict(self._status_cache[1])
-                    fallback["installed"] = True
-                    fallback["connected"] = True
-                    fallback["warning"] = _summarize_rclone_error(err, 200) or err[-200:]
-                    fallback["pending_auth"] = self.pending_auth
-                    fallback["auth_epoch"] = self._auth_epoch
-                    fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
-                    return fallback
-                if epoch == self._cache_epoch:
+        for _attempt in range(2):
+            if not self._has_remote(remote):
+                if self._status_cache is not None and self._status_cache[1].get("remote") == remote:
                     self._status_cache = None
                     self._status_token_fp = ""
-                err_res = {
+                self._last_failed_status = None
+                return {
                     "installed": True,
                     "connected": False,
                     "remote": remote,
                     "auth_epoch": self._auth_epoch,
-                    "token_fp": self._read_remote_token_fingerprint(remote)[:16],
+                    "token_fp": "",
                     "pending_auth": self.pending_auth,
-                    "error": _summarize_rclone_error(err, 300) or "rclone 无法连接 Google Drive，请检查代理或网络。",
+                    "message": "尚未授权直连 Google Drive",
                 }
-                if epoch == self._cache_epoch:
-                    self._last_failed_status = (time.time(), err_res)
-                return err_res
-            info = json.loads(out)
-            total_gb = round(info.get("total", 0) / (1024**3), 1)
-            used_gb = round(info.get("used", 0) / (1024**3), 1)
-            free_gb = round(info.get("free", 0) / (1024**3), 1)
-            drive_email = await self._fetch_drive_user_email(cfg)
-            post_token_fp = self._read_remote_token_fingerprint(remote)
-            token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
-            effective_fp = post_token_fp or token_fp
-            if (
-                not drive_email
-                and epoch == self._cache_epoch
-                and token_ok
-                and prev_cache is not None
-                and prev_cache.get("remote") == remote
-                and token_fp
-                and prev_token_fp == token_fp
-                and prev_cache.get("email")
-            ):
-                drive_email = str(prev_cache.get("email") or "").strip() or None
-            res = {
-                "installed": True,
-                "connected": True,
-                "remote": remote,
-                "email": drive_email,
-                "token_fp": effective_fp[:16],
-                "auth_epoch": self._auth_epoch,
-                "total_gb": total_gb,
-                "used_gb": used_gb,
-                "free_gb": free_gb,
-                "pending_auth": self.pending_auth,
-            }
-            if epoch == self._cache_epoch and token_ok:
+            epoch = self._cache_epoch
+            auth_epoch_snap = self._auth_epoch
+            prev_cache = self._status_cache[1] if self._status_cache else None
+            prev_token_fp = self._status_token_fp
+            token_fp = self._read_remote_token_fingerprint(remote)
+            try:
+                rc, out, err = await self._run_rclone(cfg, ["about", f"{remote}:", "--json"], timeout=35.0)
+                if rc != 0:
+                    post_token_fp = self._read_remote_token_fingerprint(remote)
+                    token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
+                    if _attempt == 0 and (epoch != self._cache_epoch or not token_ok):
+                        continue
+                    low_err = err.lower()
+                    is_auth_err = any(k in low_err for k in ("invalid_grant", "token expired", "unauthorized", "401"))
+                    if (
+                        not is_auth_err
+                        and epoch == self._cache_epoch
+                        and token_ok
+                        and self._status_cache is not None
+                        and self._status_cache[1].get("remote") == remote
+                        and self._has_remote(remote)
+                    ):
+                        # Transient proxy blip after a previous successful check: keep cached status with warning
+                        fallback = dict(self._status_cache[1])
+                        fallback["installed"] = True
+                        fallback["connected"] = True
+                        fallback["warning"] = _summarize_rclone_error(err, 200) or err[-200:]
+                        fallback["pending_auth"] = self.pending_auth
+                        fallback["auth_epoch"] = auth_epoch_snap
+                        fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
+                        return fallback
+                    if epoch == self._cache_epoch:
+                        self._status_cache = None
+                        self._status_token_fp = ""
+                    err_res = {
+                        "installed": True,
+                        "connected": False,
+                        "remote": remote,
+                        "auth_epoch": auth_epoch_snap,
+                        "token_fp": token_fp[:16],
+                        "pending_auth": self.pending_auth,
+                        "error": _summarize_rclone_error(err, 300) or "rclone 无法连接 Google Drive，请检查代理或网络。",
+                    }
+                    if epoch == self._cache_epoch:
+                        self._last_failed_status = (time.time(), err_res)
+                    return err_res
+                info = json.loads(out)
+                total_gb = round(info.get("total", 0) / (1024**3), 1)
+                used_gb = round(info.get("used", 0) / (1024**3), 1)
+                free_gb = round(info.get("free", 0) / (1024**3), 1)
+                drive_email = await self._fetch_drive_user_email(cfg)
+                post_token_fp = self._read_remote_token_fingerprint(remote)
+                token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
+                if epoch != self._cache_epoch or not token_ok:
+                    if _attempt == 0:
+                        continue
+                    return {
+                        "installed": True,
+                        "connected": True,
+                        "remote": remote,
+                        "email": drive_email,
+                        "token_fp": token_fp[:16],
+                        "auth_epoch": auth_epoch_snap,
+                        "total_gb": total_gb,
+                        "used_gb": used_gb,
+                        "free_gb": free_gb,
+                        "pending_auth": self.pending_auth,
+                    }
+                effective_fp = post_token_fp or token_fp
+                if (
+                    not drive_email
+                    and prev_cache is not None
+                    and prev_cache.get("remote") == remote
+                    and token_fp
+                    and prev_token_fp == token_fp
+                    and prev_cache.get("email")
+                ):
+                    drive_email = str(prev_cache.get("email") or "").strip() or None
+                res = {
+                    "installed": True,
+                    "connected": True,
+                    "remote": remote,
+                    "email": drive_email,
+                    "token_fp": effective_fp[:16],
+                    "auth_epoch": auth_epoch_snap,
+                    "total_gb": total_gb,
+                    "used_gb": used_gb,
+                    "free_gb": free_gb,
+                    "pending_auth": self.pending_auth,
+                }
                 now = time.time()
                 cache_ts = now if drive_email else (now - 270.0)
                 self._status_cache = (cache_ts, res)
                 self._status_token_fp = effective_fp
                 self._last_failed_status = None
-            return res
-        except Exception as exc:
-            if (
-                epoch == self._cache_epoch
-                and self._status_cache is not None
-                and self._status_cache[1].get("remote") == remote
-                and self._has_remote(remote)
-            ):
-                fallback = dict(self._status_cache[1])
-                fallback["installed"] = True
-                fallback["connected"] = True
-                fallback["warning"] = str(exc)
-                fallback["pending_auth"] = self.pending_auth
-                fallback["auth_epoch"] = self._auth_epoch
-                fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
-                return fallback
-            err_res = {
-                "installed": True,
-                "connected": False,
-                "remote": remote,
-                "auth_epoch": self._auth_epoch,
-                "token_fp": self._read_remote_token_fingerprint(remote)[:16],
-                "pending_auth": self.pending_auth,
-                "error": str(exc),
-            }
-            if epoch == self._cache_epoch:
-                self._last_failed_status = (time.time(), err_res)
-            return err_res
+                return res
+            except Exception as exc:
+                post_token_fp = self._read_remote_token_fingerprint(remote)
+                token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
+                if _attempt == 0 and (epoch != self._cache_epoch or not token_ok):
+                    continue
+                if (
+                    epoch == self._cache_epoch
+                    and token_ok
+                    and self._status_cache is not None
+                    and self._status_cache[1].get("remote") == remote
+                    and self._has_remote(remote)
+                ):
+                    fallback = dict(self._status_cache[1])
+                    fallback["installed"] = True
+                    fallback["connected"] = True
+                    fallback["warning"] = str(exc)
+                    fallback["pending_auth"] = self.pending_auth
+                    fallback["auth_epoch"] = auth_epoch_snap
+                    fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
+                    return fallback
+                err_res = {
+                    "installed": True,
+                    "connected": False,
+                    "remote": remote,
+                    "auth_epoch": auth_epoch_snap,
+                    "token_fp": token_fp[:16],
+                    "pending_auth": self.pending_auth,
+                    "error": str(exc),
+                }
+                if epoch == self._cache_epoch:
+                    self._last_failed_status = (time.time(), err_res)
+                return err_res
 
     async def start_auth(
         self,

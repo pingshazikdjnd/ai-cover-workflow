@@ -964,30 +964,6 @@ function renderStatus(status, activeJob, recentJobs = null) {
   $("activeJobStatus").textContent = headerTxt;
   $("btnCancelJob").classList.toggle("hidden", !running);
 
-  const driveReady = driveOk && !running && !status?.pending_auth;
-  const computeReady = driveOk && !!status?.logged_in && !running && !status?.pending_auth;
-  const curBatchObj = getBatchObj();
-  const isKnownEmptyBatch = !!(
-    curBatchObj
-    && !curBatchObj.summary_only
-    && (curBatchObj.music_count || 0) === 0
-    && (curBatchObj.vocal_count || 0) === 0
-    && (curBatchObj.deharmony_count || 0) === 0
-    && (curBatchObj.dereverb_total || 0) === 0
-  );
-  $("btnStartSession").disabled = running || !status?.logged_in || !!status?.pending_auth;
-  $("btnStopSession").disabled = running || !colabInstalled || !status?.session_active;
-  $("btnUploadSongs").disabled = !driveReady;
-  $("btnUploadModel").disabled = !driveReady;
-  $("btnRunUvr").disabled = !(computeReady && state.activeBatch && !isKnownEmptyBatch);
-  $("btnSaveGrouping").disabled = !(driveReady && state.activeBatch && state.dryVocals.length > 0);
-  $("btnRunApplio").disabled = !(computeReady && state.activeBatch);
-  $("btnDownloadOutputs").disabled = !(driveReady && state.activeBatch && state.outputs.length > 0);
-  updateHfImportBtnState();
-  updateEmptyDriveAndModelHints();
-
-  updateGuideAndFocus();
-
   let triggeredAutoLoad = false;
   if (workspaceSwitched && running) {
     state.pendingWorkspaceReload = true;
@@ -1014,6 +990,33 @@ function renderStatus(status, activeJob, recentJobs = null) {
     state.autoLoadedOnce = true;
     triggeredAutoLoad = true;
     if (state.config) state.config.last_batch = "";
+  }
+
+  const driveReady = driveOk && !running && !status?.pending_auth;
+  const computeReady = driveOk && !!status?.logged_in && !running && !status?.pending_auth;
+  const curBatchObj = getBatchObj();
+  const isKnownEmptyBatch = !!(
+    curBatchObj
+    && !curBatchObj.summary_only
+    && (curBatchObj.music_count || 0) === 0
+    && (curBatchObj.vocal_count || 0) === 0
+    && (curBatchObj.deharmony_count || 0) === 0
+    && (curBatchObj.dereverb_total || 0) === 0
+  );
+  $("btnStartSession").disabled = running || !status?.logged_in || !!status?.pending_auth;
+  $("btnStopSession").disabled = running || !colabInstalled || !status?.session_active;
+  $("btnUploadSongs").disabled = !driveReady;
+  $("btnUploadModel").disabled = !driveReady;
+  $("btnRunUvr").disabled = !(computeReady && state.activeBatch && !isKnownEmptyBatch);
+  $("btnSaveGrouping").disabled = !(driveReady && state.activeBatch && state.dryVocals.length > 0);
+  $("btnRunApplio").disabled = !(computeReady && state.activeBatch);
+  $("btnDownloadOutputs").disabled = !(driveReady && state.activeBatch && state.outputs.length > 0);
+  updateHfImportBtnState();
+  updateEmptyDriveAndModelHints();
+
+  updateGuideAndFocus();
+
+  if (shouldWorkspaceReload) {
     renderBatches();
     renderDryVocals(true);
     renderOutputs(true);

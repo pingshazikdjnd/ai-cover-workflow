@@ -637,7 +637,7 @@ class PickFolderRequest(BaseModel):
     save_as_default: bool = True
 
 
-def _ensure_not_busy() -> None:
+def _ensure_not_busy(*, allow_pending_auth: bool = False) -> None:
     if _cancel_in_progress:
         raise HTTPException(
             status_code=409,
@@ -648,11 +648,22 @@ def _ensure_not_busy() -> None:
             status_code=409,
             detail="正在释放 Colab GPU 会话，请稍候完成后再试。",
         )
-    if (
+    if getattr(colab, "_mount_in_progress", False):
+        raise HTTPException(
+            status_code=409,
+            detail="正在挂载 Google Drive，请稍候完成后再试。",
+        )
+    if not allow_pending_auth and (
         gdrive.pending_auth is not None
         or getattr(gdrive, "_auth_starting", 0) > 0
         or (gdrive._auth_proc is not None and gdrive._auth_proc.returncode is None)
         or colab.pending_auth is not None
+        or getattr(colab, "_auth_starting", 0) > 0
+        or (
+            colab._auth_proc is not None
+            and colab._auth_proc.returncode is None
+            and not getattr(colab, "_mount_in_progress", False)
+        )
     ):
         raise HTTPException(
             status_code=409,
@@ -926,11 +937,14 @@ async def auth_login() -> dict[str, Any]:
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再登录/切号。",
             )
+        colab._auth_starting = getattr(colab, "_auth_starting", 0) + 1
     cfg = load_config()
     try:
         return await colab.start_oauth_login(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        colab._auth_starting = max(0, getattr(colab, "_auth_starting", 1) - 1)
 
 
 @app.post("/api/auth/submit")
@@ -1002,7 +1016,7 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
     global _session_stop_in_progress
     touch_activity()
     async with _job_lock:
-        _ensure_not_busy()
+        _ensure_not_busy(allow_pending_auth=True)
         _session_stop_in_progress = True
         cfg = load_config()
     try:

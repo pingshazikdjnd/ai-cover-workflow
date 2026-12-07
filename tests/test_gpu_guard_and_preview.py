@@ -1513,7 +1513,10 @@ def test_get_status_inflight_probe_vs_write_remote_token_race(
         assert fp_b and fp_b != fp_a
 
         release_a.set()
-        await task_a
+        st_a = await task_a
+        assert not (st_a.get("email") == "accountA@gmail.com" and st_a.get("token_fp") == fp_b[:16])
+        assert st_a["email"] == "accountB@gmail.com"
+        assert st_a["token_fp"] == fp_b[:16]
 
         # Cache must NOT be polluted by account A
         if gdrive._status_cache is not None:
@@ -1523,6 +1526,50 @@ def test_get_status_inflight_probe_vs_write_remote_token_race(
         st_b = await gdrive.get_status(cfg, force=False, fast=False)
         assert st_b["email"] == "accountB@gmail.com"
         assert st_b["token_fp"] == fp_b[:16]
+
+        # Secondary conflict on _attempt == 1: must NOT write stale cache and must keep B's snapshot fp/epoch
+        entered_second = asyncio.Event()
+        release_second = asyncio.Event()
+        seq2 = 0
+
+        async def racing_email2(_cfg) -> str | None:
+            nonlocal seq2
+            seq2 += 1
+            if seq2 == 1:
+                gdrive._write_remote_token(
+                    cfg, json.dumps({"access_token": "tok-c1", "refresh_token": "rt-c1", "token_type": "Bearer"})
+                )
+                return "accountA_stale@gmail.com"
+            entered_second.set()
+            await release_second.wait()
+            return "accountC1@gmail.com"
+
+        monkeypatch.setattr(gdrive, "_fetch_drive_user_email", racing_email2)
+        gdrive.invalidate_cache()
+        gdrive._write_remote_token(
+            cfg, json.dumps({"access_token": "tok-c0", "refresh_token": "rt-c0", "token_type": "Bearer"})
+        )
+        task_double = asyncio.create_task(gdrive.get_status(cfg, force=True, fast=False))
+        await asyncio.wait_for(entered_second.wait(), timeout=2.0)
+        fp_c1 = gdrive._read_remote_token_fingerprint("gdrive")
+        ep_c1 = gdrive._auth_epoch
+
+        # Switch to tok-c2 during second attempt while C1 email probe is still in-flight
+        gdrive._write_remote_token(
+            cfg, json.dumps({"access_token": "tok-c2", "refresh_token": "rt-c2", "token_type": "Bearer"})
+        )
+        fp_c2 = gdrive._read_remote_token_fingerprint("gdrive")
+        ep_c2 = gdrive._auth_epoch
+        assert fp_c2 != fp_c1 and ep_c2 > ep_c1
+
+        release_second.set()
+        st_double = await task_double
+        assert st_double["email"] == "accountC1@gmail.com"
+        assert st_double["token_fp"] == fp_c1[:16]
+        assert st_double["auth_epoch"] == ep_c1
+        assert st_double["token_fp"] != fp_c2[:16]
+        assert st_double["auth_epoch"] != ep_c2
+        assert gdrive._status_cache is None
 
     asyncio.run(scenario())
 
@@ -1611,6 +1658,7 @@ def test_get_status_token_fp_auth_epoch_and_mismatch_dedup_on_none_email(
 
 def test_pending_auth_blocks_new_jobs_with_409(isolated_env, monkeypatch: pytest.MonkeyPatch):
     gdrive: DriveManager = isolated_env["gdrive"]
+    colab: ColabManager = isolated_env["colab"]
 
     class _PendingAuthProc:
         def __init__(self) -> None:
@@ -1646,11 +1694,28 @@ def test_pending_auth_blocks_new_jobs_with_409(isolated_env, monkeypatch: pytest
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
 
+    async def fake_stop_session(_cfg, stop_all: bool = False) -> str:
+        colab.gpu_active = False
+        return "会话已停止。"
+
+    monkeypatch.setattr(colab, "stop_session", fake_stop_session)
+
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
         r_auth = client.post("/api/drive/auth", headers=HDRS)
         assert r_auth.status_code == 200
         assert gdrive.pending_auth is not None
         assert proc in gdrive._live_procs
+
+        # Manual GPU stop MUST succeed even while pending_auth is active, unless mount is in progress
+        colab.gpu_active = True
+        r_stop = client.post("/api/session/stop", headers=HDRS)
+        assert r_stop.status_code == 200
+        assert colab.gpu_active is False
+
+        colab._mount_in_progress = True
+        r_stop_mount = client.post("/api/session/stop", headers=HDRS)
+        assert r_stop_mount.status_code == 409
+        colab._mount_in_progress = False
 
         r_up = client.post(
             "/api/drive/upload",
@@ -1910,6 +1975,36 @@ def test_vv_critical_failed_to_kept_and_error_summary_drops_debug_tail(
     with pytest.raises(RuntimeError, match="Error 401"):
         asyncio.run(gdrive._lsjson(cfg_mod.load_config(), "music/b1"))
 
+    # Truncating maxlen=400 inside a multiline DEBUG JSON block must drop headless @type fragments
+    truncated_debug_stderr = [
+        b"2026/12/07 16:25:00 CRITICAL: Failed to copyto: Error 401: Auth expired\n",
+        b"2026/12/07 16:25:01 DEBUG : pacer: low level retry 1/10\n",
+        b"Details:\n",
+        b"[\n",
+    ]
+    truncated_debug_stderr.extend(
+        f'  {{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "seq": {i}}},\n'.encode("utf-8")
+        for i in range(444)
+    )
+    truncated_debug_stderr.extend(
+        [
+            b"]\n",
+            b"2026/12/07 16:25:09 DEBUG : pacer: Rate limited, increasing sleep\n",
+        ]
+    )
+
+    async def spawn_trunc(*_a, **_kw):
+        return _VerboseProc(truncated_debug_stderr)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_trunc)
+    rc_t, _out_t, err_t = asyncio.run(
+        gdrive._exec_rclone(cfg_mod.load_config(), ["copyto", "a", "b"], stream_stderr=True)
+    )
+    assert rc_t == 1
+    summary_t = dm_mod._summarize_rclone_error(err_t, limit=400)
+    assert "Error 401" in summary_t
+    assert "@type" not in summary_t
+
 
 def test_multifile_download_rate_limit_throttle_and_object_not_found_silence(
     isolated_env, monkeypatch: pytest.MonkeyPatch
@@ -1959,6 +2054,18 @@ def test_multifile_download_rate_limit_throttle_and_object_not_found_silence(
     assert res_ls == []
     assert not any(e["level"] == "error" for e in hub.recent_logs(100))
 
+    # Remote config missing must NOT be swallowed by Failed to lsjson branch
+    async def fake_remote_not_found(_cfg, _args, **_kwargs):
+        return (
+            1,
+            "",
+            '2026/12/07 16:31:10 Failed to lsjson: remote "gdrive" not found',
+        )
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_remote_not_found)
+    with pytest.raises(RuntimeError, match="reading|读取云盘目录失败"):
+        asyncio.run(gdrive._lsjson(cfg, "music/b1"))
+
     # 3. list_batches cancels sibling in-flight _lsjson tasks when one fails
     async def cancel_scenario() -> None:
         sibling_cancelled = False
@@ -1981,3 +2088,134 @@ def test_multifile_download_rate_limit_throttle_and_object_not_found_silence(
         assert sibling_cancelled is True
 
     asyncio.run(cancel_scenario())
+
+
+def test_colab_auth_login_startup_blocks_jobs_409_and_serializes_concurrent_procs(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+
+    class _FakeStdin:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+    class _WhoamiStream:
+        def __init__(
+            self,
+            *,
+            emit_url: str | None,
+            started_ev: asyncio.Event,
+            killed_ev: asyncio.Event,
+        ) -> None:
+            self._emit_url = emit_url
+            self._started_ev = started_ev
+            self._killed_ev = killed_ev
+            self._step = 0
+
+        async def read(self, _n: int = 8192) -> bytes:
+            self._started_ev.set()
+            if self._step == 0:
+                self._step = 1
+                if self._emit_url:
+                    return f"Go to: {self._emit_url}\n".encode("utf-8")
+                return b"Launching interactive browser auth...\n"
+            await self._killed_ev.wait()
+            return b""
+
+    class _FakeWhoamiProc:
+        def __init__(self, pid: int, emit_url: str | None) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.started_ev = asyncio.Event()
+            self._killed_ev = asyncio.Event()
+            self.stdin = _FakeStdin()
+            self.stdout = _WhoamiStream(
+                emit_url=emit_url,
+                started_ev=self.started_ev,
+                killed_ev=self._killed_ev,
+            )
+
+        def terminate(self) -> None:
+            self.returncode = -15
+            self._killed_ev.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self._killed_ev.set()
+
+        async def wait(self) -> int:
+            await self._killed_ev.wait()
+            return self.returncode if self.returncode is not None else -9
+
+    monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
+    monkeypatch.setattr(
+        pu_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(args=cmd, returncode=1),
+    )
+
+    procs: list[_FakeWhoamiProc] = []
+    spawn_gate = asyncio.Event()
+    spawn_entered = asyncio.Event()
+    proc1_created = asyncio.Event()
+
+    async def fake_spawn(*_a, **_kw):
+        idx = len(procs) + 1
+        if idx == 1:
+            spawn_entered.set()
+            await spawn_gate.wait()
+            proc = _FakeWhoamiProc(61001, emit_url=None)
+            procs.append(proc)
+            proc1_created.set()
+        else:
+            proc = _FakeWhoamiProc(61002, emit_url="https://accounts.google.com/o/oauth2/auth?resp=2")
+            procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=srv_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            login_task1 = asyncio.create_task(client.post("/api/auth/login", headers=HDRS))
+            await asyncio.wait_for(spawn_entered.wait(), timeout=2.0)
+
+            # Even before subprocess finishes spawning (_auth_starting > 0), jobs MUST be rejected with 409
+            r_pre = await client.post("/api/uvr/run", json={"batch_name": "b1"}, headers=HDRS)
+            assert r_pre.status_code == 409
+            assert "授权" in r_pre.json()["detail"]
+
+            spawn_gate.set()
+            await asyncio.wait_for(proc1_created.wait(), timeout=2.0)
+            await asyncio.wait_for(procs[0].started_ev.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert colab.pending_auth is None
+
+            # While whoami has not yet emitted OAuth URL, POST /api/uvr/run MUST STILL return 409
+            r_mid = await client.post("/api/uvr/run", json={"batch_name": "b1"}, headers=HDRS)
+            assert r_mid.status_code == 409
+            assert "授权" in r_mid.json()["detail"]
+
+            # Concurrent second POST /api/auth/login kills the first and leaves only one active _auth_proc
+            login_task2 = asyncio.create_task(client.post("/api/auth/login", headers=HDRS))
+            r1, r2 = await asyncio.wait_for(asyncio.gather(login_task1, login_task2), timeout=5.0)
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            assert len(procs) == 2
+            assert procs[0].returncode is not None
+            assert procs[1].returncode is None
+            assert colab._auth_proc is procs[1]
+            live_after = [p for p in colab._live_procs if getattr(p, "returncode", None) is None]
+            assert live_after == [procs[1]]
+            assert colab.pending_auth is not None
+            assert colab.pending_auth["url"] == "https://accounts.google.com/o/oauth2/auth?resp=2"
+
+            r_cancel = await client.post("/api/auth/cancel", headers=HDRS)
+            assert r_cancel.status_code == 200
+            assert colab._auth_proc is None
+            assert colab.pending_auth is None
+
+    asyncio.run(scenario())
