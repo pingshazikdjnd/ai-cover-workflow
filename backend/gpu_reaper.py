@@ -162,9 +162,14 @@ def run_reaper(session_name: Optional[str] = None, *, timeout: float = 30.0) -> 
 
     cfg = cfg_mod.load_config()
     state = read_gpu_state()
+    ledger_session = (
+        str(state.get("session_name") or "").strip()
+        if state.get("gpu_active")
+        else ""
+    )
     target_session = (
         (session_name or "").strip()
-        or str(state.get("session_name") or "").strip()
+        or ledger_session
         or (cfg.session_name or "").strip()
         or "ai-cover"
     )

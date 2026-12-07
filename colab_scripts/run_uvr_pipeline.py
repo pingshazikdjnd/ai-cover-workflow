@@ -147,14 +147,18 @@ def _matches_stage_output(
     input_stem: str,
     primary_tokens: tuple[str, ...],
     stage_idx: int,
+    expected_ext: str | None = None,
 ) -> bool:
+    p = Path(filename)
+    if expected_ext is not None and p.suffix.lower() != expected_ext.lower():
+        return False
     if filename.startswith(input_stem):
         rest = filename[len(input_stem):].lower()
         if rest.startswith("_(") and any(rest.startswith(f"_{tok}") for tok in primary_tokens):
             return True
-    stem_low = Path(filename).stem.lower()
+    stem_low = p.stem.lower()
     for tok in primary_tokens:
-        tail = f"_{tok}_s{stage_idx}{Path(filename).suffix}"
+        tail = f"_{tok}_s{stage_idx}{p.suffix}"
         compact_prefix = _compact_base_prefix(input_stem, stage_idx, tail).lower()
         if stem_low == f"{compact_prefix}_{tok}_s{stage_idx}":
             return True
@@ -166,6 +170,7 @@ def find_existing_outputs(
     check_dirs: list[Path],
     primary_tokens: tuple[str, ...],
     stage_idx: int,
+    expected_ext: str | None = None,
 ) -> list[Path]:
     found: list[Path] = []
     for d in check_dirs:
@@ -175,7 +180,13 @@ def find_existing_outputs(
             if (
                 f.is_file()
                 and f.stat().st_size > 1024
-                and _matches_stage_output(f.name, input_stem, primary_tokens, stage_idx)
+                and _matches_stage_output(
+                    f.name,
+                    input_stem,
+                    primary_tokens,
+                    stage_idx,
+                    expected_ext=expected_ext,
+                )
             ):
                 found.append(f)
     return found
@@ -216,11 +227,14 @@ def run_stage(
     batch_output_dir.mkdir(parents=True, exist_ok=True)
     extra_dirs = extra_skip_dirs or []
     check_dirs = [batch_output_dir] + extra_dirs
+    expected_ext = f".{output_format.lower().lstrip('.')}"
 
     todo: list[Path] = []
     skipped = 0
     for f in inputs:
-        if not overwrite and find_existing_outputs(f.stem, check_dirs, primary_tokens, stage_idx):
+        if not overwrite and find_existing_outputs(
+            f.stem, check_dirs, primary_tokens, stage_idx, expected_ext=expected_ext
+        ):
             log(f"  [跳过/断点续跑] 已存在目标人声: {f.name}")
             skipped += 1
         else:
@@ -269,21 +283,20 @@ def run_stage(
         work_input: Path | None = None
         try:
             existing_before = (
-                find_existing_outputs(audio_path.stem, check_dirs, primary_tokens, stage_idx)
+                find_existing_outputs(
+                    audio_path.stem, check_dirs, primary_tokens, stage_idx, expected_ext=None
+                )
                 if overwrite
                 else []
             )
             grouped_hit = next((p for p in existing_before if p.parent in extra_dirs), None)
-            sep_input = audio_path
-            raw_san = re.sub(r"_+", "_", audio_path.stem).strip("_. ") or audio_path.stem
-            if len(audio_path.stem.encode("utf-8")) > 130 or raw_san != audio_path.stem:
-                TMP_IN_BASE.mkdir(parents=True, exist_ok=True)
-                work_input = TMP_IN_BASE / f"in_s{stage_idx}_{idx}{audio_path.suffix}"
-                work_input.unlink(missing_ok=True)
-                work_input.symlink_to(audio_path.resolve())
-                sep_input = work_input
+            TMP_IN_BASE.mkdir(parents=True, exist_ok=True)
+            work_input = TMP_IN_BASE / f"in_s{stage_idx}_{idx}{audio_path.suffix}"
+            work_input.unlink(missing_ok=True)
+            work_input.symlink_to(audio_path.resolve())
+            sep_input = work_input
 
-            sep_stem = work_input.stem if work_input is not None else audio_path.stem
+            sep_stem = work_input.stem
             san_sep_stem = re.sub(r"_+", "_", sep_stem).strip("_. ") or sep_stem
             produced = separator.separate(str(sep_input))
             moved_primary = 0

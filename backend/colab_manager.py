@@ -131,6 +131,7 @@ class ColabManager:
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
         self._auth_reader_task: Optional[asyncio.Task[Any]] = None
         self.gpu_active: bool = False
+        self.active_session_name: Optional[str] = None
         self.started_in_this_run: bool = False
         self.orphan_detected: bool = False
         self._live_procs: set[asyncio.subprocess.Process] = set()
@@ -148,6 +149,12 @@ class ColabManager:
     ) -> None:
         self._status_epoch += 1
         self.gpu_active = bool(active)
+        if active:
+            clean_sess = (session_name or "").strip()
+            if clean_sess:
+                self.active_session_name = clean_sess
+        else:
+            self.active_session_name = None
         if started_here is not None:
             self.started_in_this_run = started_here
         if orphan is not None:
@@ -629,6 +636,69 @@ class ColabManager:
                         logged_in = True
                     elif line.startswith("Expires in:"):
                         expires_in = line.split(":", 1)[1].strip()
+            else:
+                out_low = (out or "").lower()
+                is_net_or_ws = any(tok.lower() in out_low for tok in TRANSIENT_NET_ERRORS) or any(
+                    tok.lower() in out_low for tok in WS_CLOSED_ERRORS
+                )
+                is_unauth_prompt = any(
+                    tok in out_low
+                    for tok in (
+                        "accounts.google.com",
+                        "eoferror",
+                        "not logged in",
+                        "not authenticated",
+                        "login",
+                    )
+                )
+                if is_net_or_ws or not is_unauth_prompt:
+                    if stale and _attempt == 0:
+                        continue
+                    tail_w = " | ".join(
+                        ln.strip()
+                        for ln in (out or "").splitlines()
+                        if ln.strip() and not ln.lstrip().startswith(RICH_BOX_PREFIXES)
+                    )[-300:]
+                    err_msg = f"查询 Colab 账号状态失败 (exit={rc})" + (f": {tail_w}" if tail_w else "")
+                    if (
+                        not stale
+                        and self._status_cache is not None
+                        and (time.time() - self._status_cache[0]) < 60.0
+                        and self._status_cache[1].get("session_name") in (
+                            cfg.session_name,
+                            self.active_session_name,
+                        )
+                        and self._status_cache[1].get("logged_in")
+                    ):
+                        fallback = dict(self._status_cache[1])
+                        fallback["checking"] = False
+                        fallback["drive_mounted"] = self.drive_mounted and bool(fallback.get("session_active"))
+                        fallback["pending_auth"] = self.pending_auth
+                        fallback["gpu_active"] = self.gpu_active
+                        fallback["orphan_detected"] = self.orphan_detected
+                        fallback["warning"] = err_msg
+                        return fallback
+                    err_res = {
+                        "installed": True,
+                        "logged_in": False,
+                        "checking": False,
+                        "email": None,
+                        "expires_in": None,
+                        "usage": "",
+                        "session_name": cfg.session_name,
+                        "session_active": False,
+                        "session_info": "",
+                        "session_hardware": "",
+                        "drive_mounted": False,
+                        "pending_auth": self.pending_auth,
+                        "raw_whoami": out,
+                        "error": err_msg,
+                        "gpu_active": self.gpu_active,
+                        "orphan_detected": self.orphan_detected,
+                    }
+                    if not stale:
+                        self._last_failed_status = (time.time(), err_res)
+                    return err_res
 
             if isinstance(sessions_res, Exception):
                 if stale:
@@ -701,17 +771,26 @@ class ColabManager:
             warning: Optional[str] = None
             sessions_failed = logged_in and rc_s != 0
 
+            matched_session_name = cfg.session_name
             if logged_in and rc_s == 0:
-                name_pat = re.compile(rf"(?:^|[\s\[|]){re.escape(cfg.session_name)}(?:$|[\s\]|])")
-                for line in sessions_text.splitlines():
-                    if name_pat.search(line):
-                        session_active = True
-                        session_line = line.strip()
-                        hw_m = re.search(r"Hardware:\s*([^|]+)", session_line)
-                        if hw_m:
-                            session_hardware = hw_m.group(1).strip()
+                candidates = [cfg.session_name]
+                if self.active_session_name and self.active_session_name != cfg.session_name:
+                    candidates.append(self.active_session_name)
+                for cand_name in candidates:
+                    name_pat = re.compile(rf"(?:^|[\s\[|]){re.escape(cand_name)}(?:$|[\s\]|])")
+                    for line in sessions_text.splitlines():
+                        if name_pat.search(line):
+                            session_active = True
+                            matched_session_name = cand_name
+                            session_line = line.strip()
+                            hw_m = re.search(r"Hardware:\s*([^|]+)", session_line)
+                            if hw_m:
+                                session_hardware = hw_m.group(1).strip()
+                            break
+                    if session_active:
                         break
 
+            effective_session_name = matched_session_name if session_active else cfg.session_name
             if stale:
                 if _attempt == 0:
                     continue
@@ -725,7 +804,7 @@ class ColabManager:
                     "email": email,
                     "expires_in": expires_in,
                     "usage": "",
-                    "session_name": cfg.session_name,
+                    "session_name": effective_session_name,
                     "session_active": session_active,
                     "session_info": session_line,
                     "session_hardware": session_hardware,
@@ -743,7 +822,7 @@ class ColabManager:
                 if session_active:
                     self._mark_gpu_state(
                         True,
-                        session_name=cfg.session_name,
+                        session_name=matched_session_name,
                         orphan=(not self.started_in_this_run),
                     )
                 else:
@@ -752,7 +831,10 @@ class ColabManager:
             elif not logged_in and rc == 0:
                 self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
             elif sessions_failed:
-                if self._status_cache is not None and self._status_cache[1].get("session_name") == cfg.session_name:
+                if self._status_cache is not None and self._status_cache[1].get("session_name") in (
+                    cfg.session_name,
+                    self.active_session_name,
+                ):
                     prev = self._status_cache[1]
                     session_active = bool(prev.get("session_active"))
                     session_line = prev.get("session_info", "")
@@ -767,7 +849,7 @@ class ColabManager:
                 "email": email,
                 "expires_in": expires_in,
                 "usage": "",
-                "session_name": cfg.session_name,
+                "session_name": effective_session_name,
                 "session_active": session_active,
                 "session_info": session_line,
                 "session_hardware": session_hardware,
@@ -856,6 +938,7 @@ class ColabManager:
                     if self._auth_proc is proc:
                         self._auth_proc = None
                         self._set_pending_auth(None)
+                        self.hub.emit_event("status_refresh", {})
                     url_found.set()
 
             self._auth_reader_task = asyncio.create_task(_reader())
@@ -964,9 +1047,21 @@ class ColabManager:
         self.hub.emit_event("status_refresh", {})
         return {"ok": True, "output": out}
 
-    async def stop_session(self, cfg: AppConfig, *, stop_all: bool = False) -> str:
+    async def stop_session(
+        self,
+        cfg: AppConfig,
+        *,
+        stop_all: bool = False,
+        session_name: Optional[str] = None,
+    ) -> str:
         self._status_epoch += 1
-        args = ["stop", "--all"] if stop_all else ["stop", "-s", cfg.session_name]
+        target_session = (
+            (session_name or "").strip()
+            or (self.active_session_name or "").strip()
+            or (cfg.session_name or "").strip()
+            or "ai-cover"
+        )
+        args = ["stop", "--all"] if stop_all else ["stop", "-s", target_session]
         rc, out = await self._run_simple(cfg, args, timeout=30.0, stream_logs=True)
         low_out = (out or "").lower()
         stopped_ok = rc == 0 or any(
@@ -977,7 +1072,7 @@ class ColabManager:
             self.hub.emit_event("status_refresh", {})
             raise RuntimeError(f"停止 Colab 会话失败 (exit={rc}): {(out or '').strip()[-200:]}")
         self.drive_mounted = False
-        self._mark_gpu_state(False, session_name=cfg.session_name, orphan=False)
+        self._mark_gpu_state(False, session_name=target_session, orphan=False)
         self.invalidate_status_cache()
         self.hub.emit_event("status_refresh", {})
         return out or "会话已停止。"

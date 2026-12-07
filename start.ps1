@@ -31,14 +31,7 @@ if ($uvInPath) {
     }
 }
 
-$VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $VenvPython)) {
-    if (-not $UvCmd) {
-        Write-Host "[AI Cover Workflow] 未检测到 uv 包管理器，请先在 PowerShell 中安装：" -ForegroundColor Red
-        Write-Host '  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"' -ForegroundColor Yellow
-        exit 1
-    }
-    Write-Host "[AI Cover Workflow] 首次启动，正在用 uv 创建本地虚拟环境并安装依赖..." -ForegroundColor Yellow
+function Set-BootstrapProxyEnv {
     if ($ProxyUrl) {
         if ($ProxyUrl -match '^https?://') {
             Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
@@ -50,8 +43,41 @@ if (-not (Test-Path $VenvPython)) {
             $env:ALL_PROXY = $ProxyUrl
         }
     }
+}
+
+$VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    if (-not $UvCmd) {
+        Write-Host "[AI Cover Workflow] 未检测到 uv 包管理器，请先在 PowerShell 中安装：" -ForegroundColor Red
+        Write-Host '  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"' -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host "[AI Cover Workflow] 首次启动，正在用 uv 创建本地虚拟环境..." -ForegroundColor Yellow
+    Set-BootstrapProxyEnv
     & $UvCmd venv .venv --python 3.11
     if ($LASTEXITCODE -ne 0) { throw "uv venv 创建虚拟环境失败 (exit=$LASTEXITCODE)" }
+}
+
+$DepsReady = $false
+$prevErrAction = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    & $VenvPython -c "import fastapi, uvicorn, multipart, pydantic" 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { $DepsReady = $true }
+} catch {
+    $DepsReady = $false
+} finally {
+    $ErrorActionPreference = $prevErrAction
+}
+
+if (-not $DepsReady) {
+    if (-not $UvCmd) {
+        Write-Host "[AI Cover Workflow] 虚拟环境缺少依赖且未检测到 uv 包管理器，请先在 PowerShell 中安装：" -ForegroundColor Red
+        Write-Host '  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"' -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host "[AI Cover Workflow] 检测到虚拟环境依赖未完整安装，正在用 uv 安装后端依赖..." -ForegroundColor Yellow
+    Set-BootstrapProxyEnv
     & $UvCmd pip install --python $VenvPython fastapi "uvicorn[standard]" python-multipart pydantic
     if ($LASTEXITCODE -ne 0) { throw "uv pip 安装依赖失败 (exit=$LASTEXITCODE)" }
 }

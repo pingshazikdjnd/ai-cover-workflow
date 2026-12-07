@@ -106,6 +106,57 @@ def safe_applio_wav_name(audio_stem: str, model_tag: str, append_model_name: boo
     return f"{s.rstrip(' _-.')}{tail}"
 
 
+def _resolve_unique_output_name(
+    audio_stem: str,
+    model_tag: str,
+    append_model_name: bool,
+    export_format: str,
+    sub_name: str,
+    used_out_names: set[str],
+) -> tuple[str, str]:
+    wav_name = safe_applio_wav_name(audio_stem, model_tag, append_model_name)
+    ext_lower = export_format.lower()
+    actual_name = str(Path(wav_name).with_suffix(f".{ext_lower}"))
+    if actual_name.lower() in used_out_names:
+        base_stem = Path(wav_name).stem
+        if base_stem.lower().endswith("_output"):
+            stem_head = base_stem[:-7]
+            tail_tag = "_output"
+        else:
+            stem_head = base_stem
+            tail_tag = ""
+
+        def _fit_cand_stem(extra: str) -> str:
+            tail = f"{extra}{tail_tag}"
+            cand_full = f"{stem_head}{tail}.{ext_lower}"
+            if len(cand_full.encode("utf-8")) <= MAX_OUT_UTF8_BYTES and len(cand_full) <= MAX_OUT_CHARS:
+                return f"{stem_head}{tail}"
+            tail_with_ext = f"{tail}.{ext_lower}"
+            avail_b = max(16, MAX_OUT_UTF8_BYTES - len(tail_with_ext.encode("utf-8")))
+            avail_c = max(8, MAX_OUT_CHARS - len(tail_with_ext))
+            s = stem_head[:avail_c]
+            while len(s.encode("utf-8")) > avail_b and s:
+                s = s[:-1]
+            return f"{s.rstrip(' _-.')}{tail}"
+
+        cand_stem = _fit_cand_stem(f"_{sub_name}")
+        cand_name = f"{cand_stem}.{ext_lower}"
+        if cand_name.lower() in used_out_names:
+            seq_idx = 2
+            while True:
+                numbered_stem = _fit_cand_stem(f"_{sub_name}_{seq_idx}")
+                numbered_name = f"{numbered_stem}.{ext_lower}"
+                if numbered_name.lower() not in used_out_names:
+                    cand_stem = numbered_stem
+                    cand_name = numbered_name
+                    break
+                seq_idx += 1
+        wav_name = f"{cand_stem}.wav"
+        actual_name = cand_name
+    used_out_names.add(actual_name.lower())
+    return wav_name, actual_name
+
+
 def _run_main() -> None:
     cfg = json.loads(Path("/tmp/_applio_job_config.json").read_text(encoding="utf-8"))
     folders = cfg["folders"]
@@ -133,6 +184,28 @@ def _run_main() -> None:
     total_failed = 0
     failed_files: list[str] = []
 
+    by_group = {g["group"]: g for g in groups}
+    enabled_keys = {g["group"] for g in groups if g.get("enabled", True)}
+    if "male" in enabled_keys and "female" not in enabled_keys:
+        female_grp = by_group.get("female") or {}
+        female_pth = str(female_grp.get("pth_path") or "")
+        if (not append_model_name) or female_pth:
+            female_tag = Path(female_pth).stem if female_pth else ""
+            female_fmt = str(
+                female_grp.get("export_format")
+                or next((g.get("export_format") for g in groups if g.get("enabled", True) and g.get("export_format")), None)
+                or "WAV"
+            ).upper()
+            for f_audio in list_audio(derev_batch / "女声"):
+                _resolve_unique_output_name(
+                    f_audio.stem,
+                    female_tag,
+                    append_model_name,
+                    female_fmt,
+                    "女声",
+                    used_out_names,
+                )
+
     for grp in groups:
         if not grp.get("enabled", True):
             continue
@@ -154,8 +227,8 @@ def _run_main() -> None:
         index_rate = float(grp.get("index_rate", 0.75))
         volume_envelope = float(grp.get("rms_mix_rate", 0.25))
         protect = float(grp.get("protect", 0.33))
-        f0_method = str(grp.get("f0_method", "rmvpe"))
-        export_format = str(grp.get("export_format", "WAV")).upper()
+        f0_method = str(grp.get("f0_method") or "rmvpe")
+        export_format = str(grp.get("export_format") or "WAV").upper()
         embedder_model = str(grp.get("embedder_model", "contentvec"))
         formant_shifting = bool(grp.get("formant_shifting", False))
         formant_qfrency = float(grp.get("formant_qfrency", 1.0))
@@ -178,48 +251,16 @@ def _run_main() -> None:
         skip_count = 0
         fail_count = 0
         for idx, audio_path in enumerate(audio_files, start=1):
-            wav_name = safe_applio_wav_name(audio_path.stem, model_tag, append_model_name)
-            ext_lower = export_format.lower()
+            wav_name, actual_name = _resolve_unique_output_name(
+                audio_path.stem,
+                model_tag,
+                append_model_name,
+                export_format,
+                sub_name,
+                used_out_names,
+            )
             out_wav_arg = out_batch / wav_name
-            actual_ext_file = out_wav_arg.with_suffix(f".{ext_lower}")
-            if actual_ext_file.name.lower() in used_out_names:
-                base_stem = Path(wav_name).stem
-                if base_stem.lower().endswith("_output"):
-                    stem_head = base_stem[:-7]
-                    tail_tag = "_output"
-                else:
-                    stem_head = base_stem
-                    tail_tag = ""
-
-                def _fit_cand_stem(extra: str) -> str:
-                    tail = f"{extra}{tail_tag}"
-                    cand_full = f"{stem_head}{tail}.{ext_lower}"
-                    if len(cand_full.encode("utf-8")) <= MAX_OUT_UTF8_BYTES and len(cand_full) <= MAX_OUT_CHARS:
-                        return f"{stem_head}{tail}"
-                    tail_with_ext = f"{tail}.{ext_lower}"
-                    avail_b = max(16, MAX_OUT_UTF8_BYTES - len(tail_with_ext.encode("utf-8")))
-                    avail_c = max(8, MAX_OUT_CHARS - len(tail_with_ext))
-                    s = stem_head[:avail_c]
-                    while len(s.encode("utf-8")) > avail_b and s:
-                        s = s[:-1]
-                    return f"{s.rstrip(' _-.')}{tail}"
-
-                cand_stem = _fit_cand_stem(f"_{sub_name}")
-                cand_name = f"{cand_stem}.{ext_lower}"
-                if cand_name.lower() in used_out_names:
-                    seq_idx = 2
-                    while True:
-                        numbered_stem = _fit_cand_stem(f"_{sub_name}_{seq_idx}")
-                        numbered_name = f"{numbered_stem}.{ext_lower}"
-                        if numbered_name.lower() not in used_out_names:
-                            cand_stem = numbered_stem
-                            cand_name = numbered_name
-                            break
-                        seq_idx += 1
-                wav_name = f"{cand_stem}.wav"
-                out_wav_arg = out_batch / wav_name
-                actual_ext_file = out_wav_arg.with_suffix(f".{ext_lower}")
-            used_out_names.add(actual_ext_file.name.lower())
+            actual_ext_file = out_batch / actual_name
             if not overwrite and actual_ext_file.exists() and actual_ext_file.stat().st_size > 1024:
                 log(f"  [{idx}/{len(audio_files)}] [跳过] 已存在: {actual_ext_file.name}")
                 skip_count += 1

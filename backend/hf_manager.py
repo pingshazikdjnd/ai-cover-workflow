@@ -224,14 +224,18 @@ async def inspect_hf_repo(cfg: AppConfig, raw_url: str) -> dict[str, Any]:
     non_train_pths = [f for f in pths if not f["is_training_weight"]]
     pth_pool = sorted(
         non_train_pths or pths,
-        key=lambda x: _epoch_sort_key(x["name"]),
+        key=lambda x: (not x["name"].startswith(("D_", "f0D")), _epoch_sort_key(x["name"])),
         reverse=True,
     )
     train_pths = sorted(
         [f for f in pths if f["is_training_weight"]],
         key=lambda x: x["path"].lower(),
     )
-    ordered_files = pth_pool + train_pths + indexes + zips
+    ordered_files = (
+        (pth_pool + train_pths + indexes + zips)
+        if non_train_pths
+        else (pth_pool + indexes + zips)
+    )
 
     recommended_pth = ""
     recommended_index = ""

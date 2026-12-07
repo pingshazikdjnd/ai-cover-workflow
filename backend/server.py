@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
@@ -323,9 +324,15 @@ def _emergency_shutdown_sync(reason: str = "shutdown") -> None:
     if last_reaper_ts > 0.0 and (now - last_reaper_ts) < 35.0:
         return
 
+    ledger_session = (
+        str(state.get("session_name") or "").strip()
+        if state.get("gpu_active")
+        else ""
+    )
     session_name = (
-        (cfg.session_name if cfg is not None else "")
-        or str(state.get("session_name") or "")
+        (getattr(colab, "active_session_name", None) or "").strip()
+        or ledger_session
+        or (cfg.session_name if cfg is not None else "")
         or "ai-cover"
     )
     proc = None
@@ -368,6 +375,14 @@ def _register_windows_console_handler() -> None:
         pass
 
 
+def _cfg_for_active_stop(cfg: AppConfig, *, stop_all: bool = False) -> AppConfig:
+    """Uses the currently active Colab session name unless stop_all is requested."""
+    active_sess = (getattr(colab, "active_session_name", None) or "").strip()
+    if not stop_all and active_sess and active_sess != cfg.session_name:
+        return cfg.model_copy(update={"session_name": active_sess})
+    return cfg
+
+
 async def _stop_idle_session_safely(cfg: AppConfig, reason: str, warn_msg: str) -> bool:
     global _session_stop_in_progress
     async with _job_lock:
@@ -383,7 +398,7 @@ async def _stop_idle_session_safely(cfg: AppConfig, reason: str, warn_msg: str) 
         _session_stop_in_progress = True
     try:
         hub.log(warn_msg, level="warn")
-        await colab.stop_session(cfg)
+        await colab.stop_session(_cfg_for_active_stop(cfg))
         if colab.gpu_active:
             hub.log("释放 Colab GPU 请求返回但会话仍处于活跃状态，稍后将继续重试停机。", level="warn")
             return False
@@ -984,6 +999,19 @@ async def drive_auth() -> dict[str, Any]:
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再授权或切换云盘账号。",
             )
+        if (
+            colab.pending_auth is not None
+            or getattr(colab, "_auth_starting", 0) > 0
+            or (
+                colab._auth_proc is not None
+                and colab._auth_proc.returncode is None
+                and not getattr(colab, "_mount_in_progress", False)
+            )
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="当前正在等待 Colab 账号授权，请先完成或取消当前授权后再进行云盘授权。",
+            )
         gdrive._auth_starting = getattr(gdrive, "_auth_starting", 0) + 1
     cfg = load_config()
     try:
@@ -1010,6 +1038,15 @@ async def auth_login() -> dict[str, Any]:
             raise HTTPException(
                 status_code=409,
                 detail="当前有任务正在运行或正在挂载 Google Drive，请等待完成后再登录/切号。",
+            )
+        if (
+            gdrive.pending_auth is not None
+            or getattr(gdrive, "_auth_starting", 0) > 0
+            or (gdrive._auth_proc is not None and gdrive._auth_proc.returncode is None)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="当前正在等待 Google Drive 授权，请先完成或取消当前授权后再登录 Colab。",
             )
         colab._auth_starting = getattr(colab, "_auth_starting", 0) + 1
     cfg = load_config()
@@ -1095,7 +1132,7 @@ async def session_stop(stop_all: bool = False) -> dict[str, Any]:
         _session_stop_in_progress = True
         cfg = load_config()
     try:
-        msg = await colab.stop_session(cfg, stop_all=stop_all)
+        msg = await colab.stop_session(_cfg_for_active_stop(cfg, stop_all=stop_all), stop_all=stop_all)
         touch_activity()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1998,7 +2035,13 @@ async def preview_audio(
 ) -> FileResponse:
     touch_activity()
     cfg = load_config()
-    fetch_task = asyncio.create_task(gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path))
+    used_pin = _supports_kwarg(gdrive.fetch_preview_audio, "pin_use")
+    if used_pin:
+        fetch_task = asyncio.create_task(
+            gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path, pin_use=True)
+        )
+    else:
+        fetch_task = asyncio.create_task(gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path))
     disconnected = False
 
     async def _watch_disconnect() -> None:
@@ -2017,16 +2060,34 @@ async def preview_audio(
             await asyncio.sleep(0.05)
 
     watcher = asyncio.create_task(_watch_disconnect())
+    pinned_path: Optional[Path] = None
     try:
         local_path = await fetch_task
+        if not used_pin:
+            gdrive.acquire_preview_use(local_path)
+        pinned_path = local_path
         if disconnected or await request.is_disconnected():
             disconnected = True
             raise asyncio.CancelledError()
-        return FileResponse(local_path, headers={"Cache-Control": "no-store"})
+        resp = FileResponse(
+            local_path,
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(gdrive.release_preview_use, local_path),
+        )
+        pinned_path = None
+        return resp
     except asyncio.CancelledError:
         if not fetch_task.done():
             fetch_task.cancel()
         await _wait_task_handle_release(fetch_task, 5.0)
+        if (
+            used_pin
+            and pinned_path is None
+            and fetch_task.done()
+            and not fetch_task.cancelled()
+            and fetch_task.exception() is None
+        ):
+            gdrive.release_preview_use(fetch_task.result())
         if disconnected:
             raise HTTPException(status_code=499, detail="试听请求已取消")
         raise
@@ -2037,6 +2098,8 @@ async def preview_audio(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
+        if pinned_path is not None:
+            gdrive.release_preview_use(pinned_path)
         if not watcher.done():
             watcher.cancel()
         watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)

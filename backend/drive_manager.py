@@ -454,6 +454,7 @@ class DriveManager:
         self._live_procs: set[asyncio.subprocess.Process] = set()
         self._preview_locks: dict[Path, asyncio.Lock] = {}
         self._preview_cache_index: dict[tuple[str, str], set[Path]] = {}
+        self._preview_in_use: collections.Counter[Path] = collections.Counter()
         self._preview_epoch: int = 0
         self._preview_batch_epochs: dict[tuple[str, str], int] = {}
         self._client_id_warned_jobs: list[str] = []
@@ -1356,6 +1357,7 @@ class DriveManager:
                         self._auth_proc = None
                         self.pending_auth = None
                         self.hub.emit_event("auth_prompt", None)
+                        self.hub.emit_event("status_refresh", {})
                     url_event.set()
 
             self._auth_reader_task = asyncio.create_task(_reader())
@@ -1377,6 +1379,7 @@ class DriveManager:
         files_only: bool = False,
         extra_flags: Optional[list[str]] = None,
         stream_tracker: Optional[_RcloneStreamTracker] = None,
+        timeout: float = 90.0,
     ) -> list[dict[str, Any]]:
         remote = cfg.rclone_remote or "gdrive"
         clean_sub = remote_subpath.strip("/")
@@ -1402,7 +1405,7 @@ class DriveManager:
         rc, out, err = await self._run_rclone(
             cfg,
             args,
-            timeout=90.0,
+            timeout=timeout,
             stream_stderr=(tracker is not None),
             stream_tracker=tracker,
         )
@@ -1807,15 +1810,19 @@ class DriveManager:
                                     level="warn",
                                 )
                             else:
+                                leftover = "、".join(temp_origins.keys())
                                 self.hub.log(
-                                    f"回滚云盘移动失败 ({done_dst} -> {done_src}): {_summarize_rclone_error(rb_err, 200)}",
-                                    level="warn",
+                                    f"回滚云盘移动失败 ({done_dst} -> {done_src})，为防止覆盖原文件已中止后续回滚，请检查残留临时文件（{leftover}）：{_summarize_rclone_error(rb_err, 200)}",
+                                    level="error",
                                 )
+                                break
                         except Exception as rb_exc:
+                            leftover = "、".join(temp_origins.keys())
                             self.hub.log(
-                                f"回滚云盘移动异常 ({done_dst} -> {done_src}): {rb_exc}",
-                                level="warn",
+                                f"回滚云盘移动异常 ({done_dst} -> {done_src})，为防止覆盖原文件已中止后续回滚，请检查残留临时文件（{leftover}）：{rb_exc}",
+                                level="error",
                             )
+                            break
                         if done_dst in temp_origins:
                             temp_origins.pop(done_dst, None)
                             if not temp_origins:
@@ -1844,7 +1851,11 @@ class DriveManager:
                     (old_lock is not None and (old_lock.locked() or bool(getattr(old_lock, "_waiters", None))))
                     or (new_lock is not None and (new_lock.locked() or bool(getattr(new_lock, "_waiters", None))))
                 )
-                if lock_busy or new_path.exists():
+                in_use_busy = (
+                    self._preview_in_use.get(old_path, 0) > 0
+                    or self._preview_in_use.get(new_path, 0) > 0
+                )
+                if lock_busy or in_use_busy or new_path.exists():
                     self.invalidate_preview_cache(kind="dry", batch_name=batch_name)
                     break
                 try:
@@ -1894,7 +1905,12 @@ class DriveManager:
             folder = "/".join(dir_parts)
             by_folder.setdefault(folder, []).append(it)
 
-        def pick_index(folder_items: list[dict[str, Any]], pth_stem: str, is_root: bool) -> str:
+        def pick_index(
+            folder_items: list[dict[str, Any]],
+            pth_stem: str,
+            is_root: bool,
+            model_count: int,
+        ) -> str:
             indexes = sorted(
                 [x for x in folder_items if x["Name"].lower().endswith(".index")],
                 key=lambda x: x["Name"].lower(),
@@ -1919,7 +1935,8 @@ class DriveManager:
                 for x in indexes:
                     if x["Name"].lower().startswith(parent_prefix):
                         return f"{drive_root}/{backup_name}/{x['Path']}"
-            if is_root:
+                return ""
+            if is_root or model_count != 1:
                 return ""
             chosen = next((x for x in indexes if x["Name"].startswith("added_")), indexes[0])
             return f"{drive_root}/{backup_name}/{chosen['Path']}"
@@ -1942,6 +1959,7 @@ class DriveManager:
             preferred = [p for p in pths if not p["Name"].startswith(("G_", "f0G"))]
             chosen_list = preferred if preferred else pths
             is_root = folder == ""
+            model_count = len(chosen_list)
             for p in chosen_list:
                 stem = Path(p["Name"]).stem
                 is_train = p["Name"].startswith(("G_", "f0G"))
@@ -1951,7 +1969,7 @@ class DriveManager:
                         "label": f"{base_label} [训练权重]" if is_train else base_label,
                         "folder": folder,
                         "pth_path": f"{drive_root}/{backup_name}/{p['Path']}",
-                        "index_path": pick_index(f_items, stem, is_root),
+                        "index_path": pick_index(f_items, stem, is_root, model_count),
                         "size_mb": round(p.get("Size", 0) / (1024 * 1024), 1),
                         "is_training_weight": is_train,
                     }
@@ -2019,8 +2037,10 @@ class DriveManager:
         if not expected_map:
             return True
 
+        pending_map: dict[str, tuple[Optional[int], str]] = dict(expected_map)
         clean_remote_dir = remote_dir.strip("/")
-        deadline = time.monotonic() + max(0.0, timeout)
+        total_timeout = max(0.0, timeout)
+        deadline = time.monotonic() + total_timeout
         attempt = 0
 
         def _extract_md5(it: dict[str, Any]) -> str:
@@ -2032,77 +2052,104 @@ class DriveManager:
                 raw_md5 = hashes.get("MD5")
             return str(raw_md5 or "").strip().lower()
 
-        async def _scan_seen() -> dict[str, tuple[int, str]]:
-            seen: dict[str, tuple[int, str]] = {}
-            if clean_remote_dir:
-                items = await self._lsjson(
-                    cfg,
-                    clean_remote_dir,
-                    recursive=True,
-                    files_only=True,
-                    extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
-                )
-                for it in items:
-                    if it.get("IsDir"):
-                        continue
-                    rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
-                    if rel:
-                        seen[rel] = (int(it.get("Size", -1)), _extract_md5(it))
-                return seen
+        def _is_entry_matched(exp_rel: str, entry: Optional[tuple[int, str]]) -> bool:
+            if entry is None:
+                return False
+            exp_size, exp_md5 = pending_map[exp_rel]
+            got_size, got_md5 = entry
+            if exp_size is not None and exp_size >= 0:
+                if got_size != exp_size:
+                    return False
+            elif got_size <= 0:
+                return False
+            if exp_md5 and got_md5 != exp_md5:
+                return False
+            return True
 
-            grouped_dirs: dict[str, bool] = {}
-            for rel in expected_map:
-                parent = posixpath.dirname(rel).strip("/")
-                grouped_dirs[parent] = bool(parent)
-            for sub_dir, _has_sub in grouped_dirs.items():
-                items = await self._lsjson(
-                    cfg,
-                    sub_dir,
-                    recursive=False,
-                    files_only=True,
-                    extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
-                )
-                for it in items:
-                    if it.get("IsDir"):
-                        continue
-                    item_rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
-                    if not item_rel:
-                        continue
-                    full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
-                    seen[full_rel] = (int(it.get("Size", -1)), _extract_md5(it))
-            return seen
+        def _ls_timeout(rem_now: float) -> float:
+            floor = min(5.0, total_timeout)
+            return min(30.0, max(floor, rem_now))
 
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
             attempt += 1
-            all_matched = False
-            try:
-                seen = await _scan_seen()
-                all_matched = True
-                for exp_rel, (exp_size, exp_md5) in expected_map.items():
-                    entry = seen.get(exp_rel)
-                    if entry is None:
-                        all_matched = False
-                        break
-                    got_size, got_md5 = entry
-                    if exp_size is not None and exp_size >= 0:
-                        if got_size != exp_size:
-                            all_matched = False
-                            break
-                    elif got_size <= 0:
-                        all_matched = False
-                        break
-                    if exp_md5 and got_md5 != exp_md5:
-                        all_matched = False
-                        break
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if attempt == 1:
-                    self.hub.log(f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...", level="warn", job_id=job_id)
+            logged_round_warn = False
 
-            if all_matched:
+            if clean_remote_dir:
+                try:
+                    rem_now = max(0.0, deadline - time.monotonic())
+                    items = await self._lsjson(
+                        cfg,
+                        clean_remote_dir,
+                        recursive=True,
+                        files_only=True,
+                        extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
+                        timeout=_ls_timeout(rem_now),
+                    )
+                    seen: dict[str, tuple[int, str]] = {}
+                    for it in items:
+                        if it.get("IsDir"):
+                            continue
+                        rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
+                        if rel:
+                            seen[rel] = (int(it.get("Size", -1)), _extract_md5(it))
+                    for exp_rel in list(pending_map.keys()):
+                        if _is_entry_matched(exp_rel, seen.get(exp_rel)):
+                            pending_map.pop(exp_rel, None)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if attempt == 1:
+                        self.hub.log(
+                            f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
+                            level="warn",
+                            job_id=job_id,
+                        )
+            else:
+                dir_to_rels: dict[str, list[str]] = {}
+                for rel in pending_map:
+                    parent = posixpath.dirname(rel).strip("/")
+                    dir_to_rels.setdefault(parent, []).append(rel)
+                for dir_idx, (sub_dir, rels) in enumerate(dir_to_rels.items()):
+                    if self.hub.is_cancelled(job_id):
+                        raise asyncio.CancelledError()
+                    rem_now = max(0.0, deadline - time.monotonic())
+                    if dir_idx > 0 and total_timeout >= 1.0 and rem_now <= 0:
+                        break
+                    try:
+                        items = await self._lsjson(
+                            cfg,
+                            sub_dir,
+                            recursive=False,
+                            files_only=True,
+                            extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
+                            timeout=_ls_timeout(rem_now),
+                        )
+                        seen_dir: dict[str, tuple[int, str]] = {}
+                        for it in items:
+                            if it.get("IsDir"):
+                                continue
+                            item_rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
+                            if not item_rel:
+                                continue
+                            full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
+                            seen_dir[full_rel] = (int(it.get("Size", -1)), _extract_md5(it))
+                        for exp_rel in rels:
+                            if _is_entry_matched(exp_rel, seen_dir.get(exp_rel)):
+                                pending_map.pop(exp_rel, None)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if attempt == 1 and not logged_round_warn:
+                            logged_round_warn = True
+                            self.hub.log(
+                                f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
+                                level="warn",
+                                job_id=job_id,
+                            )
+
+            if not pending_map:
                 return True
 
             remaining = deadline - time.monotonic()
@@ -2110,7 +2157,7 @@ class DriveManager:
                 return False
             if attempt == 1:
                 self.hub.log(
-                    f"等待 Google Drive 服务端完成落盘同步（{len(expected_map)} 个新文件）...",
+                    f"等待 Google Drive 服务端完成落盘同步（{len(pending_map)} 个新文件）...",
                     job_id=job_id,
                 )
             await asyncio.sleep(min(max(0.0, interval), remaining))
@@ -2204,12 +2251,27 @@ class DriveManager:
             shutil.rmtree(cache_dir, ignore_errors=True)
         self._preview_cache_index.clear()
 
+    def acquire_preview_use(self, path: Path) -> None:
+        self._preview_in_use[path] += 1
+
+    def release_preview_use(self, path: Path) -> None:
+        cur = self._preview_in_use.get(path, 0)
+        if cur <= 1:
+            self._preview_in_use.pop(path, None)
+        else:
+            self._preview_in_use[path] = cur - 1
+
     def _prune_preview_cache(self, keep_path: Path) -> None:
         for lock_path, lock_obj in list(self._preview_locks.items()):
             if lock_path == keep_path:
                 continue
             has_waiters = bool(getattr(lock_obj, "_waiters", None))
-            if not lock_obj.locked() and not has_waiters and not lock_path.exists():
+            if (
+                not lock_obj.locked()
+                and not has_waiters
+                and self._preview_in_use.get(lock_path, 0) <= 0
+                and not lock_path.exists()
+            ):
                 self._preview_locks.pop(lock_path, None)
 
         cache_dir = cfg_mod.UPLOAD_TMP_DIR / "preview_cache"
@@ -2239,6 +2301,8 @@ class DriveManager:
             lock_obj = self._preview_locks.get(p)
             if lock_obj is not None and (lock_obj.locked() or getattr(lock_obj, "_waiters", None)):
                 continue
+            if self._preview_in_use.get(p, 0) > 0:
+                continue
             candidates.append((st.st_mtime_ns, int(st.st_size), p))
 
         if total_count <= self._PREVIEW_CACHE_MAX_FILES and total_bytes <= self._PREVIEW_CACHE_MAX_BYTES:
@@ -2257,7 +2321,12 @@ class DriveManager:
             for tracked in self._preview_cache_index.values():
                 tracked.discard(old_p)
             lock_obj = self._preview_locks.get(old_p)
-            if lock_obj is not None and not lock_obj.locked() and not getattr(lock_obj, "_waiters", None):
+            if (
+                lock_obj is not None
+                and not lock_obj.locked()
+                and not getattr(lock_obj, "_waiters", None)
+                and self._preview_in_use.get(old_p, 0) <= 0
+            ):
                 self._preview_locks.pop(old_p, None)
 
     async def fetch_preview_audio(
@@ -2266,6 +2335,8 @@ class DriveManager:
         kind: Literal["dry", "output"],
         batch_name: str,
         rel_path: str,
+        *,
+        pin_use: bool = False,
     ) -> Path:
         """Downloads a remote dry vocal or finished output to local temp cache for Range-seekable preview."""
         clean_batch, clean_rel, _filename = self._validate_preview_target(kind, batch_name, rel_path)
@@ -2280,6 +2351,12 @@ class DriveManager:
                         continue
                     raise RuntimeError("试听音频缓存已失效，请重新点击试听。")
                 if target_path.is_file() and target_path.stat().st_size > 0:
+                    try:
+                        os.utime(target_path, None)
+                    except OSError:
+                        pass
+                    if pin_use:
+                        self.acquire_preview_use(target_path)
                     self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
                     self._prune_preview_cache(target_path)
                     return target_path
@@ -2316,6 +2393,12 @@ class DriveManager:
                             raise RuntimeError("试听音频下载期间云盘文件已更新，请重新点击试听。")
                     else:
                         os.replace(tmp_part, target_path)
+                        try:
+                            os.utime(target_path, None)
+                        except OSError:
+                            pass
+                        if pin_use:
+                            self.acquire_preview_use(target_path)
                         self._preview_cache_index.setdefault((kind, clean_batch), set()).add(target_path)
                         self._prune_preview_cache(target_path)
                         return target_path

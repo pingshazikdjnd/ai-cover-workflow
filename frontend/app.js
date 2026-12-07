@@ -697,6 +697,17 @@ function syncPreviewButtonsUI(kind) {
   });
 }
 
+function buildPreviewAudioUrl(kind, batchName, relPath, cacheVer = 0) {
+  return `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(batchName)}&rel_path=${encodeURIComponent(relPath)}&v=${cacheVer}`;
+}
+
+function clearPreviewReloadHandler(slot, audioEl) {
+  if (slot._reloadHandler && audioEl) {
+    try { audioEl.removeEventListener("loadedmetadata", slot._reloadHandler); } catch (_) {}
+  }
+  slot._reloadHandler = null;
+}
+
 function stopPreview(kind, hideBar = true) {
   const slot = state.preview[kind];
   const refs = getPreviewRefs(kind);
@@ -705,6 +716,7 @@ function stopPreview(kind, hideBar = true) {
     try { slot.abort.abort(); } catch (_) {}
     slot.abort = null;
   }
+  clearPreviewReloadHandler(slot, refs.audioEl);
   slot.key = "";
   slot.relPath = "";
   slot.batch = "";
@@ -732,7 +744,15 @@ async function togglePreviewAudio(kind, key, relPath, title) {
 
   const slot = state.preview[kind];
   const refs = getPreviewRefs(kind);
-  if (slot.key === key && slot.batch === state.activeBatch && refs.audioEl && refs.audioEl.getAttribute("src")) {
+  const url = buildPreviewAudioUrl(kind, state.activeBatch, relPath, slot.cacheVer || 0);
+  const curSrc = refs.audioEl ? refs.audioEl.getAttribute("src") : "";
+  if (
+    slot.key === key
+    && slot.relPath === relPath
+    && slot.batch === state.activeBatch
+    && refs.audioEl
+    && curSrc === url
+  ) {
     if (refs.audioEl.paused) {
       try {
         await refs.audioEl.play();
@@ -749,6 +769,7 @@ async function togglePreviewAudio(kind, key, relPath, title) {
   if (slot.abort) {
     try { slot.abort.abort(); } catch (_) {}
   }
+  clearPreviewReloadHandler(slot, refs.audioEl);
   const abortCtrl = new AbortController();
   slot.seq = seq;
   slot.abort = abortCtrl;
@@ -767,8 +788,6 @@ async function togglePreviewAudio(kind, key, relPath, title) {
   }
   syncPreviewButtonsUI(kind);
 
-  const ver = slot.cacheVer || 0;
-  const url = `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(state.activeBatch)}&rel_path=${encodeURIComponent(relPath)}&v=${ver}`;
   try {
     const probe = await fetch(url, {
       headers: { Range: "bytes=0-0" },
@@ -1368,8 +1387,42 @@ async function saveGenderGrouping() {
           }
         }
         if (matched) {
-          previewSlot.key = dryKey(matched);
-          previewSlot.relPath = matched.rel_path || matched.filename;
+          const oldRelPath = previewSlot.relPath;
+          const nextKey = dryKey(matched);
+          const nextRelPath = matched.rel_path || matched.filename;
+          previewSlot.key = nextKey;
+          previewSlot.relPath = nextRelPath;
+          const dryRefs = getPreviewRefs("dry");
+          if (oldRelPath !== nextRelPath && dryRefs.audioEl) {
+            if (previewSlot.abort) {
+              togglePreviewAudio("dry", nextKey, nextRelPath, previewSlot.title || extractSongTitle(matched.filename));
+            } else if (dryRefs.audioEl.getAttribute("src")) {
+              const audioEl = dryRefs.audioEl;
+              const wasPlaying = !audioEl.paused && !audioEl.ended;
+              const resumeTime = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
+              const nextUrl = buildPreviewAudioUrl("dry", reqBatch, nextRelPath, previewSlot.cacheVer || 0);
+              const expectedSeq = previewSlot.seq;
+              clearPreviewReloadHandler(previewSlot, audioEl);
+              const onLoaded = () => {
+                if (previewSlot._reloadHandler === onLoaded) {
+                  previewSlot._reloadHandler = null;
+                }
+                if (previewSlot.seq !== expectedSeq || previewSlot.key !== nextKey) return;
+                if (resumeTime > 0 && (!Number.isFinite(audioEl.duration) || resumeTime < audioEl.duration)) {
+                  try {
+                    audioEl.currentTime = resumeTime;
+                  } catch (_) {}
+                }
+                if (wasPlaying) {
+                  audioEl.play().catch(() => {});
+                }
+              };
+              previewSlot._reloadHandler = onLoaded;
+              audioEl.addEventListener("loadedmetadata", onLoaded, { once: true });
+              audioEl.src = nextUrl;
+              audioEl.load();
+            }
+          }
         } else {
           stopPreview("dry");
         }
