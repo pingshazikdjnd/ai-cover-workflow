@@ -139,6 +139,7 @@ _RCLONE_SIZE_UNITS: dict[str, int] = {
     "pb": 1000**5,
 }
 SUBPROC_LIMIT = 1024 * 1024
+_RCLONE_WIN_LOCAL_TRANS = str.maketrans('<>:"/\\|?*', '＜＞：＂／＼｜？＊')
 
 
 def _parse_rclone_size_pair(transferred: str) -> Optional[tuple[int, int]]:
@@ -519,6 +520,25 @@ class DriveManager:
         except Exception:
             return ""
 
+    def _read_remote_token_expiry(self, remote: str) -> str:
+        if not RCLONE_CONF.exists():
+            return ""
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(RCLONE_CONF, encoding="utf-8")
+            raw_token = cp.get(remote, "token", fallback="").strip()
+            if not raw_token:
+                return ""
+            return str(json.loads(raw_token).get("expiry") or "").strip()
+        except Exception:
+            return ""
+
+    def _read_remote_token_state(self, remote: str) -> tuple[str, str]:
+        return (
+            self._read_remote_access_token(remote),
+            self._read_remote_token_expiry(remote),
+        )
+
     async def _fetch_drive_user_email(self, cfg: AppConfig) -> Optional[str]:
         remote = cfg.rclone_remote or "gdrive"
         access_token = self._read_remote_access_token(remote)
@@ -692,22 +712,14 @@ class DriveManager:
         env = os.environ.copy()
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["no_proxy"] = "127.0.0.1,localhost"
+        for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env.pop(k, None)
         proxy = (cfg.proxy_url or "").strip()
-        if proxy:
-            if proxy.lower().startswith(("http://", "https://")):
-                env.pop("ALL_PROXY", None)
-                env.pop("all_proxy", None)
-                env["HTTP_PROXY"] = proxy
-                env["HTTPS_PROXY"] = proxy
-                env["http_proxy"] = proxy
-                env["https_proxy"] = proxy
-            else:
-                env["ALL_PROXY"] = proxy
-                env["HTTP_PROXY"] = proxy
-                env["HTTPS_PROXY"] = proxy
-        else:
-            for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                env.pop(k, None)
+        if proxy and proxy.lower().startswith(("http://", "https://")):
+            env["HTTP_PROXY"] = proxy
+            env["HTTPS_PROXY"] = proxy
+            env["http_proxy"] = proxy
+            env["https_proxy"] = proxy
         return env
 
     def _base_args(self, cfg: AppConfig) -> list[str]:
@@ -735,9 +747,11 @@ class DriveManager:
         if not cp.has_section(section):
             cp.add_section(section)
         cp.set(section, "type", "drive")
-        cp.set(section, "scope", "drive")
+        if not cp.has_option(section, "scope") or not cp.get(section, "scope", fallback="").strip():
+            cp.set(section, "scope", "drive")
         cp.set(section, "token", token_json.strip())
-        cp.set(section, "team_drive", "")
+        if not cp.has_option(section, "team_drive"):
+            cp.set(section, "team_drive", "")
         client_id = (cfg.rclone_client_id or "").strip()
         client_secret = (cfg.rclone_client_secret or "").strip()
         if client_id and client_secret:
@@ -759,7 +773,14 @@ class DriveManager:
                 cp.write(fp)
                 fp.flush()
                 os.fsync(fp.fileno())
-            os.replace(tmp_path, RCLONE_CONF)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, RCLONE_CONF)
+                    break
+                except (PermissionError, OSError):
+                    if attempt >= 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -767,7 +788,7 @@ class DriveManager:
         self.invalidate_cache()
         self.invalidate_preview_cache()
 
-    def _token_needs_refresh(self, remote: str, leeway_sec: float = 120.0) -> bool:
+    def _token_needs_refresh(self, remote: str, leeway_sec: float = 9.0) -> bool:
         if not RCLONE_CONF.exists():
             return False
         cp = configparser.ConfigParser(interpolation=None)
@@ -821,11 +842,14 @@ class DriveManager:
                 return
             if not self._token_needs_refresh(remote):
                 return
+            before_state = self._read_remote_token_state(remote)
             try:
                 rc, _out, err = await self._exec_rclone(
                     cfg, ["about", f"{remote}:", "--json"], timeout=35.0
                 )
-                if rc != 0:
+                after_state = self._read_remote_token_state(remote)
+                token_advanced = after_state != before_state
+                if rc != 0 or not token_advanced:
                     self._last_token_refresh_fail_ts = time.monotonic()
                 else:
                     self._last_token_refresh_fail_ts = 0.0
@@ -1133,7 +1157,11 @@ class DriveManager:
             prev_token_fp = self._status_token_fp
             token_fp = self._read_remote_token_fingerprint(remote)
             try:
-                rc, out, err = await self._run_rclone(cfg, ["about", f"{remote}:", "--json"], timeout=35.0)
+                if self._token_needs_refresh(remote):
+                    async with self._token_refresh_lock:
+                        rc, out, err = await self._run_rclone(cfg, ["about", f"{remote}:", "--json"], timeout=35.0)
+                else:
+                    rc, out, err = await self._run_rclone(cfg, ["about", f"{remote}:", "--json"], timeout=35.0)
                 if rc != 0:
                     post_token_fp = self._read_remote_token_fingerprint(remote)
                     token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
@@ -1283,12 +1311,14 @@ class DriveManager:
                 cmd.extend([cfg.rclone_client_id.strip(), cfg.rclone_client_secret.strip()])
 
             self.hub.log("正在启动 Google Drive 直连授权（浏览器将自动打开）...", level="info")
+            auth_env = self._build_env(cfg)
+            auth_env["RCLONE_CONFIG"] = str(RCLONE_CONF)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=self._build_env(cfg),
+                env=auth_env,
                 limit=SUBPROC_LIMIT,
             )
             self._auth_proc = proc
@@ -1320,28 +1350,56 @@ class DriveManager:
                     if rc == 0:
                         m_tok = TOKEN_BLOCK_RE.search(full)
                         if m_tok and is_current:
-                            allowed = (
-                                can_commit_token()
-                                if can_commit_token is not None
-                                else (self.hub.active_job_id is None)
-                            )
-                            if allowed:
-                                self._write_remote_token(cfg, m_tok.group(1))
-                                self.hub.log("Google Drive 直连授权成功！现在无需开 GPU 即可直接读写云盘。", level="success")
-                                self.hub.emit_event("status_refresh", {})
-                            else:
-                                self.hub.log(
-                                    "检测到当前仍有任务正在运行或挂载云盘，已拒绝写入新的 Google Drive 授权令牌以免账号混用。",
-                                    level="error",
+                            async with self._token_refresh_lock:
+                                allowed = (
+                                    can_commit_token()
+                                    if can_commit_token is not None
+                                    else (self.hub.active_job_id is None)
                                 )
+                                if allowed and self._auth_proc is proc:
+                                    stale_procs = [
+                                        p
+                                        for p in list(self._live_procs)
+                                        if p is not proc and getattr(p, "returncode", None) is None
+                                    ]
+                                    if stale_procs:
+                                        await asyncio.gather(
+                                            *(kill_proc_tree_async(p, hub=self.hub) for p in stale_procs),
+                                            return_exceptions=True,
+                                        )
+                                        for p in stale_procs:
+                                            self._live_procs.discard(p)
+                                    self._write_remote_token(cfg, m_tok.group(1))
+                                    self.hub.log("Google Drive 直连授权成功！现在无需开 GPU 即可直接读写云盘。", level="success")
+                                    self.hub.emit_event("status_refresh", {})
+                                elif not allowed:
+                                    self.hub.log(
+                                        "检测到当前仍有任务正在运行或挂载云盘，已拒绝写入新的 Google Drive 授权令牌以免账号混用。",
+                                        level="error",
+                                    )
                         elif not m_tok:
                             self.hub.log("授权结束但未解析到令牌，请重试。", level="error")
                     elif is_current:
                         tail = " | ".join(ln.strip() for ln in collected[-3:] if ln.strip())
-                        self.hub.log(
-                            f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
-                            level="warn",
-                        )
+                        low_full = full.lower()
+                        if any(
+                            tok in low_full
+                            for tok in (
+                                "53682",
+                                "address already in use",
+                                "only one usage of each socket address",
+                            )
+                        ):
+                            self.hub.log(
+                                f"Google Drive 授权失败：本地回调端口 127.0.0.1:53682 被其他进程占用，请先关闭占用该端口的程序后再试。"
+                                + (f" ({tail})" if tail else ""),
+                                level="error",
+                            )
+                        else:
+                            self.hub.log(
+                                f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
+                                level="warn",
+                            )
                 except asyncio.TimeoutError:
                     self.hub.log(f"Google Drive 授权等待超时（{timeout:.0f}s），已终止授权进程。", level="warn")
                     await kill_proc_tree_async(proc, hub=self.hub)
@@ -1714,7 +1772,20 @@ class DriveManager:
         remote = cfg.rclone_remote or "gdrive"
         base = f"{cfg.folders.dereverb_dir.strip('/')}/{batch_name.strip('/')}"
         cur = await self.list_dry_vocals(cfg, batch_name)
-        by_rel = {f["rel_path"]: f for f in cur["files"]}
+        dup_rels: list[str] = []
+        seen_rels: set[str] = set()
+        by_rel: dict[str, dict[str, Any]] = {}
+        for f in cur["files"]:
+            rel_p = f["rel_path"]
+            if rel_p in seen_rels and rel_p not in dup_rels:
+                dup_rels.append(rel_p)
+            seen_rels.add(rel_p)
+            by_rel[rel_p] = f
+        if dup_rels:
+            self.hub.log(
+                f"⚠️ Google Drive 批次 `{batch_name}` 存在同路径同名重复文件（{', '.join(dup_rels[:5])}），移动前建议清理多余副本以免覆盖或错配。",
+                level="warn",
+            )
         by_filename: dict[str, list[dict[str, Any]]] = {}
         for f in cur["files"]:
             by_filename.setdefault(f["filename"], []).append(f)
@@ -2052,24 +2123,26 @@ class DriveManager:
                 raw_md5 = hashes.get("MD5")
             return str(raw_md5 or "").strip().lower()
 
-        def _is_entry_matched(exp_rel: str, entry: Optional[tuple[int, str]]) -> bool:
-            if entry is None:
+        def _is_entry_matched(exp_rel: str, entries: Optional[list[tuple[int, str]]]) -> bool:
+            if not entries:
                 return False
             exp_size, exp_md5 = pending_map[exp_rel]
-            got_size, got_md5 = entry
-            if exp_size is not None and exp_size >= 0:
-                if got_size != exp_size:
-                    return False
-            elif got_size <= 0:
-                return False
-            if exp_md5 and got_md5 != exp_md5:
-                return False
-            return True
+            for got_size, got_md5 in entries:
+                if exp_size is not None and exp_size >= 0:
+                    if got_size != exp_size:
+                        continue
+                elif got_size <= 0:
+                    continue
+                if exp_md5 and got_md5 != exp_md5:
+                    continue
+                return True
+            return False
 
         def _ls_timeout(rem_now: float) -> float:
             floor = min(5.0, total_timeout)
             return min(30.0, max(floor, rem_now))
 
+        warned_dups: set[str] = set()
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
@@ -2087,13 +2160,21 @@ class DriveManager:
                         extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
                         timeout=_ls_timeout(rem_now),
                     )
-                    seen: dict[str, tuple[int, str]] = {}
+                    seen: dict[str, list[tuple[int, str]]] = {}
                     for it in items:
                         if it.get("IsDir"):
                             continue
                         rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
                         if rel:
-                            seen[rel] = (int(it.get("Size", -1)), _extract_md5(it))
+                            bucket = seen.setdefault(rel, [])
+                            bucket.append((int(it.get("Size", -1)), _extract_md5(it)))
+                            if len(bucket) == 2 and rel not in warned_dups:
+                                warned_dups.add(rel)
+                                self.hub.log(
+                                    f"⚠️ Google Drive 同目录存在同名重复文件 `{rel}`，落盘核验将匹配其中符合大小与 MD5 的条目。",
+                                    level="warn",
+                                    job_id=job_id,
+                                )
                     for exp_rel in list(pending_map.keys()):
                         if _is_entry_matched(exp_rel, seen.get(exp_rel)):
                             pending_map.pop(exp_rel, None)
@@ -2126,7 +2207,7 @@ class DriveManager:
                             extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
                             timeout=_ls_timeout(rem_now),
                         )
-                        seen_dir: dict[str, tuple[int, str]] = {}
+                        seen_dir: dict[str, list[tuple[int, str]]] = {}
                         for it in items:
                             if it.get("IsDir"):
                                 continue
@@ -2134,7 +2215,15 @@ class DriveManager:
                             if not item_rel:
                                 continue
                             full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
-                            seen_dir[full_rel] = (int(it.get("Size", -1)), _extract_md5(it))
+                            bucket = seen_dir.setdefault(full_rel, [])
+                            bucket.append((int(it.get("Size", -1)), _extract_md5(it)))
+                            if len(bucket) == 2 and full_rel not in warned_dups:
+                                warned_dups.add(full_rel)
+                                self.hub.log(
+                                    f"⚠️ Google Drive 同目录存在同名重复文件 `{full_rel}`，落盘核验将匹配其中符合大小与 MD5 的条目。",
+                                    level="warn",
+                                    job_id=job_id,
+                                )
                         for exp_rel in rels:
                             if _is_entry_matched(exp_rel, seen_dir.get(exp_rel)):
                                 pending_map.pop(exp_rel, None)
@@ -2429,8 +2518,32 @@ class DriveManager:
         if not remote_files:
             raise RuntimeError(f"云盘目录 {out_name}/{clean_batch}/ 中暂无可下载的翻唱成品。")
 
+        valid_exts = AUDIO_EXTS | {
+            Path(str(f.get("filename") or "")).suffix.lower()
+            for f in remote_files
+            if f.get("filename")
+        }
+
+        def _snapshot_local_audio() -> dict[str, tuple[int, int]]:
+            snap: dict[str, tuple[int, int]] = {}
+            try:
+                for p in dest_dir.iterdir():
+                    if not p.is_file() or p.name.endswith(".part"):
+                        continue
+                    if p.suffix.lower() not in valid_exts:
+                        continue
+                    try:
+                        st = p.stat()
+                        snap[p.name] = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+            return snap
+
         src = f"{remote}:{out_name}/{clean_batch}"
         dest_dir.mkdir(parents=True, exist_ok=True)
+        before_snap = _snapshot_local_audio()
         self.hub.log(
             f"Google Drive 4 线程高速直下（共 {len(remote_files)} 首）：{out_name}/{clean_batch}/ -> {dest_dir}",
             job_id=job_id,
@@ -2469,6 +2582,24 @@ class DriveManager:
             raise asyncio.CancelledError()
         if rc != 0:
             raise RuntimeError(f"从 Google Drive 下载失败: {_summarize_rclone_error(err, 500)}")
-        remote_names = {f["filename"] for f in remote_files}
-        downloaded = [name for name in remote_names if (dest_dir / name).is_file()]
-        return {"ok": True, "local_dir": str(dest_dir), "file_count": len(downloaded)}
+        after_snap = _snapshot_local_audio()
+        remote_names = {f["filename"] for f in remote_files if f.get("filename")}
+        matched_local: set[str] = set()
+        for name in remote_names:
+            try:
+                if (dest_dir / name).is_file():
+                    matched_local.add(name)
+                    continue
+            except OSError:
+                pass
+            win_escaped = name.translate(_RCLONE_WIN_LOCAL_TRANS)
+            if win_escaped != name:
+                try:
+                    if (dest_dir / win_escaped).is_file():
+                        matched_local.add(win_escaped)
+                except OSError:
+                    pass
+        for fname, meta in after_snap.items():
+            if fname not in matched_local and before_snap.get(fname) != meta:
+                matched_local.add(fname)
+        return {"ok": True, "local_dir": str(dest_dir), "file_count": min(len(remote_files), len(matched_local))}

@@ -412,7 +412,7 @@ function updateGuideAndFocus() {
   if (st && st.installed === false) {
     badge.textContent = "缺少组件";
     title.textContent = "云盘已就绪，还缺少 google-colab-cli（Colab GPU 算力组件）";
-    desc.textContent = "点击右侧按钮将通过 uv 一键安装 google-colab-cli + pysocks，装完即可登录 Google 账号使用 T4 GPU。";
+    desc.textContent = "点击右侧按钮将通过 uv 一键安装 google-colab-cli，装完即可登录 Google 账号使用 T4 GPU。";
     addGuideBtn("一键安装 colab-cli", "btn-primary", installColabTool);
     return;
   }
@@ -621,10 +621,25 @@ function renderGpuGuardBanner() {
   if (!banner) return;
   const running = !!(state.activeJob && state.activeJob.status === "running");
   const gpuOnline = !!(state.status?.session_active);
-  if (running || !gpuOnline) {
+  const hasUnmanagedOrphan = Array.isArray(state.status?.orphan_endpoints) && state.status.orphan_endpoints.length > 0;
+  const keepaliveBtn = $("btnGpuKeepalive");
+  if (running || (!gpuOnline && !hasUnmanagedOrphan)) {
     banner.classList.add("hidden");
+    if (keepaliveBtn) keepaliveBtn.classList.remove("hidden");
     return;
   }
+  if (hasUnmanagedOrphan && !gpuOnline) {
+    const epText = state.status.orphan_endpoints
+      .map((item) => (item?.hardware ? `${item.endpoint} (${item.hardware})` : item?.endpoint))
+      .filter(Boolean)
+      .join("、");
+    banner.classList.remove("hidden");
+    $("gpuGuardTitle").textContent = "检测到 Colab 服务端未托管孤儿会话 `[?]`";
+    $("gpuGuardMsg").textContent = `发现无法复用的服务端孤儿运行时：${epText}。请点击右侧立即释放，避免持续扣额或触发新建报错 412。`;
+    if (keepaliveBtn) keepaliveBtn.classList.add("hidden");
+    return;
+  }
+  if (keepaliveBtn) keepaliveBtn.classList.remove("hidden");
   if (state.gpuIdleRemaining != null) {
     banner.classList.remove("hidden");
     $("gpuGuardTitle").textContent = "Colab GPU 空闲自动释放倒计时";
@@ -643,6 +658,7 @@ function renderGpuGuardBanner() {
 }
 
 function notifyUserActivity(force = false) {
+  const hasUnmanagedOrphan = Array.isArray(state.status?.orphan_endpoints) && state.status.orphan_endpoints.length > 0;
   const gpuOnline = !!(state.status?.session_active || state.status?.gpu_active);
   if (!gpuOnline) return;
   const hasGuard = state.gpuIdleRemaining != null || !!state.status?.orphan_detected;
@@ -651,7 +667,9 @@ function notifyUserActivity(force = false) {
   state.lastKeepaliveSentAt = now;
   if (hasGuard) {
     state.gpuIdleRemaining = null;
-    if (state.status) state.status.orphan_detected = false;
+    if (state.status && !(hasUnmanagedOrphan && !state.status.session_active)) {
+      state.status.orphan_detected = false;
+    }
     renderGpuGuardBanner();
   }
   api("/api/session/keepalive", { method: "POST" }).catch(() => {});
@@ -1023,8 +1041,9 @@ function renderStatus(status, activeJob, recentJobs = null) {
     && (curBatchObj.deharmony_count || 0) === 0
     && (curBatchObj.dereverb_total || 0) === 0
   );
+  const hasUnmanagedOrphan = Array.isArray(status?.orphan_endpoints) && status.orphan_endpoints.length > 0;
   $("btnStartSession").disabled = running || !status?.logged_in || !!status?.pending_auth;
-  $("btnStopSession").disabled = running || !colabInstalled || !status?.session_active;
+  $("btnStopSession").disabled = running || !colabInstalled || (!status?.session_active && !hasUnmanagedOrphan);
   $("btnUploadSongs").disabled = !driveReady;
   $("btnUploadModel").disabled = !driveReady;
   $("btnRunUvr").disabled = state.savingGrouping || !(computeReady && state.activeBatch && !isKnownEmptyBatch);
@@ -2223,12 +2242,22 @@ function bindEvents() {
       return installColabTool();
     }
     try {
+      let loginUrl = "/api/auth/login";
       if (state.status?.logged_in) {
         if (!confirm(`当前已登录 ${state.status.email}，要退出并切换其他 Google 账号吗？`)) return;
         await api("/api/auth/logout", { method: "POST" });
         state.autoLoadedOnce = false;
+      } else if (state.status?.error || state.status?.checking) {
+        if (confirm("当前 Colab 登录状态异常或尚未确认，是否先清除本地可能残留的旧账号凭据再登录？")) {
+          loginUrl = "/api/auth/login?force_relogin=true";
+          state.autoLoadedOnce = false;
+        }
       }
-      const res = await api("/api/auth/login", { method: "POST" });
+      const res = await api(loginUrl, { method: "POST" });
+      if (res.reused_existing && !res.pending_auth) {
+        toast("检测到本地已有登录凭据已自动复用，如需换号请在设置中先退出登录");
+        refreshStatus();
+      }
       if (res.pending_auth) {
         $("settingsModal").classList.add("hidden");
         renderAuthBanner(res.pending_auth);
@@ -2274,9 +2303,13 @@ function bindEvents() {
 
   $("btnStopSession").onclick = async () => {
     try {
-      await api("/api/session/stop", { method: "POST" });
+      const hasUnmanagedOrphan = Array.isArray(state.status?.orphan_endpoints) && state.status.orphan_endpoints.length > 0;
+      await api(hasUnmanagedOrphan ? "/api/session/stop?stop_all=true" : "/api/session/stop", { method: "POST" });
       state.gpuIdleRemaining = null;
-      if (state.status) state.status.orphan_detected = false;
+      if (state.status) {
+        state.status.orphan_detected = false;
+        state.status.orphan_endpoints = [];
+      }
       renderGpuGuardBanner();
       toast("已释放 GPU");
       refreshStatus();
@@ -2558,7 +2591,14 @@ function bindEvents() {
       state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
       syncConfigToUI(false);
       closeModal();
-      toast("设置已保存");
+      if (res.reauth_required) {
+        toast("设置已保存；请重新点击【云盘授权】使新凭据生效");
+        if (confirm("自定义 Google Drive Client ID / Secret 已变更，现有云盘令牌仍绑定旧凭据。\n\n是否立即重新打开【云盘授权】使其生效？")) {
+          $("btnDriveAuth").click();
+        }
+      } else {
+        toast("设置已保存");
+      }
       refreshStatus();
     } catch (err) {
       toast(err.message, "err");

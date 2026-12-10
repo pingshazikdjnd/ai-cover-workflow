@@ -51,7 +51,7 @@ flowchart LR
    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    ```
 2. **`rclone` 与 `google-colab-cli`（自动安装，无需手动提前下载）**
-   - 首次双击 `start.bat` 时，脚本会自动从 [rclone 官网](https://downloads.rclone.org/) 下载最新 Windows 版解压至 `bin\rclone.exe`，并通过 `uv` 自动安装 `google-colab-cli --with pysocks`。
+   - 首次双击 `start.bat` 时，脚本会自动从 [rclone 官网](https://downloads.rclone.org/) 下载最新 Windows 版解压至 `bin\rclone.exe`，并通过 `uv` 自动安装 `google-colab-cli`。
    - 若网络需要代理才能下载，直接打开网页控制台 → 右上角 **⚙ 设置** 填入本地 HTTP 代理 → 点击顶部 **「一键下载官方 rclone」** / **「一键安装 colab-cli」** 即可（也可手动放入 `bin\rclone.exe` 或 `winget install Rclone.Rclone`）。
 
 ---

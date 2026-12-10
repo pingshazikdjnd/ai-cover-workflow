@@ -1278,7 +1278,8 @@ def test_token_refresh_lock_and_gender_grouping_rel_path(
     monkeypatch.setattr(dm_mod, "RCLONE_CONF", rclone_conf)
     cfg = cfg_mod.load_config()
 
-    near_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)).isoformat()
+    # < 9s aligns with rclone / golang.org/x/oauth2 10s defaultExpiryDelta refresh window
+    near_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5)).isoformat()
     far_exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=3600)).isoformat()
     gdrive._write_remote_token(cfg, json.dumps({"access_token": "old", "expiry": near_exp}))
 

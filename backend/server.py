@@ -861,7 +861,18 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     else:
         new_cfg.rclone_client_secret = incoming_secret
 
+    if bool(new_cfg.rclone_client_id) != bool(new_cfg.rclone_client_secret):
+        raise HTTPException(
+            status_code=400,
+            detail="自定义 rclone Client ID 与 Client Secret 必须同时填写或同时留空。",
+        )
+
     saved = save_config(new_cfg)
+    creds_changed = (
+        old_cfg.rclone_client_id != saved.rclone_client_id
+        or old_cfg.rclone_client_secret != saved.rclone_client_secret
+    )
+    reauth_required = bool(creds_changed and gdrive._has_remote(saved.rclone_remote or "gdrive"))
     drive_settings_changed = (
         old_cfg.proxy_url != saved.proxy_url
         or old_cfg.rclone_remote != saved.rclone_remote
@@ -888,8 +899,17 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     ):
         colab.invalidate_status_cache()
     hub.log("配置已保存。", level="success")
+    if reauth_required:
+        hub.log(
+            "检测到自定义 Google Drive Client ID / Secret 已变更，请重新点击顶部【云盘授权】以使新凭据生效。",
+            level="warn",
+        )
     masked_cfg, has_secret = _masked_config_payload(saved)
-    return {"config": masked_cfg, "has_rclone_client_secret": has_secret}
+    return {
+        "config": masked_cfg,
+        "has_rclone_client_secret": has_secret,
+        "reauth_required": reauth_required,
+    }
 
 
 @app.get("/api/status")
@@ -911,12 +931,14 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
             "error": str(colab_res),
             "gpu_active": colab.gpu_active,
             "orphan_detected": colab.orphan_detected,
+            "orphan_endpoints": list(getattr(colab, "orphan_endpoints", []) or []),
         }
     else:
         status = colab_res
         status["pending_auth"] = colab.pending_auth or gdrive.pending_auth
         status["gpu_active"] = colab.gpu_active
         status["orphan_detected"] = colab.orphan_detected
+        status["orphan_endpoints"] = list(getattr(colab, "orphan_endpoints", []) or [])
 
     global _last_mismatch_log_pair
     if isinstance(drive_res, Exception):
@@ -1032,7 +1054,7 @@ async def drive_auth() -> dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-async def auth_login() -> dict[str, Any]:
+async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
     async with _job_lock:
         if _cancel_in_progress or _session_stop_in_progress or _grouping_in_progress or hub.active_job_id is not None or colab._mount_in_progress:
             raise HTTPException(
@@ -1051,6 +1073,26 @@ async def auth_login() -> dict[str, Any]:
         colab._auth_starting = getattr(colab, "_auth_starting", 0) + 1
     cfg = load_config()
     try:
+        if force_relogin:
+            try:
+                await colab.logout(cfg)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            except RuntimeError as exc:
+                msg_low = str(exc).lower()
+                if not any(
+                    tok in msg_low
+                    for tok in (
+                        "not logged in",
+                        "not authenticated",
+                        "not signed in",
+                        "already logged out",
+                        "no credentials",
+                        "unauthenticated",
+                        "未登录",
+                    )
+                ):
+                    raise HTTPException(status_code=502, detail=str(exc))
         return await colab.start_oauth_login(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

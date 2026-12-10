@@ -32,16 +32,14 @@ if ($uvInPath) {
 }
 
 function Set-BootstrapProxyEnv {
-    if ($ProxyUrl) {
-        if ($ProxyUrl -match '^https?://') {
-            Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
-            Remove-Item Env:all_proxy -ErrorAction SilentlyContinue
-            $env:NO_PROXY = "127.0.0.1,localhost"
-            $env:HTTP_PROXY = $ProxyUrl
-            $env:HTTPS_PROXY = $ProxyUrl
-        } else {
-            $env:ALL_PROXY = $ProxyUrl
-        }
+    Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
+    Remove-Item Env:all_proxy -ErrorAction SilentlyContinue
+    if ($ProxyUrl -and ($ProxyUrl -match '^https?://')) {
+        $env:NO_PROXY = "127.0.0.1,localhost"
+        $env:HTTP_PROXY = $ProxyUrl
+        $env:HTTPS_PROXY = $ProxyUrl
+        $env:http_proxy = $ProxyUrl
+        $env:https_proxy = $ProxyUrl
     }
 }
 
@@ -132,7 +130,7 @@ if (-not (Get-Command colab -ErrorAction SilentlyContinue) -and -not (Test-Path 
                 $env:HTTP_PROXY = $ProxyUrl
                 $env:HTTPS_PROXY = $ProxyUrl
             }
-            & $UvCmd tool install google-colab-cli --with pysocks
+            & $UvCmd tool install "google-colab-cli>=0.8.1,<0.9.0"
             if ($LASTEXITCODE -ne 0) {
                 throw "exit=$LASTEXITCODE"
             }
@@ -140,7 +138,7 @@ if (-not (Get-Command colab -ErrorAction SilentlyContinue) -and -not (Test-Path 
             Write-Host "[提示] 自动安装 colab-cli 失败，可在网页打开后点击顶部【一键安装 colab-cli】或先配置代理。" -ForegroundColor Yellow
         }
     } else {
-        Write-Host "[提示] 未检测到 google-colab-cli，请安装 uv 后运行：uv tool install google-colab-cli --with pysocks" -ForegroundColor Yellow
+        Write-Host '[提示] 未检测到 google-colab-cli，请安装 uv 后运行：uv tool install "google-colab-cli>=0.8.1,<0.9.0"' -ForegroundColor Yellow
     }
 }
 
