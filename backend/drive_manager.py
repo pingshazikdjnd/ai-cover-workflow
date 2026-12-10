@@ -142,6 +142,25 @@ SUBPROC_LIMIT = 1024 * 1024
 _RCLONE_WIN_LOCAL_TRANS = str.maketrans('<>:"/\\|?*', '＜＞：＂／＼｜？＊')
 
 
+def _escape_rclone_win_local_name(name: str) -> str:
+    """Mirrors rclone Windows local-encoding escapes for matching downloaded files."""
+    escaped_chars: list[str] = []
+    for ch in name.translate(_RCLONE_WIN_LOCAL_TRANS):
+        code = ord(ch)
+        if code < 32:
+            escaped_chars.append(chr(0x2400 + code))
+        elif code == 0x7F:
+            escaped_chars.append("\u2421")
+        else:
+            escaped_chars.append(ch)
+    escaped = "".join(escaped_chars)
+    if escaped.endswith(" "):
+        escaped = escaped[:-1] + "\u2420"
+    elif escaped.endswith("."):
+        escaped = escaped[:-1] + "\uff0e"
+    return escaped
+
+
 def _parse_rclone_size_pair(transferred: str) -> Optional[tuple[int, int]]:
     """Parses rclone transferred strings like '99.762 MiB / 125.643 MiB' into byte counts."""
     m = RCLONE_SIZE_PAIR_RE.match(transferred)
@@ -2583,19 +2602,33 @@ class DriveManager:
         if rc != 0:
             raise RuntimeError(f"从 Google Drive 下载失败: {_summarize_rclone_error(err, 500)}")
         after_snap = _snapshot_local_audio()
+        dest_dir_resolved = dest_dir.resolve()
         remote_names = {f["filename"] for f in remote_files if f.get("filename")}
         matched_local: set[str] = set()
         for name in remote_names:
-            try:
-                if (dest_dir / name).is_file():
-                    matched_local.add(name)
-                    continue
-            except OSError:
-                pass
-            win_escaped = name.translate(_RCLONE_WIN_LOCAL_TRANS)
-            if win_escaped != name:
+            is_safe_raw = (
+                bool(name)
+                and name not in (".", "..")
+                and not any(ch in name for ch in '<>:"/\\|?*')
+                and not any(ord(ch) < 32 for ch in name)
+                and not (os.name == "nt" and name.endswith((" ", ".")))
+            )
+            found_raw = False
+            if is_safe_raw:
                 try:
-                    if (dest_dir / win_escaped).is_file():
+                    cand = dest_dir / name
+                    if cand.resolve(strict=False).parent == dest_dir_resolved and cand.is_file():
+                        matched_local.add(name)
+                        found_raw = True
+                except OSError:
+                    pass
+            if found_raw:
+                continue
+            win_escaped = _escape_rclone_win_local_name(name)
+            if win_escaped and win_escaped != name:
+                try:
+                    cand = dest_dir / win_escaped
+                    if cand.resolve(strict=False).parent == dest_dir_resolved and cand.is_file():
                         matched_local.add(win_escaped)
                 except OSError:
                     pass

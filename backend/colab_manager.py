@@ -153,7 +153,9 @@ class ColabManager:
         self.drive_mounted: bool = False
         self._mount_in_progress: bool = False
         self._status_cache: Optional[tuple[float, dict[str, Any]]] = None
+        self._status_cache_is_synthetic: bool = False
         self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
+        self._last_sessions_warn: Optional[tuple[float, dict[str, Any]]] = None
         self._bg_status_task: Optional[asyncio.Task[Any]] = None
         self._auth_reader_task: Optional[asyncio.Task[Any]] = None
         self.gpu_active: bool = False
@@ -239,7 +241,9 @@ class ColabManager:
     def invalidate_status_cache(self) -> None:
         self._status_epoch += 1
         self._status_cache = None
+        self._status_cache_is_synthetic = False
         self._last_failed_status = None
+        self._last_sessions_warn = None
 
     def is_installed(self) -> bool:
         if shutil.which("colab"):
@@ -529,6 +533,40 @@ class ColabManager:
                 self.hub.log("Colab 远端内核已重置，显存已清理。", level="info")
         return killed
 
+    def _get_cached_status_non_force(self) -> Optional[dict[str, Any]]:
+        now = time.time()
+        if self._status_cache and (now - self._status_cache[0]) < 60.0:
+            cached = dict(self._status_cache[1])
+            cached["checking"] = False
+            cached["drive_mounted"] = self.drive_mounted and bool(cached.get("session_active"))
+            cached["pending_auth"] = self.pending_auth
+            cached["gpu_active"] = self.gpu_active
+            cached["orphan_detected"] = self.orphan_detected
+            cached["orphan_endpoints"] = list(self.orphan_endpoints)
+            return cached
+
+        if self._last_failed_status and (now - self._last_failed_status[0]) < 15.0:
+            failed_cached = dict(self._last_failed_status[1])
+            failed_cached["checking"] = False
+            failed_cached["drive_mounted"] = False
+            failed_cached["pending_auth"] = self.pending_auth
+            failed_cached["gpu_active"] = self.gpu_active
+            failed_cached["orphan_detected"] = self.orphan_detected
+            failed_cached["orphan_endpoints"] = list(self.orphan_endpoints)
+            return failed_cached
+
+        if self._last_sessions_warn and (now - self._last_sessions_warn[0]) < 15.0:
+            warn_cached = dict(self._last_sessions_warn[1])
+            warn_cached["checking"] = False
+            warn_cached["drive_mounted"] = self.drive_mounted and bool(warn_cached.get("session_active"))
+            warn_cached["pending_auth"] = self.pending_auth
+            warn_cached["gpu_active"] = self.gpu_active
+            warn_cached["orphan_detected"] = self.orphan_detected
+            warn_cached["orphan_endpoints"] = list(self.orphan_endpoints)
+            return warn_cached
+
+        return None
+
     async def get_account_status(
         self,
         cfg: AppConfig,
@@ -538,7 +576,9 @@ class ColabManager:
     ) -> dict[str, Any]:
         if not self.is_installed():
             self._status_cache = None
+            self._status_cache_is_synthetic = False
             self._last_failed_status = None
+            self._last_sessions_warn = None
             return {
                 "installed": False,
                 "logged_in": False,
@@ -558,25 +598,10 @@ class ColabManager:
                 "orphan_endpoints": list(self.orphan_endpoints),
             }
 
-        if not force and self._status_cache and (time.time() - self._status_cache[0]) < 60.0:
-            cached = dict(self._status_cache[1])
-            cached["checking"] = False
-            cached["drive_mounted"] = self.drive_mounted and bool(cached.get("session_active"))
-            cached["pending_auth"] = self.pending_auth
-            cached["gpu_active"] = self.gpu_active
-            cached["orphan_detected"] = self.orphan_detected
-            cached["orphan_endpoints"] = list(self.orphan_endpoints)
-            return cached
-
-        if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
-            failed_cached = dict(self._last_failed_status[1])
-            failed_cached["checking"] = False
-            failed_cached["drive_mounted"] = False
-            failed_cached["pending_auth"] = self.pending_auth
-            failed_cached["gpu_active"] = self.gpu_active
-            failed_cached["orphan_detected"] = self.orphan_detected
-            failed_cached["orphan_endpoints"] = list(self.orphan_endpoints)
-            return failed_cached
+        if not force:
+            cached_res = self._get_cached_status_non_force()
+            if cached_res is not None:
+                return cached_res
 
         if fast and not force:
             if self._bg_status_task is None or self._bg_status_task.done():
@@ -630,25 +655,10 @@ class ColabManager:
             }
 
         async with self._status_probe_lock:
-            if not force and self._status_cache and (time.time() - self._status_cache[0]) < 60.0:
-                cached = dict(self._status_cache[1])
-                cached["checking"] = False
-                cached["drive_mounted"] = self.drive_mounted and bool(cached.get("session_active"))
-                cached["pending_auth"] = self.pending_auth
-                cached["gpu_active"] = self.gpu_active
-                cached["orphan_detected"] = self.orphan_detected
-                cached["orphan_endpoints"] = list(self.orphan_endpoints)
-                return cached
-
-            if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
-                failed_cached = dict(self._last_failed_status[1])
-                failed_cached["checking"] = False
-                failed_cached["drive_mounted"] = False
-                failed_cached["pending_auth"] = self.pending_auth
-                failed_cached["gpu_active"] = self.gpu_active
-                failed_cached["orphan_detected"] = self.orphan_detected
-                failed_cached["orphan_endpoints"] = list(self.orphan_endpoints)
-                return failed_cached
+            if not force:
+                cached_res = self._get_cached_status_non_force()
+                if cached_res is not None:
+                    return cached_res
 
             for _attempt in range(2):
                 epoch = self._status_epoch
@@ -776,7 +786,7 @@ class ColabManager:
                         prev_hw = str(self._status_cache[1].get("session_hardware") or "")
                         if self._status_cache[1].get("session_name") == active_name:
                             prev_info = str(self._status_cache[1].get("session_info") or "")
-                    return {
+                    res = {
                         "installed": True,
                         "logged_in": True,
                         "checking": False,
@@ -794,6 +804,12 @@ class ColabManager:
                         "orphan_detected": self.orphan_detected,
                         "orphan_endpoints": list(self.orphan_endpoints),
                     }
+                    if not stale:
+                        self._status_cache = (time.time(), res)
+                        self._status_cache_is_synthetic = True
+                        self._last_failed_status = None
+                        self._last_sessions_warn = None
+                    return res
 
                 if not logged_in:
                     sessions_res: Any = (0, "")
@@ -828,7 +844,7 @@ class ColabManager:
                         fallback_active = bool(prev.get("session_active"))
                         fallback_info = str(prev.get("session_info") or "")
                         fallback_hw = str(prev.get("session_hardware") or "")
-                    return {
+                    warn_res = {
                         "installed": True,
                         "logged_in": True,
                         "checking": False,
@@ -847,6 +863,10 @@ class ColabManager:
                         "orphan_detected": self.orphan_detected,
                         "orphan_endpoints": list(self.orphan_endpoints),
                     }
+                    if not stale:
+                        self._last_failed_status = None
+                        self._last_sessions_warn = (time.time(), warn_res)
+                    return warn_res
 
                 rc_s, sessions_text = sessions_res
                 session_active = False
@@ -951,9 +971,13 @@ class ColabManager:
                 }
                 if warning:
                     res["warning"] = warning
+                    self._last_failed_status = None
+                    self._last_sessions_warn = (time.time(), res)
                 else:
                     self._status_cache = (time.time(), res)
+                    self._status_cache_is_synthetic = False
                     self._last_failed_status = None
+                    self._last_sessions_warn = None
                 return res
 
     async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
@@ -1245,18 +1269,18 @@ class ColabManager:
         target_session = self._resolve_running_session_name(cfg)
         was_active = self.gpu_active
         prev_session = self.active_session_name
-        self._mount_in_progress = True
-        if not was_active:
-            self._mark_gpu_state(
-                True,
-                session_name=target_session,
-                started_here=True,
-                orphan=bool(self.orphan_endpoints),
-            )
         colab_bin = self._resolve_colab_bin()
-        self.hub.log(f"正在挂载 Google Drive 到 /content/drive（会话: {target_session}）...", job_id=job_id)
 
         try:
+            self._mount_in_progress = True
+            if not was_active:
+                self._mark_gpu_state(
+                    True,
+                    session_name=target_session,
+                    started_here=True,
+                    orphan=bool(self.orphan_endpoints),
+                )
+            self.hub.log(f"正在挂载 Google Drive 到 /content/drive（会话: {target_session}）...", job_id=job_id)
             proc = await asyncio.create_subprocess_exec(
                 colab_bin,
                 "drivemount",
@@ -1360,6 +1384,8 @@ class ColabManager:
             raise
         finally:
             self._mount_in_progress = False
+            if self._status_cache_is_synthetic:
+                self.invalidate_status_cache()
 
     async def ensure_ready(
         self,
@@ -1555,3 +1581,5 @@ class ColabManager:
                 )
             if self._active_exec_session == target_session:
                 self._active_exec_session = None
+                if self._status_cache_is_synthetic:
+                    self.invalidate_status_cache()

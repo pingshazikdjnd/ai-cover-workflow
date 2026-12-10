@@ -767,3 +767,375 @@ def test_cli8_duplicate_remote_files_fullwidth_download_count_and_http_proxy_con
         assert "all_proxy" not in env
         assert "HTTP_PROXY" not in env
         assert "HTTPS_PROXY" not in env
+
+
+# ==============================================================================
+# 9. [P0-1] Active fast-path synthetic cache stops _warm_colab <-> status_refresh loop
+# ==============================================================================
+
+
+def test_cli9_p0_active_fastpath_synthetic_cache_prevents_warm_storm(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    calls: list[list[str]] = []
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        calls.append(list(args))
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com\nExpires in: 1h\n"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+
+    async def scenario() -> None:
+        colab._status_cache = None
+        colab._last_failed_status = None
+        colab._last_sessions_warn = None
+        colab._status_cache_is_synthetic = False
+        colab._mount_in_progress = True
+        colab.gpu_active = True
+        colab.active_session_name = "ai-cover"
+
+        st1 = await colab.get_account_status(cfg, force=False, fast=True)
+        assert st1["checking"] is True
+        bg_task = colab._bg_status_task
+        assert bg_task is not None
+        await asyncio.wait_for(bg_task, timeout=2.0)
+
+        assert calls == [["whoami"]]
+        assert colab._status_cache is not None
+        assert colab._status_cache_is_synthetic is True
+
+        # Subsequent fast poll must hit synthetic cache without spawning another _warm_colab
+        st2 = await colab.get_account_status(cfg, force=False, fast=True)
+        st3 = await colab.get_account_status(cfg, force=False, fast=True)
+        assert st2["checking"] is False
+        assert st2["logged_in"] is True
+        assert st2["session_active"] is True
+        assert st3["session_active"] is True
+        assert calls == [["whoami"]]
+        assert colab._bg_status_task is bg_task
+
+    asyncio.run(scenario())
+
+
+# ==============================================================================
+# 10. [P0-1] sessions timeout/failure uses 15s cooldown without altering _status_cache[0]
+# ==============================================================================
+
+
+def test_cli10_p0_sessions_warn_15s_cooldown_without_touching_cache_timestamp(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    import time
+
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    calls: list[list[str]] = []
+    mode = {"behavior": "timeout"}
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        calls.append(list(args))
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com\nExpires in: 1h\n"
+        if args == ["sessions"]:
+            if mode["behavior"] == "timeout":
+                raise TimeoutError("sessions timed out")
+            return 1, "502 Bad Gateway"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+
+    async def scenario() -> None:
+        # Subcase A: no prior cache + sessions TimeoutError -> 15s cooldown prevents repeat CLI storm
+        colab._status_cache = None
+        colab._last_failed_status = None
+        colab._last_sessions_warn = None
+        calls.clear()
+        mode["behavior"] = "timeout"
+
+        w1 = await colab.get_account_status(cfg, force=False, fast=False)
+        w2 = await colab.get_account_status(cfg, force=False, fast=False)
+        assert w1["logged_in"] is True
+        assert "sessions timed out" in w1["warning"]
+        assert w2["logged_in"] is True
+        assert "sessions timed out" in w2["warning"]
+        assert calls == [["whoami"], ["sessions"]]
+        assert colab._last_sessions_warn is not None
+
+        # Subcase B: expired _status_cache + sessions rc=1 -> preserves old_ts and hits 15s cooldown
+        calls.clear()
+        colab._last_sessions_warn = None
+        old_ts = time.time() - 120.0
+        colab._status_cache = (
+            old_ts,
+            {
+                "installed": True,
+                "logged_in": True,
+                "session_name": cfg.session_name,
+                "session_active": True,
+                "session_info": f"{cfg.session_name} | Hardware: T4",
+                "session_hardware": "T4",
+            },
+        )
+        mode["behavior"] = "rc1"
+
+        f1 = await colab.get_account_status(cfg, force=False, fast=False)
+        f2 = await colab.get_account_status(cfg, force=False, fast=False)
+        assert f1["logged_in"] is True
+        assert f1["session_active"] is True
+        assert "502 Bad Gateway" in f1["warning"]
+        assert f2["logged_in"] is True
+        assert f2["session_active"] is True
+        assert "502 Bad Gateway" in f2["warning"]
+        assert colab._status_cache[0] == old_ts
+        assert calls == [["whoami"], ["sessions"]]
+        assert colab._last_sessions_warn is not None
+
+    asyncio.run(scenario())
+
+
+# ==============================================================================
+# 11. [P0-1] exec_json_script exit invalidates synthetic cache so `sessions` resumes
+# ==============================================================================
+
+
+def test_cli11_p0_exec_exit_invalidates_synthetic_cache_and_resumes_sessions_probe(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
+
+    calls: list[list[str]] = []
+    mid_statuses: list[dict[str, Any]] = []
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        calls.append(list(args))
+        if args == ["whoami"]:
+            return 0, "Email: user@example.com\nExpires in: 1h\n"
+        if args == ["sessions"]:
+            return 0, f"{cfg.session_name} | Hardware: T4\n"
+        if args and args[0] == "exec":
+            mid = await colab.get_account_status(cfg, force=False, fast=False)
+            mid_statuses.append(mid)
+            return 0, '___JSON_START___\n{"ok": true}\n___JSON_END___\n'
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+
+    async def scenario() -> None:
+        colab._status_cache = None
+        colab._status_cache_is_synthetic = False
+        colab._last_sessions_warn = None
+
+        exec_res = await colab.exec_json_script(cfg, Path("dummy.py"), {"hello": "world"})
+        assert exec_res["ok"] is True
+        assert len(mid_statuses) == 1
+        assert mid_statuses[0]["session_active"] is True
+        # During exec, `sessions` was skipped and synthetic cache was invalidated on exit
+        assert colab._active_exec_session is None
+        assert colab._status_cache is None
+        assert colab._status_cache_is_synthetic is False
+
+        calls.clear()
+        post_status = await colab.get_account_status(cfg, force=False, fast=False)
+        assert post_status["logged_in"] is True
+        assert post_status["session_active"] is True
+        assert post_status["session_hardware"] == "T4"
+        assert calls == [["whoami"], ["sessions"]]
+
+    asyncio.run(scenario())
+
+
+# ==============================================================================
+# 12. [P1-1] mount_drive missing colab binary does not wedge _mount_in_progress=True
+# ==============================================================================
+
+
+def test_cli12_p1_mount_drive_missing_colab_no_deadlock_or_dirty_gpu_state(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+
+    def raise_missing():
+        raise FileNotFoundError("未找到 `colab` 命令")
+
+    async def fake_install(_cfg, *, job_id=None):
+        return {"ok": True}
+
+    monkeypatch.setattr(colab, "_resolve_colab_bin", raise_missing)
+    monkeypatch.setattr(colab, "install_colab_cli", fake_install)
+
+    async def call_mount() -> None:
+        with pytest.raises(FileNotFoundError):
+            await colab.mount_drive(cfg)
+
+    asyncio.run(call_mount())
+    assert colab._mount_in_progress is False
+    assert colab.gpu_active is False
+    assert colab.active_session_name is None
+    state = reaper_mod.read_gpu_state()
+    assert state.get("gpu_active") is not True
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/tools/install-colab", headers=HDRS)
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+
+    # Also verify exception inside try block (e.g. create_subprocess_exec failure) unwinds _mount_in_progress & gpu_active
+    monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
+
+    async def fail_spawn(*_a, **_kw):
+        raise FileNotFoundError("spawn failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_spawn)
+    asyncio.run(call_mount())
+    assert colab._mount_in_progress is False
+    assert colab.gpu_active is False
+    assert reaper_mod.read_gpu_state().get("gpu_active") is not True
+
+
+# ==============================================================================
+# 13. [P2-1] download_outputs guards Win path anchor escape & trailing space/dot counts
+# ==============================================================================
+
+
+def test_cli13_p2_download_outputs_win_path_anchor_guard_and_trailing_space_dot(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    cfg = cfg_mod.load_config()
+    tmp_path: Path = isolated_env["tmp_path"]
+
+    # Subcase A: malicious anchor name `C:\Windows\win.ini` on empty dest_dir must count 0
+    empty_dest = tmp_path / "dl_empty_anchor"
+
+    async def list_anchor(_cfg, _batch):
+        return {"ok": True, "files": [{"filename": r"C:\Windows\win.ini", "size_bytes": 64}]}
+
+    async def noop_copy(_cfg, _args, **_kw):
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "list_outputs", list_anchor)
+    monkeypatch.setattr(gdrive, "_run_rclone", noop_copy)
+    res_anchor = asyncio.run(gdrive.download_outputs(cfg, "b_anchor", empty_dest))
+    assert res_anchor["file_count"] == 0
+
+    # Subcase B: trailing space & dot pre-existing rclone-escaped files not modified on repeat copy
+    escaped_space_dest = tmp_path / "dl_trailing_space"
+    escaped_space_dest.mkdir(parents=True, exist_ok=True)
+    (escaped_space_dest / "track.wav\u2420").write_bytes(b"spaced-audio")
+
+    async def list_trailing_space(_cfg, _batch):
+        return {"ok": True, "files": [{"filename": "track.wav ", "size_bytes": 12}]}
+
+    monkeypatch.setattr(gdrive, "list_outputs", list_trailing_space)
+    res_space = asyncio.run(gdrive.download_outputs(cfg, "b_trailing_space", escaped_space_dest))
+    assert res_space["file_count"] == 1
+
+    escaped_dot_dest = tmp_path / "dl_trailing_dot"
+    escaped_dot_dest.mkdir(parents=True, exist_ok=True)
+    (escaped_dot_dest / "dot_track.wav\uff0e").write_bytes(b"dotted-audio")
+
+    async def list_trailing_dot(_cfg, _batch):
+        return {"ok": True, "files": [{"filename": "dot_track.wav.", "size_bytes": 12}]}
+
+    monkeypatch.setattr(gdrive, "list_outputs", list_trailing_dot)
+    res_dot = asyncio.run(gdrive.download_outputs(cfg, "b_trailing_dot", escaped_dot_dest))
+    assert res_dot["file_count"] == 1
+
+
+# ==============================================================================
+# 14. [P2-3] POST /api/auth/login?force_relogin=true logout timeout returns HTTP 504
+# ==============================================================================
+
+
+def test_cli14_p2_force_relogin_logout_timeout_returns_504(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+
+    async def timeout_logout(_cfg):
+        raise TimeoutError("命令超时: colab logout")
+
+    monkeypatch.setattr(colab, "logout", timeout_logout)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/auth/login?force_relogin=true", headers=HDRS)
+        assert r.status_code == 504
+        assert "timeout" in r.json()["detail"].lower() or "超时" in r.json()["detail"]
+    assert colab._auth_starting == 0
+
+
+# ==============================================================================
+# 15. [P2-1] whoami recovery + sessions failure/timeout clears _last_failed_status
+# ==============================================================================
+
+
+def test_cli15_p2_whoami_recovery_with_sessions_warn_clears_last_failed_status(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    calls: list[list[str]] = []
+    mode = {"whoami": "fail", "sessions": "timeout"}
+
+    async def fake_run_simple(_cfg, args, **_kw):
+        calls.append(list(args))
+        if args == ["whoami"]:
+            if mode["whoami"] == "net_fail":
+                return 1, "proxy connection failed: dial tcp 127.0.0.1:10808 connectex"
+            return 0, "Email: user@example.com\nExpires in: 1h\n"
+        if args == ["sessions"]:
+            if mode["sessions"] == "timeout":
+                raise TimeoutError("sessions timed out")
+            return 1, "502 Bad Gateway"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run_simple)
+
+    async def scenario() -> None:
+        for sessions_mode, expected_warn in (
+            ("timeout", "sessions timed out"),
+            ("rc1", "502 Bad Gateway"),
+        ):
+            colab._status_cache = None
+            colab._last_failed_status = None
+            colab._last_sessions_warn = None
+            calls.clear()
+            mode["whoami"] = "net_fail"
+            mode["sessions"] = sessions_mode
+
+            err_res = await colab.get_account_status(cfg, force=False, fast=False)
+            assert err_res["logged_in"] is False
+            assert "error" in err_res
+            assert colab._last_failed_status is not None
+
+            calls.clear()
+            mode["whoami"] = "ok"
+            force_warn = await colab.get_account_status(cfg, force=True, fast=False)
+            assert force_warn["logged_in"] is True
+            assert expected_warn in force_warn["warning"]
+            assert "error" not in force_warn
+            assert colab._last_failed_status is None
+            assert colab._last_sessions_warn is not None
+            assert calls == [["whoami"], ["sessions"]]
+
+            cached_warn = await colab.get_account_status(cfg, force=False, fast=False)
+            assert cached_warn["logged_in"] is True
+            assert expected_warn in cached_warn["warning"]
+            assert "error" not in cached_warn
+            assert calls == [["whoami"], ["sessions"]]
+
+    asyncio.run(scenario())

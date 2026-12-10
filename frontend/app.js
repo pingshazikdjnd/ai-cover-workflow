@@ -628,25 +628,38 @@ function renderGpuGuardBanner() {
     if (keepaliveBtn) keepaliveBtn.classList.remove("hidden");
     return;
   }
-  if (hasUnmanagedOrphan && !gpuOnline) {
-    const epText = state.status.orphan_endpoints
-      .map((item) => (item?.hardware ? `${item.endpoint} (${item.hardware})` : item?.endpoint))
-      .filter(Boolean)
-      .join("、");
+  const epText = hasUnmanagedOrphan
+    ? state.status.orphan_endpoints
+        .map((item) => (item?.hardware ? `${item.endpoint} (${item.hardware})` : item?.endpoint))
+        .filter(Boolean)
+        .join("、")
+    : "";
+  if (state.gpuIdleRemaining != null) {
     banner.classList.remove("hidden");
-    $("gpuGuardTitle").textContent = "检测到 Colab 服务端未托管孤儿会话 `[?]`";
-    $("gpuGuardMsg").textContent = `发现无法复用的服务端孤儿运行时：${epText}。请点击右侧立即释放，避免持续扣额或触发新建报错 412。`;
+    $("gpuGuardTitle").textContent = hasUnmanagedOrphan
+      ? "Colab GPU 空闲自动释放倒计时（含 `[?]` 未托管孤儿）"
+      : "Colab GPU 空闲自动释放倒计时";
+    const orphanSuffix = hasUnmanagedOrphan
+      ? ` 另外当前还存在无法复用的服务端孤儿运行时 [?]（${epText}），点击释放将一并清理。`
+      : "";
+    $("gpuGuardMsg").textContent = `当前 GPU 已长时间无操作，将于 ${formatRemainingTime(state.gpuIdleRemaining)} 后自动释放，防止持续空转消耗额度。${orphanSuffix}`;
+    if (keepaliveBtn) keepaliveBtn.classList.remove("hidden");
+    $("btnGpuKeepalive").textContent = "我还再用（重置 15 分钟）";
+    return;
+  }
+  if (hasUnmanagedOrphan) {
+    banner.classList.remove("hidden");
+    if (!gpuOnline) {
+      $("gpuGuardTitle").textContent = "检测到 Colab 服务端未托管孤儿会话 `[?]`";
+      $("gpuGuardMsg").textContent = `发现无法复用的服务端孤儿运行时：${epText}。请点击右侧立即释放，避免持续扣额或触发新建报错 412。`;
+    } else {
+      $("gpuGuardTitle").textContent = "检测到在线会话及未托管孤儿会话 `[?]`";
+      $("gpuGuardMsg").textContent = `除当前在线会话外，还检测到无法复用的服务端孤儿运行时 [?]（${epText}）；点击右侧释放将一并停止全部会话以防额外扣额。`;
+    }
     if (keepaliveBtn) keepaliveBtn.classList.add("hidden");
     return;
   }
   if (keepaliveBtn) keepaliveBtn.classList.remove("hidden");
-  if (state.gpuIdleRemaining != null) {
-    banner.classList.remove("hidden");
-    $("gpuGuardTitle").textContent = "Colab GPU 空闲自动释放倒计时";
-    $("gpuGuardMsg").textContent = `当前 GPU 已长时间无操作，将于 ${formatRemainingTime(state.gpuIdleRemaining)} 后自动释放，防止持续空转消耗额度。`;
-    $("btnGpuKeepalive").textContent = "我还再用（重置 15 分钟）";
-    return;
-  }
   if (state.status?.orphan_detected) {
     banner.classList.remove("hidden");
     $("gpuGuardTitle").textContent = "检测到上次遗留的在线 Colab GPU 运行时";
@@ -667,7 +680,7 @@ function notifyUserActivity(force = false) {
   state.lastKeepaliveSentAt = now;
   if (hasGuard) {
     state.gpuIdleRemaining = null;
-    if (state.status && !(hasUnmanagedOrphan && !state.status.session_active)) {
+    if (state.status && !hasUnmanagedOrphan) {
       state.status.orphan_detected = false;
     }
     renderGpuGuardBanner();
@@ -2323,7 +2336,8 @@ function bindEvents() {
       await api("/api/session/keepalive", { method: "POST" });
       state.lastKeepaliveSentAt = Date.now();
       state.gpuIdleRemaining = null;
-      if (state.status) state.status.orphan_detected = false;
+      const hasUnmanagedOrphan = Array.isArray(state.status?.orphan_endpoints) && state.status.orphan_endpoints.length > 0;
+      if (state.status && !hasUnmanagedOrphan) state.status.orphan_detected = false;
       renderGpuGuardBanner();
       toast("已确认继续使用，GPU 空闲计时已重置（15 分钟）");
     } catch (err) {

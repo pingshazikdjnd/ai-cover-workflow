@@ -1078,6 +1078,8 @@ async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
                 await colab.logout(cfg)
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+            except TimeoutError as exc:
+                raise HTTPException(status_code=504, detail=str(exc))
             except RuntimeError as exc:
                 msg_low = str(exc).lower()
                 if not any(
@@ -1096,6 +1098,8 @@ async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
         return await colab.start_oauth_login(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc))
     finally:
         colab._auth_starting = max(0, getattr(colab, "_auth_starting", 1) - 1)
 
@@ -1127,6 +1131,8 @@ async def auth_logout() -> dict[str, Any]:
         msg = await colab.logout(cfg)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     finally:
