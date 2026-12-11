@@ -803,7 +803,9 @@ class DriveManager:
                     try:
                         try:
                             src_fp = zf.open(exe_entry)
-                        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                        except _DownloadCancelledError:
+                            raise
+                        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
                             raise _InvalidZipDownloadError(f"压缩包解压失败（{exc}）") from exc
                         with src_fp, tmp_exe.open("wb") as dst_fp:
                             while True:

@@ -347,6 +347,37 @@ def test_install_rclone_incomplete_read_missing_exe_malformed_cl_and_untrusted_h
         gh_dl_url,
     ]
 
+    # Subcase C: Primary encrypted ZIP entry (ZipFile.open raises RuntimeError) falls back to GitHub Releases
+    linux_bin.unlink()
+    requested_urls.clear()
+    enc_raw = bytearray(_make_rclone_zip("rclone-v1.68.2-linux-amd64/rclone", payload=b"secret"))
+    # Set bit 0 (encrypted flag) in local file header and central directory header
+    enc_raw[6] |= 0x01
+    cd_pos = enc_raw.index(b"PK\x01\x02")
+    enc_raw[cd_pos + 8] |= 0x01
+    encrypted_zip = bytes(enc_raw)
+
+    class EncryptedPrimaryOpener:
+        def open(self, req, timeout=45):
+            requested_urls.append(req.full_url)
+            if req.full_url.startswith("https://downloads.rclone.org/"):
+                return _FakeResp(encrypted_zip, headers={"Content-Type": "application/zip"})
+            if req.full_url == "https://api.github.com/repos/rclone/rclone/releases/latest":
+                return _FakeResp(gh_api_payload, headers={"Content-Type": "application/json"})
+            if req.full_url == gh_dl_url:
+                return _FakeResp(valid_zip, headers={"Content-Type": "application/zip"})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: EncryptedPrimaryOpener())
+    res3 = asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
+    assert res3["ok"] is True
+    assert linux_bin.read_bytes() == expected_bin
+    assert requested_urls == [
+        "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
+        "https://api.github.com/repos/rclone/rclone/releases/latest",
+        gh_dl_url,
+    ]
+
 
 def test_install_rclone_local_write_error_does_not_fallback_and_cancel_prevents_replace(
     isolated_env, monkeypatch: pytest.MonkeyPatch
