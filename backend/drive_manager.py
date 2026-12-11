@@ -5,6 +5,7 @@ import collections
 import configparser
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -15,9 +16,11 @@ import socket
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
@@ -663,14 +666,36 @@ class DriveManager:
         class _DownloadCancelledError(RuntimeError):
             pass
 
+        class _RemoteDownloadError(RuntimeError):
+            pass
+
         class _InvalidZipDownloadError(RuntimeError):
             pass
+
+        class _FallbackResolveError(RuntimeError):
+            pass
+
+        def _check_cancelled() -> None:
+            if self.hub.is_cancelled(job_id):
+                raise _DownloadCancelledError("下载已取消")
 
         def _extract_content_type(headers: Any) -> str:
             if not headers:
                 return ""
             raw_ct = headers.get("Content-Type") or headers.get("content-type") or ""
             return str(raw_ct).split(";", 1)[0].strip().lower()
+
+        def _parse_content_length(headers: Any) -> int:
+            if not headers:
+                return 0
+            raw_cl = headers.get("Content-Length") or headers.get("content-length")
+            if raw_cl is None:
+                return 0
+            try:
+                val = int(str(raw_cl).strip())
+                return val if val > 0 else 0
+            except (TypeError, ValueError):
+                return 0
 
         def _validate_content_type(content_type: str) -> None:
             if not content_type:
@@ -686,21 +711,43 @@ class DriveManager:
                     f"服务器返回了非 ZIP 响应（Content-Type: {content_type}），可能被 Cloudflare 或网络代理拦截"
                 )
 
+        def _is_allowed_github_release_url(dl_url: str) -> bool:
+            parsed = urllib.parse.urlparse(dl_url)
+            if parsed.scheme.lower() != "https":
+                return False
+            host = (parsed.hostname or "").lower()
+            if host == "github.com":
+                return parsed.path.startswith("/rclone/rclone/releases/download/")
+            return host in (
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+                "github-releases.githubusercontent.com",
+            )
+
         def _download_zip_and_extract(opener: urllib.request.OpenerDirector, download_url: str, source_label: str) -> str:
+            _check_cancelled()
             req = urllib.request.Request(download_url, headers=download_headers)
             with tempfile.TemporaryDirectory() as tmp_dir:
                 zip_path = Path(tmp_dir) / "rclone.zip"
-                with opener.open(req, timeout=45) as resp:
-                    _validate_content_type(_extract_content_type(getattr(resp, "headers", None)))
-                    total = int((getattr(resp, "headers", None) or {}).get("Content-Length") or 0)
+                try:
+                    resp = opener.open(req, timeout=45)
+                except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                    raise _RemoteDownloadError(str(exc)) from exc
+
+                with resp:
+                    headers = getattr(resp, "headers", None)
+                    _validate_content_type(_extract_content_type(headers))
+                    total = _parse_content_length(headers)
                     done = 0
                     last_emit = 0.0
                     head = bytearray()
                     with zip_path.open("wb") as out_fp:
                         while True:
-                            if self.hub.is_cancelled(job_id):
-                                raise _DownloadCancelledError("下载已取消")
-                            chunk = resp.read(262144)
+                            _check_cancelled()
+                            try:
+                                chunk = resp.read(262144)
+                            except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                                raise _RemoteDownloadError(str(exc)) from exc
                             if not chunk:
                                 break
                             if len(head) < 4:
@@ -731,37 +778,54 @@ class DriveManager:
                             "下载内容不完整或不是有效的 ZIP 文件（缺少 PK\\x03\\x04 文件头）"
                         )
 
+                _check_cancelled()
                 loop.call_soon_threadsafe(
                     lambda: self.hub.emit_progress(job_id, percent=96, detail=f"正在解压 {bin_name} 到 bin 目录...")
                 )
                 try:
-                    with zipfile.ZipFile(zip_path, "r") as zf:
-                        suffix = f"/{bin_name.lower()}"
-                        exe_entry = next(
-                            (
-                                n
-                                for n in zf.namelist()
-                                if not n.endswith("/") and (n.lower().endswith(suffix) or n.lower() == bin_name.lower())
-                            ),
-                            None,
-                        )
-                        if not exe_entry:
-                            raise RuntimeError(f"官方压缩包中未找到 {bin_name}")
-                        tmp_exe = target_bin.with_name(f".{bin_name}.tmp")
-                        try:
-                            with zf.open(exe_entry) as src_fp, tmp_exe.open("wb") as dst_fp:
-                                shutil.copyfileobj(src_fp, dst_fp)
-                            if bin_name != "rclone.exe":
-                                os.chmod(tmp_exe, 0o755)
-                            tmp_exe.replace(target_bin)
-                        except Exception:
-                            tmp_exe.unlink(missing_ok=True)
-                            raise
+                    zf = zipfile.ZipFile(zip_path, "r")
                 except zipfile.BadZipFile as exc:
                     raise _InvalidZipDownloadError(f"下载的文件不是合法的 ZIP 压缩包（{exc}）") from exc
+
+                with zf:
+                    suffix = f"/{bin_name.lower()}"
+                    exe_entry = next(
+                        (
+                            n
+                            for n in zf.namelist()
+                            if not n.endswith("/") and (n.lower().endswith(suffix) or n.lower() == bin_name.lower())
+                        ),
+                        None,
+                    )
+                    if not exe_entry:
+                        raise _InvalidZipDownloadError(f"官方压缩包中未找到 {bin_name}")
+                    tmp_exe = target_bin.with_name(f".{bin_name}.tmp")
+                    try:
+                        try:
+                            src_fp = zf.open(exe_entry)
+                        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                            raise _InvalidZipDownloadError(f"压缩包解压失败（{exc}）") from exc
+                        with src_fp, tmp_exe.open("wb") as dst_fp:
+                            while True:
+                                _check_cancelled()
+                                try:
+                                    buf = src_fp.read(262144)
+                                except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                                    raise _InvalidZipDownloadError(f"压缩包内容损坏（{exc}）") from exc
+                                if not buf:
+                                    break
+                                dst_fp.write(buf)
+                        if bin_name != "rclone.exe":
+                            os.chmod(tmp_exe, 0o755)
+                        _check_cancelled()
+                        tmp_exe.replace(target_bin)
+                    except Exception:
+                        tmp_exe.unlink(missing_ok=True)
+                        raise
             return str(target_bin)
 
         def _resolve_github_release_url(opener: urllib.request.OpenerDirector) -> str:
+            _check_cancelled()
             req = urllib.request.Request(
                 gh_api_url,
                 headers={
@@ -769,19 +833,26 @@ class DriveManager:
                     "Accept": "application/vnd.github+json",
                 },
             )
-            with opener.open(req, timeout=25) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            try:
+                with opener.open(req, timeout=25) as resp:
+                    raw = resp.read()
+            except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                raise _RemoteDownloadError(str(exc)) from exc
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError as exc:
+                raise _FallbackResolveError("GitHub Releases API 返回了非法的 JSON 响应") from exc
             assets = payload.get("assets") if isinstance(payload, dict) else None
             if not isinstance(assets, list):
-                raise RuntimeError("GitHub Releases API 返回格式异常")
+                raise _FallbackResolveError("GitHub Releases API 返回格式异常")
             for asset in assets:
                 if not isinstance(asset, dict):
                     continue
                 name = str(asset.get("name") or "")
                 dl_url = str(asset.get("browser_download_url") or "")
-                if gh_asset_re.match(name) and dl_url.lower().startswith("https://"):
+                if gh_asset_re.match(name) and _is_allowed_github_release_url(dl_url):
                     return dl_url
-            raise RuntimeError(f"未在 GitHub Releases 中找到匹配 {os_slug}/{arch} 的 rclone 压缩包")
+            raise _FallbackResolveError(f"未在 GitHub Releases 中找到匹配 {os_slug}/{arch} 的官方 rclone 压缩包")
 
         def _download_and_extract() -> str:
             handlers: list[Any] = []
@@ -796,9 +867,8 @@ class DriveManager:
                 return _download_zip_and_extract(opener, url, "官方")
             except _DownloadCancelledError:
                 raise
-            except (_InvalidZipDownloadError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as primary_exc:
-                if self.hub.is_cancelled(job_id):
-                    raise RuntimeError("下载已取消") from primary_exc
+            except (_InvalidZipDownloadError, _RemoteDownloadError) as primary_exc:
+                _check_cancelled()
                 loop.call_soon_threadsafe(
                     lambda err=str(primary_exc): self.hub.log(
                         f"rclone 官方源下载失败（{err}），尝试切换 GitHub Releases 备用源...",
@@ -808,6 +878,7 @@ class DriveManager:
                 )
                 try:
                     fallback_url = _resolve_github_release_url(opener)
+                    _check_cancelled()
                     loop.call_soon_threadsafe(
                         lambda u=fallback_url: self.hub.log(
                             f"正在从 GitHub Releases 备用源下载 rclone：{u}",
@@ -817,7 +888,7 @@ class DriveManager:
                     return _download_zip_and_extract(opener, fallback_url, "GitHub Releases")
                 except _DownloadCancelledError:
                     raise
-                except Exception as fallback_exc:
+                except (_InvalidZipDownloadError, _RemoteDownloadError, _FallbackResolveError) as fallback_exc:
                     raise RuntimeError(
                         f"下载 rclone 失败：官方源（{primary_exc}）；GitHub Releases 备用源（{fallback_exc}）。"
                         f"请检查右上角 ⚙ 设置中的 HTTP/HTTPS 代理配置，或手动从 https://github.com/rclone/rclone/releases "

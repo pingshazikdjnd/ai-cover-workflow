@@ -1945,17 +1945,14 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
         raw_files = [str(f) for f in req.files if str(f).strip()]
         clean_files: list[str] = []
         for raw in raw_files:
-            if raw.startswith("/") or "\\" in raw:
+            if raw.startswith("/") or raw.endswith("/") or "\\" in raw:
                 raise HTTPException(status_code=400, detail=f"非法仓库文件路径：{raw}")
-            rel = raw.strip("/")
-            if not rel:
-                continue
-            parts = rel.split("/")
+            parts = raw.split("/")
             if any(part in ("..", ".") or not part for part in parts):
-                raise HTTPException(status_code=400, detail=f"非法仓库文件路径：{rel}")
-            if Path(rel).suffix.lower() not in (".pth", ".index", ".zip"):
-                raise HTTPException(status_code=400, detail=f"仅支持下载 .pth / .index / .zip 文件：{rel}")
-            clean_files.append(rel)
+                raise HTTPException(status_code=400, detail=f"非法仓库文件路径：{raw}")
+            if Path(raw).suffix.lower() not in (".pth", ".index", ".zip"):
+                raise HTTPException(status_code=400, detail=f"仅支持下载 .pth / .index / .zip 文件：{raw}")
+            clean_files.append(raw)
         if not clean_files:
             raise HTTPException(status_code=400, detail="请至少选择一个要下载的 .pth / .index / .zip 文件")
 

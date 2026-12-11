@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
 import io
 import json
 import platform
@@ -122,7 +123,8 @@ def test_install_rclone_html_content_type_falls_back_to_github_releases(
     linux_bin = isolated_env["tmp_path"] / "bin" / "rclone"
     monkeypatch.setattr(dm_mod, "RCLONE_BIN", linux_bin)
 
-    valid_zip = _make_rclone_zip("rclone-v1.68.2-linux-amd64/rclone")
+    expected_bin_bytes = b"#!/bin/sh\necho rclone v1.68.2\n"
+    valid_zip = _make_rclone_zip("rclone-v1.68.2-linux-amd64/rclone", payload=expected_bin_bytes)
     gh_dl_url = "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-linux-amd64.zip"
     gh_api_payload = json.dumps(
         {
@@ -158,6 +160,7 @@ def test_install_rclone_html_content_type_falls_back_to_github_releases(
 
     async def fake_ver(_cfg, extra_args, **_kwargs):
         assert extra_args == ["version"]
+        assert linux_bin.read_bytes() == expected_bin_bytes
         return 0, "rclone v1.68.2", ""
 
     monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: FakeOpener())
@@ -166,7 +169,7 @@ def test_install_rclone_html_content_type_falls_back_to_github_releases(
     res = asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
     assert res["ok"] is True
     assert res["version"] == "rclone v1.68.2"
-    assert linux_bin.exists()
+    assert linux_bin.read_bytes() == expected_bin_bytes
     assert requested_urls == [
         "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
         "https://api.github.com/repos/rclone/rclone/releases/latest",
@@ -247,7 +250,7 @@ def test_install_rclone_short_body_and_cancelled_job(
     with pytest.raises(RuntimeError, match="缺少 PK\\\\x03\\\\x04 文件头"):
         asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
 
-    # Case B: Cancelled job must NOT trigger GitHub Releases fallback
+    # Case B: Cancelled job must NOT open primary or GitHub Releases fallback
     requested_urls: list[str] = []
     job = hub.create_job("install", "test cancel")
     hub.begin_cancel_active_job()
@@ -260,7 +263,172 @@ def test_install_rclone_short_body_and_cancelled_job(
     monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: CancelOpener())
     with pytest.raises(RuntimeError, match="下载已取消"):
         asyncio.run(gdrive.install_rclone(cfg_mod.load_config(), job_id=job.id))
-    assert requested_urls == ["https://downloads.rclone.org/rclone-current-linux-amd64.zip"]
+    assert requested_urls == []
+
+
+def test_install_rclone_incomplete_read_missing_exe_malformed_cl_and_untrusted_host(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    linux_bin = isolated_env["tmp_path"] / "bin" / "rclone"
+    monkeypatch.setattr(dm_mod, "RCLONE_BIN", linux_bin)
+
+    expected_bin = b"#!/bin/sh\necho ok\n"
+    valid_zip = _make_rclone_zip("rclone-v1.68.2-linux-amd64/rclone", payload=expected_bin)
+    missing_exe_zip = _make_rclone_zip("rclone-v1.68.2-linux-amd64/README.txt", payload=b"no binary here")
+    gh_dl_url = "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-linux-amd64.zip"
+    gh_api_payload = json.dumps(
+        {
+            "assets": [
+                {
+                    "name": "rclone-v1.68.2-linux-amd64.zip",
+                    "browser_download_url": "https://evil.example.com/rclone-v1.68.2-linux-amd64.zip",
+                },
+                {
+                    "name": "rclone-v1.68.2-linux-amd64.zip",
+                    "browser_download_url": gh_dl_url,
+                },
+            ]
+        }
+    ).encode("utf-8")
+
+    # Subcase A: Primary raises http.client.IncompleteRead; GitHub skips untrusted host and succeeds with malformed Content-Length
+    class IncompleteReadResp(_FakeResp):
+        def read(self, n: int = -1) -> bytes:
+            raise http.client.IncompleteRead(b"PK\x03\x04", 100)
+
+    requested_urls: list[str] = []
+
+    class FallbackOpener:
+        def open(self, req, timeout=45):
+            requested_urls.append(req.full_url)
+            if req.full_url.startswith("https://downloads.rclone.org/"):
+                return IncompleteReadResp(b"", headers={"Content-Length": "not-a-number"})
+            if req.full_url == "https://api.github.com/repos/rclone/rclone/releases/latest":
+                return _FakeResp(gh_api_payload, headers={"Content-Type": "application/json"})
+            if req.full_url == gh_dl_url:
+                return _FakeResp(valid_zip, headers={"Content-Type": "application/zip", "Content-Length": "invalid"})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    async def fake_ver(_cfg, extra_args, **_kwargs):
+        return 0, "rclone v1.68.2", ""
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: FallbackOpener())
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_ver)
+    res = asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
+    assert res["ok"] is True
+    assert linux_bin.read_bytes() == expected_bin
+    assert "https://evil.example.com/rclone-v1.68.2-linux-amd64.zip" not in requested_urls
+
+    # Subcase B: Primary valid ZIP missing expected binary still falls back to GitHub Releases
+    linux_bin.unlink()
+    requested_urls.clear()
+
+    class MissingExeOpener:
+        def open(self, req, timeout=45):
+            requested_urls.append(req.full_url)
+            if req.full_url.startswith("https://downloads.rclone.org/"):
+                return _FakeResp(missing_exe_zip, headers={"Content-Type": "application/zip"})
+            if req.full_url == "https://api.github.com/repos/rclone/rclone/releases/latest":
+                return _FakeResp(gh_api_payload, headers={"Content-Type": "application/json"})
+            if req.full_url == gh_dl_url:
+                return _FakeResp(valid_zip, headers={"Content-Type": "application/zip"})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: MissingExeOpener())
+    res2 = asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
+    assert res2["ok"] is True
+    assert linux_bin.read_bytes() == expected_bin
+    assert requested_urls == [
+        "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
+        "https://api.github.com/repos/rclone/rclone/releases/latest",
+        gh_dl_url,
+    ]
+
+
+def test_install_rclone_local_write_error_does_not_fallback_and_cancel_prevents_replace(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    win_bin = isolated_env["tmp_path"] / "bin" / "rclone.exe"
+    win_bin.parent.mkdir(parents=True, exist_ok=True)
+    win_bin.write_bytes(b"OLD_BINARY")
+    monkeypatch.setattr(dm_mod, "RCLONE_BIN", win_bin)
+
+    valid_zip = _make_rclone_zip("rclone-v1.68.2-windows-amd64/rclone.exe", payload=b"NEW_BINARY")
+    requested_urls: list[str] = []
+
+    class PrimaryOnlyOpener:
+        def open(self, req, timeout=45):
+            requested_urls.append(req.full_url)
+            return _FakeResp(valid_zip, headers={"Content-Type": "application/zip"})
+
+    orig_replace = Path.replace
+
+    def locked_replace(self: Path, target: Path):
+        if target == win_bin:
+            raise PermissionError("rclone.exe is locked by another process")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: PrimaryOnlyOpener())
+    monkeypatch.setattr(Path, "replace", locked_replace)
+
+    with pytest.raises(PermissionError, match="locked"):
+        asyncio.run(gdrive.install_rclone(cfg_mod.load_config()))
+    # Must NOT fall back to GitHub Releases on local filesystem error
+    assert requested_urls == ["https://downloads.rclone.org/rclone-current-windows-amd64.zip"]
+    assert win_bin.read_bytes() == b"OLD_BINARY"
+
+    # Cancellation during GitHub resolution must not open fallback asset URL
+    monkeypatch.setattr(Path, "replace", orig_replace)
+    requested_urls.clear()
+    job_gh = hub.create_job("install", "cancel during gh api")
+    gh_dl_url = "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-windows-amd64.zip"
+
+    class CancelDuringGhOpener:
+        def open(self, req, timeout=45):
+            requested_urls.append(req.full_url)
+            if req.full_url.startswith("https://downloads.rclone.org/"):
+                return _FakeResp(b"<html>blocked</html>", headers={"Content-Type": "text/html"})
+            if req.full_url == "https://api.github.com/repos/rclone/rclone/releases/latest":
+                hub.begin_cancel_active_job()
+                return _FakeResp(
+                    json.dumps(
+                        {"assets": [{"name": "rclone-v1.68.2-windows-amd64.zip", "browser_download_url": gh_dl_url}]}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+            raise AssertionError(f"Fallback asset should not be opened after cancel: {req.full_url}")
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: CancelDuringGhOpener())
+    with pytest.raises(RuntimeError, match="下载已取消"):
+        asyncio.run(gdrive.install_rclone(cfg_mod.load_config(), job_id=job_gh.id))
+    assert requested_urls == [
+        "https://downloads.rclone.org/rclone-current-windows-amd64.zip",
+        "https://api.github.com/repos/rclone/rclone/releases/latest",
+    ]
+    assert win_bin.read_bytes() == b"OLD_BINARY"
+
+    # Cancellation during extraction must NOT replace target_bin
+    hub.finish_job(job_gh.id, status="cancelled")
+    job_ext = hub.create_job("install", "cancel before replace")
+
+    class CancelOnExtractZipFile(zipfile.ZipFile):
+        def open(self, name, mode="r", pwd=None, *, force_zip64=False):
+            hub.begin_cancel_active_job()
+            return super().open(name, mode=mode, pwd=pwd, force_zip64=force_zip64)
+
+    monkeypatch.setattr(dm_mod.urllib.request, "build_opener", lambda *_a: PrimaryOnlyOpener())
+    monkeypatch.setattr(dm_mod.zipfile, "ZipFile", CancelOnExtractZipFile)
+    with pytest.raises(RuntimeError, match="下载已取消"):
+        asyncio.run(gdrive.install_rclone(cfg_mod.load_config(), job_id=job_ext.id))
+    assert win_bin.read_bytes() == b"OLD_BINARY"
+    assert not win_bin.with_name(".rclone.exe.tmp").exists()
 
 
 # ==============================================================================
@@ -347,12 +515,14 @@ def test_import_hf_allows_double_dot_filename_and_blocks_traversal_segments(
         assert job.status == "succeeded"
         assert captured_payloads[-1]["files"] == good_files
 
-        # Path traversal segments, leading slash, backslash, `.`, and empty segments must be rejected
+        # Path traversal segments, leading/trailing slash, backslash, `.`, and empty segments must be rejected
         bad_cases = [
             "../secret.pth",
             "sub/../secret.pth",
             "sub/..",
             "/abs/model.pth",
+            "model.pth/",
+            "model.pth//",
             "sub\\win.pth",
             "./rel.pth",
             "sub/./model.pth",
@@ -376,22 +546,23 @@ def test_import_hf_allows_double_dot_filename_and_blocks_traversal_segments(
 def test_hf_download_script_blocks_traversal_segments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    payload = {
-        "repo_id": "owner/model",
-        "revision": "main",
-        "folder_name": "mfolder",
-        "files": ["sub/../evil.pth"],
-        "folders": {"drive_root": str(tmp_path), "applio_backup_dir": "ApplioBackup"},
-    }
-    monkeypatch.setenv(
-        "JOB_CONFIG_B64",
-        base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"),
-    )
-    with pytest.raises(SystemExit) as exc_info:
-        hf_dl_mod.main()
-    assert exc_info.value.code == 1
-    out = capsys.readouterr().out
-    assert "非法仓库文件路径" in out
+    for bad_path in ("sub/../evil.pth", "/abs/evil.pth", "model.pth/", "model.pth//"):
+        payload = {
+            "repo_id": "owner/model",
+            "revision": "main",
+            "folder_name": "mfolder",
+            "files": [bad_path],
+            "folders": {"drive_root": str(tmp_path), "applio_backup_dir": "ApplioBackup"},
+        }
+        monkeypatch.setenv(
+            "JOB_CONFIG_B64",
+            base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"),
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            hf_dl_mod.main()
+        assert exc_info.value.code == 1
+        out = capsys.readouterr().out
+        assert "非法仓库文件路径" in out, f"Expected rejection for {bad_path!r}, got {out!r}"
 
 
 # ==============================================================================
