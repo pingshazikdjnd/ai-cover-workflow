@@ -241,6 +241,9 @@ def main() -> None:
             raise ValueError("请至少选择一个需要下载的模型文件。")
         if "/" in folder_name or "\\" in folder_name or ".." in folder_name:
             raise ValueError(f"非法目标文件夹名: {folder_name}")
+        for rel_path in files:
+            if "\\" in rel_path or any(part in ("..", ".") or not part for part in rel_path.split("/")):
+                raise ValueError(f"非法仓库文件路径: {rel_path}")
 
         drive_root = Path(folders["drive_root"])
         if not drive_root.exists():
