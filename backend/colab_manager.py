@@ -34,6 +34,7 @@ TRANSIENT_NET_ERRORS = (
     "ReadTimeout",
     "ConnectTimeout",
     "ConnectionError",
+    "handshake operation timed out",
 )
 WS_CLOSED_ERRORS = (
     "WebSocketConnectionClosedException",
@@ -50,16 +51,52 @@ def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
 
-def _summarize_error(out: str, rc: int) -> str:
+_PY_CHAIN_NOISE_PREFIXES = (
+    "The above exception was the direct cause",
+    "During handling of the above exception",
+)
+
+
+def _extract_clean_error_tail(out: str, max_lines: int = 6) -> str:
     clean_lines = [
         ln.strip()
         for ln in out.splitlines()
         if ln.strip()
         and not ln.lstrip().startswith(RICH_BOX_PREFIXES)
         and not ln.startswith("___JSON_")
+        and not ln.strip().startswith(_PY_CHAIN_NOISE_PREFIXES)
     ]
-    tail = "\n".join(clean_lines[-6:]) if clean_lines else out[-400:]
-    return f"远端执行失败 (exit={rc}): {tail}"
+    return "\n".join(clean_lines[-max_lines:]) if clean_lines else out[-400:].strip()
+
+
+def _colab_network_hint(out: str) -> str:
+    compact = re.sub(r"\s+", "", out).lower()
+    is_timeout_or_tls = any(
+        tok in compact
+        for tok in (
+            "readtimeout",
+            "connecttimeout",
+            "handshakeoperationtimedout",
+            "sslerror",
+            "proxyerror",
+        )
+    )
+    if is_timeout_or_tls and ("colab.dev" in compact or "handshakeoperationtimedout" in compact):
+        return (
+            "\n提示：连接 Colab GPU 节点 (*.colab.dev) 超时，请检查代理分流规则是否已包含 "
+            "colab.dev / prod.r.colab.dev，或切换延迟更低的节点后重试。"
+        )
+    return ""
+
+
+def _summarize_error(out: str, rc: int) -> str:
+    tail = _extract_clean_error_tail(out)
+    return f"远端执行失败 (exit={rc}): {tail}{_colab_network_hint(out)}"
+
+
+def _summarize_mount_error(out: str, rc: int) -> str:
+    tail = _extract_clean_error_tail(out)
+    return f"Google Drive 挂载失败 (exit={rc}): {tail}{_colab_network_hint(out)}"
 
 
 async def _iter_stream_lines(
@@ -330,6 +367,14 @@ class ColabManager:
         env["PYTHONIOENCODING"] = "utf-8"
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["no_proxy"] = "127.0.0.1,localhost"
+        # jupyter_kernel_client defaults REQUEST_TIMEOUT to 10s, which often trips
+        # TLS handshake / cold-start kernel creation over high-latency proxies.
+        raw_req_timeout = (env.get("REQUEST_TIMEOUT") or "").strip()
+        try:
+            if not raw_req_timeout or int(raw_req_timeout) < 30:
+                env["REQUEST_TIMEOUT"] = "30"
+        except ValueError:
+            env["REQUEST_TIMEOUT"] = "30"
         for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env.pop(k, None)
         proxy = (cfg.proxy_url or "").strip()
@@ -1299,12 +1344,14 @@ class ColabManager:
             lines: list[str] = []
             propagated_after_prompt = False
             saw_mount_failed = False
+            saw_transient_net_err = False
 
             try:
                 assert proc.stdout is not None
                 async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
                     lines.append(text)
-                    if text.strip():
+                    is_rich_box = text.lstrip().startswith(RICH_BOX_PREFIXES)
+                    if text.strip() and not is_rich_box:
                         self.hub.log(text, job_id=job_id)
                     m = URL_RE.search(text)
                     if m:
@@ -1318,12 +1365,18 @@ class ColabManager:
                     if "Credentials propagated" in text:
                         self._set_pending_auth(None)
                         propagated_after_prompt = True
-                    if "mounted at /content/drive" in text.lower():
+                    low = text.lower()
+                    if "mounted at /content/drive" in low:
                         self.drive_mounted = True
-                    if "mount failed" in text.lower() or "valueerror" in text.lower():
-                        saw_mount_failed = True
+                    if not is_rich_box:
+                        if "mount failed" in low or (
+                            propagated_after_prompt and low.strip().startswith("valueerror:")
+                        ):
+                            saw_mount_failed = True
+                        if any(tok.lower() in low for tok in TRANSIENT_NET_ERRORS):
+                            saw_transient_net_err = True
                     if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
-                        saw_mount_failed = True
+                        saw_transient_net_err = True
                         await asyncio.sleep(1.0)
                         await self._kill_proc_tree_async(proc)
                         break
@@ -1359,12 +1412,19 @@ class ColabManager:
                 self.hub.emit_event("status_refresh", {})
                 return {"ok": True, "mounted": True}
 
-            if retry_on_timeout and (propagated_after_prompt or saw_mount_failed):
-                self.hub.log(
-                    "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
-                    level="warn",
-                    job_id=job_id,
-                )
+            if retry_on_timeout and (propagated_after_prompt or saw_mount_failed or saw_transient_net_err):
+                if propagated_after_prompt or saw_mount_failed:
+                    self.hub.log(
+                        "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
+                else:
+                    self.hub.log(
+                        "连接 Colab GPU 节点遇到网络或握手波动，正在自动重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
                 await asyncio.sleep(1.5)
                 effective_cfg = (
                     cfg
@@ -1373,7 +1433,7 @@ class ColabManager:
                 )
                 return await self.mount_drive(effective_cfg, job_id=job_id, retry_on_timeout=False)
 
-            raise RuntimeError(f"Google Drive 挂载失败 (exit={rc}):\n{full_out[-1200:]}")
+            raise RuntimeError(_summarize_mount_error(full_out, rc))
         except BaseException:
             if not was_active:
                 self._mark_gpu_state(
