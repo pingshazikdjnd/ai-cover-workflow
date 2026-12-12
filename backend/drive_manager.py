@@ -193,6 +193,7 @@ class _RcloneStreamTracker:
         shared_rate_warn_state: Optional[list[float]] = None,
         ignore_dir_not_found: bool = False,
         single_file: bool = True,
+        operation: str = "transfer",
     ) -> None:
         self.hub = hub
         self.job_id = job_id
@@ -204,6 +205,7 @@ class _RcloneStreamTracker:
         self._shared_rate_warn_state = shared_rate_warn_state
         self.ignore_dir_not_found = ignore_dir_not_found
         self.single_file = single_file
+        self.operation = operation
         self._in_debug_block = False
         self._last_retry_round_logged = 1
         self._last_rate_warn_ts = -1e9
@@ -225,6 +227,7 @@ class _RcloneStreamTracker:
             shared_rate_warn_state=self._shared_rate_warn_state,
             ignore_dir_not_found=self.ignore_dir_not_found if ignore_dir_not_found is None else ignore_dir_not_found,
             single_file=self.single_file,
+            operation=self.operation,
         )
 
     def _prefix(self) -> str:
@@ -276,7 +279,13 @@ class _RcloneStreamTracker:
                 self._last_retry_tag = retry_tag
         detail_tag = f"（第 {retry_tag} 次低层重试）" if retry_tag else ""
         if is_rate:
-            if self.single_file:
+            if self.operation == "list":
+                self.hub.log(
+                    f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；读取目录较慢属正常限流等待。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
+                    level="warn",
+                    job_id=self.job_id,
+                )
+            elif self.single_file:
                 self.hub.log(
                     f"⚠️ {self._prefix()}Google Drive 触发接口限流，rclone 正在退避重试{detail_tag}；若进度累计体积翻倍属同一文件重传叠加，并非额外文件。建议在右上角 ⚙ 设置填写个人 OAuth Client ID。",
                     level="warn",
@@ -289,11 +298,18 @@ class _RcloneStreamTracker:
                     job_id=self.job_id,
                 )
         else:
-            self.hub.log(
-                f"⚠️ {self._prefix()}传输遇到网络波动或连接中断，rclone 正在自动重试{detail_tag}。",
-                level="warn",
-                job_id=self.job_id,
-            )
+            if self.operation == "list":
+                self.hub.log(
+                    f"⚠️ {self._prefix()}读取云盘遇到网络波动或连接中断，rclone 正在自动重试{detail_tag}。",
+                    level="warn",
+                    job_id=self.job_id,
+                )
+            else:
+                self.hub.log(
+                    f"⚠️ {self._prefix()}传输遇到网络波动或连接中断，rclone 正在自动重试{detail_tag}。",
+                    level="warn",
+                    job_id=self.job_id,
+                )
 
     def _map_pct(self, pct: int) -> int:
         if self.progress_range is None:
@@ -495,6 +511,7 @@ class DriveManager:
         *,
         shared_rate_warn_state: Optional[list[float]] = None,
         ignore_dir_not_found: bool = False,
+        operation: str = "list",
     ) -> _RcloneStreamTracker:
         return _RcloneStreamTracker(
             self.hub,
@@ -506,6 +523,7 @@ class DriveManager:
             anon_client_warn_state=self._anon_client_warn_state,
             shared_rate_warn_state=shared_rate_warn_state,
             ignore_dir_not_found=ignore_dir_not_found,
+            operation=operation,
         )
 
     def _read_remote_token_fingerprint(self, remote: str) -> str:
@@ -1715,6 +1733,10 @@ class DriveManager:
                 self._lsjson(cfg, f.dereverb_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=d_tracker),
                 self._lsjson(cfg, f.output_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=o_tracker),
             )
+        except asyncio.CancelledError:
+            if manual:
+                self.hub.log("已取消上一次刷新云盘批次列表的请求。", level="info")
+            raise
         except Exception as exc:
             if manual:
                 self.hub.log(f"刷新云盘批次列表失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")
@@ -1793,6 +1815,10 @@ class DriveManager:
                 _guarded(self.list_dry_vocals(cfg, clean, stream_tracker=_mk_tracker())),
                 _guarded(self.list_outputs(cfg, clean, stream_tracker=_mk_tracker())),
             )
+        except asyncio.CancelledError:
+            if manual:
+                self.hub.log(f"已取消读取批次「{clean}」详情的旧请求。", level="info")
+            raise
         except Exception as exc:
             if manual:
                 self.hub.log(f"读取批次「{clean}」详情失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")

@@ -100,6 +100,7 @@ async def lifespan(_app: FastAPI):
     _last_activity_ts = time.monotonic()
     _no_client_idle_since = None
     _idle_warning_stage = 0
+    _active_drive_read_tasks.clear()
     loop = asyncio.get_running_loop()
     saved_signal_handlers: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
@@ -272,6 +273,7 @@ _no_client_idle_since: Optional[float] = None
 _idle_warning_stage: int = 0
 _idle_reaper_task: Optional[asyncio.Task[Any]] = None
 _last_mismatch_log_pair: Optional[tuple[int, str, str]] = None
+_active_drive_read_tasks: dict[str, tuple[asyncio.Task[Any], list[bool]]] = {}
 
 
 def touch_activity() -> None:
@@ -1263,25 +1265,105 @@ async def cancel_job() -> dict[str, Any]:
     return {"ok": True, "killed": killed}
 
 
+async def _run_cancellable_drive_read(
+    request: Request,
+    coro: Any,
+    *,
+    cancel_detail: str,
+    supersede_key: Optional[str] = None,
+) -> dict[str, Any]:
+    """Runs a Drive read coroutine, cancelling it on client disconnect or superseding request."""
+    loop = asyncio.get_running_loop()
+    if supersede_key:
+        prev = _active_drive_read_tasks.get(supersede_key)
+        if prev is not None:
+            prev_task, prev_superseded = prev
+            if not prev_task.done() and prev_task.get_loop() is loop:
+                prev_superseded[0] = True
+                prev_task.cancel()
+
+    task = asyncio.create_task(coro)
+    superseded = [False]
+    if supersede_key:
+        _active_drive_read_tasks[supersede_key] = (task, superseded)
+    disconnected = False
+
+    async def _watch_disconnect() -> None:
+        nonlocal disconnected
+        while not task.done():
+            try:
+                if await request.is_disconnected():
+                    disconnected = True
+                    if not task.done():
+                        task.cancel()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        res = await task
+        if disconnected or superseded[0] or await request.is_disconnected():
+            disconnected = True
+            raise asyncio.CancelledError()
+        return res
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+        await _wait_task_handle_release(task, 5.0)
+        if disconnected or superseded[0]:
+            raise HTTPException(status_code=499, detail=cancel_detail)
+        raise
+    finally:
+        if supersede_key and _active_drive_read_tasks.get(supersede_key) == (task, superseded):
+            _active_drive_read_tasks.pop(supersede_key, None)
+        if not watcher.done():
+            watcher.cancel()
+        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
 @app.get("/api/drive/batches")
-async def list_drive_batches(manual: bool = False) -> dict[str, Any]:
+async def list_drive_batches(request: Request, manual: bool = False) -> dict[str, Any]:
     cfg = load_config()
     try:
-        if _supports_kwarg(gdrive.list_batches, "manual"):
-            return await gdrive.list_batches(cfg, manual=manual)
-        return await gdrive.list_batches(cfg)
+        coro = (
+            gdrive.list_batches(cfg, manual=manual)
+            if _supports_kwarg(gdrive.list_batches, "manual")
+            else gdrive.list_batches(cfg)
+        )
+        return await _run_cancellable_drive_read(
+            request,
+            coro,
+            cancel_detail="刷新批次列表请求已取消",
+            supersede_key="list_batches",
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/drive/batch-detail")
-async def get_drive_batch_detail(batch_name: str, manual: bool = False) -> dict[str, Any]:
+async def get_drive_batch_detail(request: Request, batch_name: str, manual: bool = False) -> dict[str, Any]:
     clean_batch = _validate_single_folder_name(batch_name, "批次文件夹名")
     cfg = load_config()
     try:
-        if _supports_kwarg(gdrive.get_batch_detail, "manual"):
-            return await gdrive.get_batch_detail(cfg, clean_batch, manual=manual)
-        return await gdrive.get_batch_detail(cfg, clean_batch)
+        coro = (
+            gdrive.get_batch_detail(cfg, clean_batch, manual=manual)
+            if _supports_kwarg(gdrive.get_batch_detail, "manual")
+            else gdrive.get_batch_detail(cfg, clean_batch)
+        )
+        return await _run_cancellable_drive_read(
+            request,
+            coro,
+            cancel_detail="读取批次详情请求已取消",
+            supersede_key="batch_detail",
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

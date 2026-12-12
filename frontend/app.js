@@ -12,6 +12,10 @@ const state = {
   activeBatch: "",
   selectSeq: 0,
   loadingBatchDetail: false,
+  batchDetailAbort: null,
+  batchDetailTarget: "",
+  refreshBatchesSeq: 0,
+  refreshBatchesAbort: null,
   hasUnsavedGrouping: false,
   savingGrouping: false,
   inFlightAction: false,
@@ -876,7 +880,7 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
       : state.activeBatch;
     if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
       await refreshBatches(true);
-      if (nextBatch) await onSelectBatch(nextBatch, true);
+      if (nextBatch) await onSelectBatch(nextBatch, true, true);
     }
     if (job.kind === "hf_import" || job.kind === "upload_model") {
       const importedFolder = job.result?.folder_name || "";
@@ -1026,9 +1030,20 @@ function renderStatus(status, activeJob, recentJobs = null) {
     state.preview.output.cacheVer += 1;
     stopPreview("dry");
     stopPreview("output");
+    if (state.batchDetailAbort) {
+      try { state.batchDetailAbort.abort(); } catch (_) {}
+      state.batchDetailAbort = null;
+    }
+    if (state.refreshBatchesAbort) {
+      try { state.refreshBatchesAbort.abort(); } catch (_) {}
+      state.refreshBatchesAbort = null;
+    }
+    state.batchDetailTarget = "";
+    state.loadingBatchDetail = false;
     state.batches = [];
     state.activeBatch = "";
     state.selectSeq += 1;
+    state.refreshBatchesSeq += 1;
     state.prevGroupCounts = { female: null, male: null };
     state.dryVocals = [];
     state.genderAssignments = {};
@@ -1180,10 +1195,25 @@ function renderStageStrip() {
   `;
 }
 
-async function onSelectBatch(name, silent = false) {
-  const seq = ++state.selectSeq;
+async function onSelectBatch(name, silent = false, force = false) {
   const prevBatch = state.activeBatch;
   const nextBatch = name || "";
+  if (
+    !force
+    && state.loadingBatchDetail
+    && nextBatch
+    && nextBatch === prevBatch
+    && state.batchDetailTarget === nextBatch
+  ) {
+    if (!silent) toast(`批次「${nextBatch}」正在读取中，请稍候...`);
+    return;
+  }
+  const seq = ++state.selectSeq;
+  if (state.batchDetailAbort) {
+    try { state.batchDetailAbort.abort(); } catch (_) {}
+    state.batchDetailAbort = null;
+  }
+  state.batchDetailTarget = "";
   state.activeBatch = nextBatch;
   if (nextBatch !== prevBatch) {
     state.prevGroupCounts = { female: null, male: null };
@@ -1205,8 +1235,14 @@ async function onSelectBatch(name, silent = false) {
   renderOutputs();
   if (!silent && state.activeBatch) toast(`正在读取批次「${state.activeBatch}」详情...`);
   if (state.status?.gdrive?.connected && state.activeBatch) {
+    const ac = new AbortController();
+    state.batchDetailAbort = ac;
+    state.batchDetailTarget = nextBatch;
     try {
-      const detail = await api(`/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}${silent ? "" : "&manual=1"}`);
+      const detail = await api(
+        `/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}${silent ? "" : "&manual=1"}`,
+        { signal: ac.signal }
+      );
       if (seq !== state.selectSeq) return;
       const idx = state.batches.findIndex((b) => b.name === name);
       if (idx >= 0) state.batches[idx] = detail.batch;
@@ -1216,9 +1252,13 @@ async function onSelectBatch(name, silent = false) {
       state.outputs = detail.outputs || [];
       $("outputsPathHint").textContent = `${detail.output_dir}（共 ${state.outputs.length} 首）`;
     } catch (err) {
-      if (seq !== state.selectSeq) return;
+      if (err?.name === "AbortError" || seq !== state.selectSeq) return;
       if (!silent) toast(err.message, "err");
     } finally {
+      if (state.batchDetailAbort === ac) {
+        state.batchDetailAbort = null;
+        state.batchDetailTarget = "";
+      }
       if (seq === state.selectSeq) {
         state.loadingBatchDetail = false;
         renderBatches();
@@ -1233,9 +1273,17 @@ async function onSelectBatch(name, silent = false) {
 }
 
 async function refreshBatches(silent = false) {
+  const seq = ++state.refreshBatchesSeq;
+  if (state.refreshBatchesAbort) {
+    try { state.refreshBatchesAbort.abort(); } catch (_) {}
+    state.refreshBatchesAbort = null;
+  }
+  const ac = new AbortController();
+  state.refreshBatchesAbort = ac;
   try {
     if (!silent) toast("正在扫描云盘批次...");
-    const data = await api(`/api/drive/batches${silent ? "" : "?manual=1"}`);
+    const data = await api(`/api/drive/batches${silent ? "" : "?manual=1"}`, { signal: ac.signal });
+    if (seq !== state.refreshBatchesSeq) return;
     const prevActive = getBatchObj();
     const nextBatches = data.batches || [];
     // Preserve already-fetched detailed counts for silent refreshes (manual refresh re-fetches active detail below)
@@ -1245,6 +1293,13 @@ async function refreshBatches(silent = false) {
     }
     state.batches = nextBatches;
     if (state.activeBatch && !getBatchObj()) {
+      state.selectSeq += 1;
+      if (state.batchDetailAbort) {
+        try { state.batchDetailAbort.abort(); } catch (_) {}
+        state.batchDetailAbort = null;
+      }
+      state.batchDetailTarget = "";
+      state.loadingBatchDetail = false;
       state.activeBatch = "";
       state.prevGroupCounts = { female: null, male: null };
       state.dryVocals = [];
@@ -1258,12 +1313,17 @@ async function refreshBatches(silent = false) {
     updateGuideAndFocus();
     if (!silent) {
       if (state.activeBatch && getBatchObj()) {
-        await onSelectBatch(state.activeBatch, true);
+        await onSelectBatch(state.activeBatch, true, true);
       }
       toast(`已加载 ${state.batches.length} 个批次`);
     }
   } catch (err) {
+    if (err?.name === "AbortError" || seq !== state.refreshBatchesSeq) return;
     if (!silent) toast(err.message, "err");
+  } finally {
+    if (state.refreshBatchesAbort === ac) {
+      state.refreshBatchesAbort = null;
+    }
   }
 }
 
