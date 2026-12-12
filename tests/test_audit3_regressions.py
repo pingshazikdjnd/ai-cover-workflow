@@ -402,7 +402,6 @@ def test_uvr_outer_written_files_remote_md5_verified_before_auto_stop(
     inst_md5 = hashlib.md5(inst_bytes).hexdigest()
 
     stop_calls: list[str] = []
-    invalidated_filenames: list[Any] = []
     outer_ready = False
 
     async def fake_ensure_ready(*_a, **_kw):
@@ -472,12 +471,6 @@ def test_uvr_outer_written_files_remote_md5_verified_before_auto_stop(
         kw["interval"] = 0.01
         return await orig_wait(cfg, rdir, files, **kw)
 
-    orig_invalidate = gdrive.invalidate_preview_cache
-
-    def spy_invalidate(**kw):
-        invalidated_filenames.append(kw.get("filenames"))
-        return orig_invalidate(**kw)
-
     monkeypatch.setattr(colab, "ensure_ready", fake_ensure_ready)
     monkeypatch.setattr(colab, "stop_session", fake_stop_session)
     monkeypatch.setattr(colab, "exec_json_script", fake_exec_uvr)
@@ -485,7 +478,6 @@ def test_uvr_outer_written_files_remote_md5_verified_before_auto_stop(
     monkeypatch.setattr(gdrive, "_has_remote", lambda _r: True)
     monkeypatch.setattr(gdrive, "_lsjson", fake_lsjson)
     monkeypatch.setattr(gdrive, "wait_for_remote_files", fast_wait)
-    monkeypatch.setattr(gdrive, "invalidate_preview_cache", spy_invalidate)
 
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
         # Subcase A: outer Instrumental MD5 mismatch -> must NOT stop GPU & emits warning
@@ -499,8 +491,6 @@ def test_uvr_outer_written_files_remote_md5_verified_before_auto_stop(
         assert job1.status == "succeeded"
         assert stop_calls == []
         assert any("核验超时" in e["message"] and e["level"] == "warn" for e in hub.recent_logs(20))
-        # Preview cache invalidation only includes primary written_files, NOT outer_written_files
-        assert invalidated_filenames[-1] == ["De-reverb/b1/track_(No Reverb)_s3.wav"]
 
         # Subcase B: outer MD5 now matches -> stop_session succeeds
         outer_ready = True
@@ -908,66 +898,18 @@ def test_hf_download_truncation_detection_and_config_atomic_save_backup_guard(
 
 
 # ==============================================================================
-# 8. [P2-1, P2-2, P2-5, P2-6, P2-8] Preview isolation, eviction, config reset, UNC, Applio dup names
+# 8. [P2-5, P2-6, P2-8] UNC path guards, pick_folder sanitization, Applio dup names
 # ==============================================================================
 
 
-def test_preview_same_name_isolation_config_invalidation_and_unc_guards(
+def test_unc_guards_and_pick_folder_sanitization(
     isolated_env, monkeypatch: pytest.MonkeyPatch
 ):
     gdrive: DriveManager = isolated_env["gdrive"]
     tmp_path: Path = isolated_env["tmp_path"]
-    tmp_up: Path = isolated_env["tmp_up"]
-
-    # Subcase A: 同名不同子目录干音 (女声/dup.wav vs 男声/dup.wav) 互不串播 + LRU 上限淘汰 + stale lock 清理
-    payload_map = {
-        "gdrive:De-reverb/b_iso/女声/dup.wav": b"RIFF_FEMALE_BYTES",
-        "gdrive:De-reverb/b_iso/男声/dup.wav": b"RIFF_MALE_BYTES",
-    }
-
-    async def iso_rclone(_cfg, extra_args, **_kw):
-        src_remote = extra_args[-2]
-        dst = Path(extra_args[-1])
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(payload_map.get(src_remote, b"RIFF_OTHER_" + src_remote.encode("utf-8")))
-        return 0, "", ""
-
-    monkeypatch.setattr(gdrive, "_run_rclone", iso_rclone)
     monkeypatch.setattr(dm_mod, "RCLONE_CONF", tmp_path / "rclone.conf")
 
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        rf = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": "b_iso", "rel_path": "女声/dup.wav"},
-        )
-        rm = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": "b_iso", "rel_path": "男声/dup.wav"},
-        )
-        assert rf.status_code == 200 and rf.content == b"RIFF_FEMALE_BYTES"
-        assert rm.status_code == 200 and rm.content == b"RIFF_MALE_BYTES"
-
-        # Eviction: fetching 15 distinct output files bounds preview_cache <= 12 files & cleans stale locks
-        for i in range(15):
-            r_i = client.get(
-                "/api/drive/preview-audio",
-                params={"kind": "output", "batch_name": "b_lru", "rel_path": f"track_{i:02d}.wav"},
-            )
-            assert r_i.status_code == 200
-        cached_after_lru = list((tmp_up / "preview_cache").iterdir())
-        assert len(cached_after_lru) <= gdrive._PREVIEW_CACHE_MAX_FILES
-        # Every remaining entry in _preview_locks points to an existing cached file
-        for lock_p in gdrive._preview_locks:
-            assert lock_p.exists()
-
-        # Subcase B: PUT /api/config changing folders.dereverb_dir invalidates preview cache
-        assert len(list((tmp_up / "preview_cache").iterdir())) > 0
-        cfg_data = cfg_mod.load_config().model_dump()
-        cfg_data["folders"]["dereverb_dir"] = "De-reverb-v2"
-        r_cfg_ok = client.put("/api/config", json=cfg_data, headers=HDRS)
-        assert r_cfg_ok.status_code == 200
-        assert not (tmp_up / "preview_cache").exists()
-
         # Subcase C: Mixed-slash UNC rejected BEFORE Path.resolve + PUT /api/config rejects UNC download_dir
         orig_resolve = Path.resolve
 

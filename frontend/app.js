@@ -61,10 +61,6 @@ const state = {
     generation: 0,
     previousFocus: null,
   },
-  preview: {
-    dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
-    output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
-  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1006,163 +1002,6 @@ function notifyUserActivity(force = false) {
   api("/api/session/keepalive", { method: "POST" }).catch(() => {});
 }
 
-function getPreviewRefs(kind) {
-  if (kind === "dry") {
-    return {
-      bar: $("dryPreviewBar"),
-      titleEl: $("dryPreviewTitle"),
-      statusEl: $("dryPreviewStatus"),
-      audioEl: $("dryPreviewAudio"),
-      closeBtn: $("btnCloseDryPreview"),
-      listEl: $("dryVocalList"),
-    };
-  }
-  return {
-    bar: $("outputPreviewBar"),
-    titleEl: $("outputPreviewTitle"),
-    statusEl: $("outputPreviewStatus"),
-    audioEl: $("outputPreviewAudio"),
-    closeBtn: $("btnCloseOutputPreview"),
-    listEl: $("outputList"),
-  };
-}
-
-function syncPreviewButtonsUI(kind) {
-  const refs = getPreviewRefs(kind);
-  const slot = state.preview[kind];
-  if (!refs.listEl) return;
-  refs.listEl.querySelectorAll(".preview-btn").forEach((btn) => {
-    const isThis = slot.key && btn.dataset.previewKey === slot.key;
-    btn.classList.toggle("playing", !!(isThis && slot.playing));
-    if (isThis && slot.loading) {
-      btn.textContent = "⏳ 加载中...";
-    } else if (isThis && slot.playing) {
-      btn.textContent = "⏸ 暂停";
-    } else {
-      btn.textContent = "▶ 试听";
-    }
-    const row = btn.closest(".dry-item, .output-row");
-    if (row) row.classList.toggle("is-previewing", !!isThis);
-  });
-}
-
-function buildPreviewAudioUrl(kind, batchName, relPath, cacheVer = 0) {
-  return `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(batchName)}&rel_path=${encodeURIComponent(relPath)}&v=${cacheVer}`;
-}
-
-function clearPreviewReloadHandler(slot, audioEl) {
-  if (slot._reloadHandler && audioEl) {
-    try { audioEl.removeEventListener("loadedmetadata", slot._reloadHandler); } catch (_) {}
-  }
-  slot._reloadHandler = null;
-}
-
-function stopPreview(kind, hideBar = true) {
-  const slot = state.preview[kind];
-  const refs = getPreviewRefs(kind);
-  slot.seq += 1;
-  if (slot.abort) {
-    try { slot.abort.abort(); } catch (_) {}
-    slot.abort = null;
-  }
-  clearPreviewReloadHandler(slot, refs.audioEl);
-  slot.key = "";
-  slot.relPath = "";
-  slot.batch = "";
-  slot.title = "";
-  slot.loading = false;
-  slot.playing = false;
-  if (refs.audioEl) {
-    try { refs.audioEl.pause(); } catch (_) {}
-    refs.audioEl.removeAttribute("src");
-    try { refs.audioEl.load(); } catch (_) {}
-  }
-  if (refs.statusEl) refs.statusEl.textContent = "";
-  if (refs.bar && hideBar) refs.bar.classList.add("hidden");
-  syncPreviewButtonsUI(kind);
-}
-
-async function togglePreviewAudio(kind, key, relPath, title) {
-  if (!state.activeBatch) return;
-  notifyUserActivity();
-  const otherKind = kind === "dry" ? "output" : "dry";
-  const otherRefs = getPreviewRefs(otherKind);
-  if (otherRefs.audioEl && !otherRefs.audioEl.paused) {
-    try { otherRefs.audioEl.pause(); } catch (_) {}
-  }
-
-  const slot = state.preview[kind];
-  const refs = getPreviewRefs(kind);
-  const url = buildPreviewAudioUrl(kind, state.activeBatch, relPath, slot.cacheVer || 0);
-  const curSrc = refs.audioEl ? refs.audioEl.getAttribute("src") : "";
-  if (
-    slot.key === key
-    && slot.relPath === relPath
-    && slot.batch === state.activeBatch
-    && refs.audioEl
-    && curSrc === url
-  ) {
-    if (refs.audioEl.paused) {
-      try {
-        await refs.audioEl.play();
-      } catch (err) {
-        toast(`无法播放音频：${err.message || err}`, "err");
-      }
-    } else {
-      refs.audioEl.pause();
-    }
-    return;
-  }
-
-  const seq = slot.seq + 1;
-  if (slot.abort) {
-    try { slot.abort.abort(); } catch (_) {}
-  }
-  clearPreviewReloadHandler(slot, refs.audioEl);
-  const abortCtrl = new AbortController();
-  slot.seq = seq;
-  slot.abort = abortCtrl;
-  slot.key = key;
-  slot.relPath = relPath;
-  slot.batch = state.activeBatch;
-  slot.title = title;
-  slot.loading = true;
-  slot.playing = false;
-
-  if (refs.bar) refs.bar.classList.remove("hidden");
-  if (refs.titleEl) refs.titleEl.textContent = title;
-  if (refs.statusEl) refs.statusEl.textContent = "正在从云盘缓冲到本地（0 GPU）...";
-  if (refs.audioEl) {
-    try { refs.audioEl.pause(); } catch (_) {}
-  }
-  syncPreviewButtonsUI(kind);
-
-  try {
-    const probe = await fetch(url, {
-      headers: { Range: "bytes=0-0" },
-      signal: abortCtrl.signal,
-    });
-    if (!probe.ok) {
-      const errData = await probe.json().catch(() => ({}));
-      throw new Error(errData.detail || errData.error || `试听加载失败 (${probe.status})`);
-    }
-    if (slot.seq !== seq) return;
-    slot.abort = null;
-    if (refs.statusEl) refs.statusEl.textContent = "支持拖拽进度条快进";
-    refs.audioEl.src = url;
-    refs.audioEl.load();
-    await refs.audioEl.play();
-  } catch (err) {
-    if (err && err.name === "AbortError") return;
-    if (slot.seq !== seq) return;
-    slot.loading = false;
-    slot.playing = false;
-    if (refs.statusEl) refs.statusEl.textContent = "加载失败";
-    syncPreviewButtonsUI(kind);
-    toast(err?.message || "加载试听音频失败", "err");
-  }
-}
-
 async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
   if (!job || job.status !== "succeeded" || !job.id) return;
   if (state.syncedSucceededJobs.has(job.id)) return;
@@ -1182,13 +1021,6 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
     }
   }
   if (st?.gdrive?.connected) {
-    if (job.kind === "uvr") {
-      state.preview.dry.cacheVer += 1;
-      stopPreview("dry");
-    } else if (job.kind === "applio") {
-      state.preview.output.cacheVer += 1;
-      stopPreview("output");
-    }
     const nextBatch = (job.kind === "upload" && job.result?.batch_name)
       ? job.result.batch_name
       : state.activeBatch;
@@ -1340,10 +1172,6 @@ function renderStatus(status, activeJob, recentJobs = null) {
   const shouldWorkspaceReload = driveOk && !running && !state.savingGrouping && (workspaceSwitched || state.pendingWorkspaceReload);
   if (shouldWorkspaceReload) {
     state.pendingWorkspaceReload = false;
-    state.preview.dry.cacheVer += 1;
-    state.preview.output.cacheVer += 1;
-    stopPreview("dry");
-    stopPreview("output");
     if (state.batchDetailAbort) {
       try { state.batchDetailAbort.abort(); } catch (_) {}
       state.batchDetailAbort = null;
@@ -1531,8 +1359,6 @@ async function onSelectBatch(name, silent = false, force = false) {
   state.activeBatch = nextBatch;
   if (nextBatch !== prevBatch) {
     state.prevGroupCounts = { female: null, male: null };
-    stopPreview("dry");
-    stopPreview("output");
   }
   state.dryVocals = [];
   state.genderAssignments = {};
@@ -1705,15 +1531,6 @@ function renderDryVocals(skipStatusSync = false) {
     row.className = "dry-item";
     row.innerHTML = `<div class="dry-name"><strong title="${escapeHtml(item.filename)}">${escapeHtml(title)}</strong><small title="${escapeHtml(item.rel_path)}">${item.size_mb} MB · ${escapeHtml(item.rel_path)}</small></div>`;
 
-    const previewBtn = document.createElement("button");
-    previewBtn.type = "button";
-    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
-    previewBtn.dataset.previewKind = "dry";
-    previewBtn.dataset.previewKey = key;
-    previewBtn.textContent = "▶ 试听";
-    previewBtn.onclick = () => togglePreviewAudio("dry", key, item.rel_path, title);
-    row.appendChild(previewBtn);
-
     const seg = document.createElement("div");
     seg.className = "seg-group";
     for (const opt of [
@@ -1735,7 +1552,6 @@ function renderDryVocals(skipStatusSync = false) {
     row.appendChild(seg);
     list.appendChild(row);
   }
-  syncPreviewButtonsUI("dry");
   updateGenderCountsUI();
   if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
@@ -1782,59 +1598,7 @@ async function saveGenderGrouping() {
       state.dryVocals = data.files || [];
       state.genderAssignments = {};
       for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
-      const previewSlot = state.preview.dry;
-      if (previewSlot.key && previewSlot.batch === reqBatch) {
-        const oldLeaf = (previewSlot.relPath || previewSlot.key).split("/").pop();
-        let matched = state.dryVocals.find((f) => dryKey(f) === previewSlot.key);
-        if (!matched && oldLeaf) {
-          const leafMatches = state.dryVocals.filter((f) => f.filename === oldLeaf);
-          if (leafMatches.length === 1) {
-            matched = leafMatches[0];
-          }
-        }
-        if (matched) {
-          const oldRelPath = previewSlot.relPath;
-          const nextKey = dryKey(matched);
-          const nextRelPath = matched.rel_path || matched.filename;
-          previewSlot.key = nextKey;
-          previewSlot.relPath = nextRelPath;
-          const dryRefs = getPreviewRefs("dry");
-          if (oldRelPath !== nextRelPath && dryRefs.audioEl) {
-            if (previewSlot.abort) {
-              togglePreviewAudio("dry", nextKey, nextRelPath, previewSlot.title || extractSongTitle(matched.filename));
-            } else if (dryRefs.audioEl.getAttribute("src")) {
-              const audioEl = dryRefs.audioEl;
-              const wasPlaying = !audioEl.paused && !audioEl.ended;
-              const resumeTime = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
-              const nextUrl = buildPreviewAudioUrl("dry", reqBatch, nextRelPath, previewSlot.cacheVer || 0);
-              const expectedSeq = previewSlot.seq;
-              clearPreviewReloadHandler(previewSlot, audioEl);
-              const onLoaded = () => {
-                if (previewSlot._reloadHandler === onLoaded) {
-                  previewSlot._reloadHandler = null;
-                }
-                if (previewSlot.seq !== expectedSeq || previewSlot.key !== nextKey) return;
-                if (resumeTime > 0 && (!Number.isFinite(audioEl.duration) || resumeTime < audioEl.duration)) {
-                  try {
-                    audioEl.currentTime = resumeTime;
-                  } catch (_) {}
-                }
-                if (wasPlaying) {
-                  audioEl.play().catch(() => {});
-                }
-              };
-              previewSlot._reloadHandler = onLoaded;
-              audioEl.addEventListener("loadedmetadata", onLoaded, { once: true });
-              audioEl.src = nextUrl;
-              audioEl.load();
-            }
-          }
-        } else {
-          stopPreview("dry");
-        }
-      }
       renderDryVocals(true);
-      syncPreviewButtonsUI("dry");
     }
     renderBatches();
     updateGuideAndFocus();
@@ -2509,15 +2273,6 @@ function renderOutputs(skipStatusSync = false) {
     const actions = document.createElement("div");
     actions.className = "output-actions";
 
-    const previewBtn = document.createElement("button");
-    previewBtn.type = "button";
-    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
-    previewBtn.dataset.previewKind = "output";
-    previewBtn.dataset.previewKey = f.filename;
-    previewBtn.textContent = "▶ 试听";
-    previewBtn.onclick = () => togglePreviewAudio("output", f.filename, f.filename, title);
-    actions.appendChild(previewBtn);
-
     const sizeEl = document.createElement("span");
     sizeEl.className = "output-size";
     sizeEl.textContent = `${f.size_mb} MB`;
@@ -2526,7 +2281,6 @@ function renderOutputs(skipStatusSync = false) {
     div.appendChild(actions);
     list.appendChild(div);
   }
-  syncPreviewButtonsUI("output");
   if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
 
@@ -2970,56 +2724,6 @@ function bindEvents() {
   };
 
   $("btnGpuGuardStop").onclick = () => $("btnStopSession").click();
-
-  for (const kind of ["dry", "output"]) {
-    const refs = getPreviewRefs(kind);
-    if (refs.closeBtn) {
-      refs.closeBtn.onclick = () => stopPreview(kind);
-    }
-    if (refs.audioEl) {
-      refs.audioEl.addEventListener("play", () => {
-        notifyUserActivity();
-        const slot = state.preview[kind];
-        slot.loading = false;
-        slot.playing = true;
-        if (refs.statusEl) refs.statusEl.textContent = "播放中（支持拖拽进度条快进）";
-        syncPreviewButtonsUI(kind);
-      });
-      refs.audioEl.addEventListener("pause", () => {
-        const slot = state.preview[kind];
-        slot.playing = false;
-        if (!slot.loading && refs.statusEl && slot.key) {
-          refs.statusEl.textContent = refs.audioEl.ended ? "播放结束" : "已暂停";
-        }
-        syncPreviewButtonsUI(kind);
-      });
-      refs.audioEl.addEventListener("waiting", () => {
-        const slot = state.preview[kind];
-        if (slot.key) {
-          slot.loading = true;
-          syncPreviewButtonsUI(kind);
-        }
-      });
-      refs.audioEl.addEventListener("canplay", () => {
-        const slot = state.preview[kind];
-        if (slot.loading) {
-          slot.loading = false;
-          syncPreviewButtonsUI(kind);
-        }
-      });
-      refs.audioEl.addEventListener("seeking", () => {
-        notifyUserActivity();
-      });
-      refs.audioEl.addEventListener("error", () => {
-        const slot = state.preview[kind];
-        if (!slot.key) return;
-        slot.loading = false;
-        slot.playing = false;
-        if (refs.statusEl) refs.statusEl.textContent = "音频解码失败";
-        syncPreviewButtonsUI(kind);
-      });
-    }
-  }
 
   window.addEventListener("beforeunload", (e) => {
     const running = !!(state.activeJob && state.activeJob.status === "running");

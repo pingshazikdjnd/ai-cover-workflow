@@ -29,7 +29,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
@@ -892,8 +891,6 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
         ):
             if hasattr(gdrive, "bump_workspace_epoch"):
                 gdrive.bump_workspace_epoch()
-            if hasattr(gdrive, "invalidate_preview_cache"):
-                gdrive.invalidate_preview_cache()
     if old_cfg.session_name != saved.session_name or old_cfg.folders.drive_root != saved.folders.drive_root:
         colab.drive_mounted = False
     if (
@@ -1966,32 +1963,22 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_uvr if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            written_files: list[dict[str, Any]] = []
-            outer_written_files: list[dict[str, Any]] = []
-            try:
-                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-                res = await colab.exec_json_script(
-                    cfg,
-                    COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
-                    {
-                        "folders": cfg.folders.model_dump(),
-                        "uvr": cfg.uvr.model_dump(),
-                        "batch_name": clean_batch,
-                        "overwrite": req.overwrite,
-                        "stages": req.stages,
-                    },
-                    job_id=job_id,
-                    stream_logs=True,
-                )
-                written_files = res.get("written_files") or []
-                outer_written_files = res.get("outer_written_files") or []
-            finally:
-                if written_files or req.overwrite:
-                    gdrive.invalidate_preview_cache(
-                        kind="dry",
-                        batch_name=clean_batch,
-                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
-                    )
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "uvr": cfg.uvr.model_dump(),
+                    "batch_name": clean_batch,
+                    "overwrite": req.overwrite,
+                    "stages": req.stages,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
+            outer_written_files = res.get("outer_written_files") or []
             verify_files = list(written_files) + list(outer_written_files)
             await _verify_remote_and_auto_stop(
                 cfg,
@@ -2158,30 +2145,21 @@ async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_applio if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            written_files: list[dict[str, Any]] = []
-            try:
-                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-                res = await colab.exec_json_script(
-                    cfg,
-                    COLAB_SCRIPTS_DIR / "run_applio_batch.py",
-                    {
-                        "folders": cfg.folders.model_dump(),
-                        "batch_name": clean_batch,
-                        "groups": [g.model_dump() for g in enabled_groups],
-                        "overwrite": req.overwrite,
-                        "append_model_name": req.append_model_name,
-                    },
-                    job_id=job_id,
-                    stream_logs=True,
-                )
-                written_files = res.get("written_files") or []
-            finally:
-                if written_files or req.overwrite:
-                    gdrive.invalidate_preview_cache(
-                        kind="output",
-                        batch_name=clean_batch,
-                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
-                    )
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_applio_batch.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "batch_name": clean_batch,
+                    "groups": [g.model_dump() for g in enabled_groups],
+                    "overwrite": req.overwrite,
+                    "append_model_name": req.append_model_name,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
             remote_dir = f"{cfg.folders.output_dir.strip('/')}/{clean_batch}"
             await _verify_remote_and_auto_stop(
                 cfg,
@@ -2205,85 +2183,6 @@ async def list_outputs(batch_name: str) -> dict[str, Any]:
         return await gdrive.list_outputs(cfg, clean_batch)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-
-@app.get("/api/drive/preview-audio")
-async def preview_audio(
-    request: Request,
-    kind: Literal["dry", "output"],
-    batch_name: str,
-    rel_path: str,
-) -> FileResponse:
-    touch_activity()
-    cfg = load_config()
-    used_pin = _supports_kwarg(gdrive.fetch_preview_audio, "pin_use")
-    if used_pin:
-        fetch_task = asyncio.create_task(
-            gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path, pin_use=True)
-        )
-    else:
-        fetch_task = asyncio.create_task(gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path))
-    disconnected = False
-
-    async def _watch_disconnect() -> None:
-        nonlocal disconnected
-        while not fetch_task.done():
-            try:
-                if await request.is_disconnected():
-                    disconnected = True
-                    if not fetch_task.done():
-                        fetch_task.cancel()
-                    return
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return
-            await asyncio.sleep(0.05)
-
-    watcher = asyncio.create_task(_watch_disconnect())
-    pinned_path: Optional[Path] = None
-    try:
-        local_path = await fetch_task
-        if not used_pin:
-            gdrive.acquire_preview_use(local_path)
-        pinned_path = local_path
-        if disconnected or await request.is_disconnected():
-            disconnected = True
-            raise asyncio.CancelledError()
-        resp = FileResponse(
-            local_path,
-            headers={"Cache-Control": "no-store"},
-            background=BackgroundTask(gdrive.release_preview_use, local_path),
-        )
-        pinned_path = None
-        return resp
-    except asyncio.CancelledError:
-        if not fetch_task.done():
-            fetch_task.cancel()
-        await _wait_task_handle_release(fetch_task, 5.0)
-        if (
-            used_pin
-            and pinned_path is None
-            and fetch_task.done()
-            and not fetch_task.cancelled()
-            and fetch_task.exception() is None
-        ):
-            gdrive.release_preview_use(fetch_task.result())
-        if disconnected:
-            raise HTTPException(status_code=499, detail="试听请求已取消")
-        raise
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        if pinned_path is not None:
-            gdrive.release_preview_use(pinned_path)
-        if not watcher.done():
-            watcher.cancel()
-        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
 
 @app.post("/api/local/pick-folder")

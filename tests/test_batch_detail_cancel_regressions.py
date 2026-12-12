@@ -393,7 +393,6 @@ vm.runInContext(testableSrc, ctx);
   ctx.renderDryVocals = () => {};
   ctx.renderOutputs = () => {};
   ctx.updateGuideAndFocus = () => {};
-  ctx.stopPreview = () => {};
 
   // 1. Selecting batchA starts request with AbortSignal + X-Client-Id
   const pA = ctx.onSelectBatch("batchA", false);
