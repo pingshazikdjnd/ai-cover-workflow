@@ -232,15 +232,25 @@ def main() -> None:
         repo_id = str(payload["repo_id"]).strip("/")
         revision = str(payload.get("revision") or "main").strip()
         folder_name = str(payload["folder_name"]).strip("/")
-        files = [str(f).strip("/") for f in payload.get("files") or [] if str(f).strip("/")]
+        raw_files = [str(f) for f in payload.get("files") or [] if str(f).strip()]
         folders = payload["folders"]
         extract_zips = bool(payload.get("extract_zips", True))
         overwrite = bool(payload.get("overwrite", False))
 
-        if not files:
+        if not raw_files:
             raise ValueError("请至少选择一个需要下载的模型文件。")
         if "/" in folder_name or "\\" in folder_name or ".." in folder_name:
             raise ValueError(f"非法目标文件夹名: {folder_name}")
+        files: list[str] = []
+        for rel_path in raw_files:
+            if (
+                rel_path.startswith("/")
+                or rel_path.endswith("/")
+                or "\\" in rel_path
+                or any(part in ("..", ".") or not part for part in rel_path.split("/"))
+            ):
+                raise ValueError(f"非法仓库文件路径: {rel_path}")
+            files.append(rel_path)
 
         drive_root = Path(folders["drive_root"])
         if not drive_root.exists():
