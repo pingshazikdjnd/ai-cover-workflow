@@ -395,111 +395,21 @@ def test_idle_reaper_and_keepalive_endpoint(isolated_env, monkeypatch: pytest.Mo
     asyncio.run(scenario())
 
 
-def test_preview_audio_endpoint_validation_caching_and_range_requests(
-    isolated_env, monkeypatch: pytest.MonkeyPatch
-):
-    gdrive: DriveManager = isolated_env["gdrive"]
-    tmp_up: Path = isolated_env["tmp_up"]
-
-    rclone_calls: list[list[str]] = []
-    grouped_moved = False
-    payload_bytes = b"RIFF" + b"0123456789ABCDEF" * 64
-
-    async def fake_run_rclone(_cfg, extra_args, **kwargs):
-        nonlocal grouped_moved
-        if extra_args and extra_args[0] == "moveto":
-            grouped_moved = True
-            return 0, "", ""
-        assert kwargs.get("track_as_job") is False
-        rclone_calls.append(list(extra_args))
-        assert extra_args[0] == "copyto"
-        assert "--" in extra_args
-        dst_path = Path(extra_args[-1])
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(payload_bytes)
-        return 0, "", ""
-
-    async def fake_list_dry(_cfg, batch_name: str, **_kwargs):
-        rel = "女声/我的测试_vocal.wav" if grouped_moved else "我的测试_vocal.wav"
-        grp = "female" if grouped_moved else "unassigned"
-        return {
-            "ok": True,
-            "batch_name": batch_name,
-            "exists": True,
-            "files": [
-                {
-                    "filename": "我的测试_vocal.wav",
-                    "size_mb": 1.0,
-                    "group": grp,
-                    "rel_path": rel,
-                }
-            ],
-        }
-
-    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
-    monkeypatch.setattr(gdrive, "list_dry_vocals", fake_list_dry)
-
+def test_preview_audio_endpoint_removed_and_drive_listen_hint_shown(isolated_env):
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        # 1. Path traversal, unauthorized subdir, and non-audio extension rejected with 400
-        for bad_params in [
-            {"kind": "dry", "batch_name": "../etc", "rel_path": "song.wav"},
-            {"kind": "dry", "batch_name": "ok_batch", "rel_path": "../secret.wav"},
-            {"kind": "dry", "batch_name": "ok_batch", "rel_path": "other/song.wav"},
-            {"kind": "output", "batch_name": "ok_batch", "rel_path": "女声/song.wav"},
-            {"kind": "output", "batch_name": "ok_batch", "rel_path": "model.pth"},
-        ]:
-            r_bad = client.get("/api/drive/preview-audio", params=bad_params)
-            assert r_bad.status_code == 400
-
-        # 2. First dry vocal preview downloads once into .tmp_uploads/preview_cache & supports Range 206
-        srv_mod._last_activity_ts = 0.0
-        r_full = client.get(
+        r = client.get(
             "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": " ok_batch", "rel_path": "我的测试_vocal.wav"},
+            params={"kind": "dry", "batch_name": "b1", "rel_path": "song.wav"},
         )
-        assert r_full.status_code == 200
-        assert r_full.content == payload_bytes
-        assert len(rclone_calls) == 1
-        assert srv_mod._last_activity_ts > 0.0
-        cached_files = list((tmp_up / "preview_cache").glob("*我的测试_vocal.wav"))
-        assert len(cached_files) == 1
+        assert r.status_code == 404
 
-        # 3. Grouping move via apply_gender_grouping renames cached file cleanly (zero duplicate download) + HTTP 206 Range works
-        r_grp = client.post(
-            "/api/drive/group-gender",
-            json={"batch_name": " ok_batch", "assignments": {"我的测试_vocal.wav": "female"}},
-            headers=HDRS,
-        )
-        assert r_grp.status_code == 200
-        moved_cached_files = list((tmp_up / "preview_cache").glob("*我的测试_vocal.wav"))
-        assert len(moved_cached_files) == 1
-        assert moved_cached_files[0] != cached_files[0]
-
-        r_range = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": " ok_batch", "rel_path": "女声/我的测试_vocal.wav"},
-            headers={"Range": "bytes=4-19"},
-        )
-        assert r_range.status_code == 206
-        assert r_range.content == payload_bytes[4:20]
-        assert len(rclone_calls) == 1  # still cached!
-
-        # 4. Invalidate preview cache removes stale file cleanly (for overwrite=True scenarios)
-        gdrive.invalidate_preview_cache(
-            kind="dry",
-            batch_name=" ok_batch",
-            filenames=["女声/我的测试_vocal.wav"],
-        )
-        assert not moved_cached_files[0].exists()
-
-        # 5. Output preview fetches from output_dir cleanly
-        r_out = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "output", "batch_name": " ok_batch", "rel_path": "cover.mp3"},
-        )
-        assert r_out.status_code == 200
-        assert len(rclone_calls) == 2
-        assert rclone_calls[1][-2] == "gdrive:推理后音频/ ok_batch/cover.mp3"
+    root = Path(__file__).resolve().parent.parent
+    html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+    js = (root / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "preview-player-bar" not in html
+    assert "/api/drive/preview-audio" not in js
+    assert "drive-listen-note" in html
+    assert "https://drive.google.com/drive/my-drive" in html
 
 
 def test_rclone_stream_tracker_surfaces_client_id_rate_limit_and_retry_inflation(isolated_env):
@@ -892,10 +802,6 @@ def test_write_remote_token_clears_all_caches_and_drive_auth_blocks_busy_409(
 
     gdrive._models_cache = (time.time(), {"ok": True, "models": [{"name": "old-model"}]})
     gdrive._status_cache = (time.time(), {"connected": True, "email": "old@gmail.com", "remote": "gdrive"})
-    cache_file = tmp_up / "preview_cache" / "old_preview.wav"
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_bytes(b"RIFF1234")
-    gdrive._preview_cache_index[("dry", "b1")] = {cache_file}
 
     gdrive._write_remote_token(
         cfg,
@@ -903,8 +809,6 @@ def test_write_remote_token_clears_all_caches_and_drive_auth_blocks_busy_409(
     )
     assert gdrive._models_cache is None
     assert gdrive._status_cache is None
-    assert not cache_file.exists()
-    assert gdrive._preview_cache_index == {}
 
     with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
         job = hub.create_job("upload", "uploading")
@@ -1211,88 +1115,6 @@ def test_keepalive_acknowledges_orphan_across_status_cache_expiry(
     assert st2["session_active"] is True
     assert st2["gpu_active"] is True
     assert st2["orphan_detected"] is False
-
-
-def test_preview_audio_no_store_header_and_disconnect_cancels_fetch(
-    isolated_env, monkeypatch: pytest.MonkeyPatch
-):
-    gdrive: DriveManager = isolated_env["gdrive"]
-    tmp_up: Path = isolated_env["tmp_up"]
-
-    async def fast_rclone(_cfg, extra_args, **_kwargs):
-        dst_path = Path(extra_args[-1])
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(b"RIFF" + b"A" * 128)
-        return 0, "", ""
-
-    monkeypatch.setattr(gdrive, "_run_rclone", fast_rclone)
-    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        r_ok = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "output", "batch_name": "b1", "rel_path": "song.wav"},
-        )
-        assert r_ok.status_code == 200
-        assert r_ok.headers.get("cache-control") == "no-store"
-
-    # Invalidate cache and verify client disconnect / cancel aborts underlying rclone download & cleans .part_*
-    gdrive.invalidate_preview_cache()
-
-    async def scenario() -> None:
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
-
-        async def slow_rclone(_cfg, _extra_args, **_kwargs):
-            started.set()
-            try:
-                await asyncio.sleep(30.0)
-                return 0, "", ""
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-
-        monkeypatch.setattr(gdrive, "_run_rclone", slow_rclone)
-
-        # Case A: HTTP client closes request (request task CancelledError via ASGI transport)
-        transport = httpx.ASGITransport(app=srv_mod.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as aclient:
-            req_task = asyncio.create_task(
-                aclient.get(
-                    "/api/drive/preview-audio",
-                    params={"kind": "output", "batch_name": "b1", "rel_path": "slow1.wav"},
-                )
-            )
-            await asyncio.wait_for(started.wait(), timeout=2.0)
-            req_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await req_task
-            assert cancelled.is_set()
-
-        # Case B: request.is_disconnected() returns True inside watcher -> cancels fetch_task -> 499
-        started.clear()
-        cancelled.clear()
-        disc_flag = {"value": False}
-
-        class _StubRequest:
-            async def is_disconnected(self) -> bool:
-                return disc_flag["value"]
-
-        call_task = asyncio.create_task(
-            srv_mod.preview_audio(
-                _StubRequest(),  # type: ignore[arg-type]
-                kind="output",
-                batch_name="b1",
-                rel_path="slow2.wav",
-            )
-        )
-        await asyncio.wait_for(started.wait(), timeout=2.0)
-        disc_flag["value"] = True
-        with pytest.raises(HTTPException) as exc_info:
-            await call_task
-        assert exc_info.value.status_code == 499
-        assert cancelled.is_set()
-        assert not list((tmp_up / "preview_cache").glob(".part_*"))
-
-    asyncio.run(scenario())
 
 
 def test_auto_stop_failure_does_not_fail_completed_jobs(isolated_env, monkeypatch: pytest.MonkeyPatch):
@@ -1772,155 +1594,6 @@ def test_pending_auth_blocks_new_jobs_with_409(isolated_env, monkeypatch: pytest
         r_cancel = client.post("/api/auth/cancel", headers=HDRS)
         assert r_cancel.status_code == 200
         assert gdrive.pending_auth is None
-
-
-def test_preview_cache_windows_lock_epoch_isolation_inflight_invalidation_and_overwrite_finally(
-    isolated_env, monkeypatch: pytest.MonkeyPatch
-):
-    gdrive: DriveManager = isolated_env["gdrive"]
-    colab: ColabManager = isolated_env["colab"]
-    hub: LogHub = isolated_env["hub"]
-    tmp_up: Path = isolated_env["tmp_up"]
-    cfg = cfg_mod.load_config()
-
-    # 1. Windows PermissionError on unlink must still isolate zombie file via incremented epoch
-    payload = {"bytes": b"RIFF" + b"V1" * 16}
-    rclone_calls: list[list[str]] = []
-
-    async def fake_rclone(_cfg, extra_args, **_kw):
-        rclone_calls.append(list(extra_args))
-        dst = Path(extra_args[-1])
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(payload["bytes"])
-        return 0, "", ""
-
-    monkeypatch.setattr(gdrive, "_run_rclone", fake_rclone)
-    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        r1 = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": "b1", "rel_path": "song.wav"},
-        )
-        assert r1.status_code == 200
-        assert r1.content == payload["bytes"]
-
-        orig_unlink = Path.unlink
-
-        def locked_unlink(self_path: Path, missing_ok: bool = False):
-            if self_path.name.endswith("song.wav") and not self_path.name.startswith(".part_"):
-                raise PermissionError("WinError 32: file in use")
-            return orig_unlink(self_path, missing_ok=missing_ok)
-
-        monkeypatch.setattr(Path, "unlink", locked_unlink)
-        gdrive.invalidate_preview_cache(kind="dry", batch_name="b1")
-        monkeypatch.setattr(Path, "unlink", orig_unlink)
-
-        payload["bytes"] = b"RIFF" + b"V2" * 16
-        r2 = client.get(
-            "/api/drive/preview-audio",
-            params={"kind": "dry", "batch_name": "b1", "rel_path": "song.wav"},
-        )
-        assert r2.status_code == 200
-        assert r2.content == b"RIFF" + b"V2" * 16
-        assert len(rclone_calls) == 2
-
-    # 2. In-flight download invalidated mid-flight must NOT overwrite new-epoch cache
-    async def race_scenario() -> None:
-        entered_dl1 = asyncio.Event()
-        release_dl1 = asyncio.Event()
-        dl_seq = 0
-
-        async def racing_rclone(_cfg, extra_args, **_kw):
-            nonlocal dl_seq
-            dl_seq += 1
-            my_seq = dl_seq
-            dst = Path(extra_args[-1])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if my_seq == 1:
-                dst.write_bytes(b"RIFF_STALE_V1")
-                entered_dl1.set()
-                await release_dl1.wait()
-            else:
-                dst.write_bytes(b"RIFF_FRESH_V2")
-            return 0, "", ""
-
-        monkeypatch.setattr(gdrive, "_run_rclone", racing_rclone)
-        gdrive.invalidate_preview_cache()
-
-        task1 = asyncio.create_task(gdrive.fetch_preview_audio(cfg, "output", "b_race", "out.wav"))
-        await asyncio.wait_for(entered_dl1.wait(), timeout=2.0)
-
-        gdrive.invalidate_preview_cache(kind="output", batch_name="b_race")
-        path2 = await gdrive.fetch_preview_audio(cfg, "output", "b_race", "out.wav")
-        assert path2.read_bytes() == b"RIFF_FRESH_V2"
-
-        release_dl1.set()
-        path1 = await task1
-        assert path2.read_bytes() == b"RIFF_FRESH_V2"
-        assert path1.read_bytes() == b"RIFF_FRESH_V2"
-
-    asyncio.run(race_scenario())
-
-    # 3. overwrite=True UVR & Applio failure still invalidates preview cache via finally
-    async def fail_script(*_a, **_kw):
-        raise RuntimeError("mid-run crash")
-
-    async def noop_ready(*_a, **_kw):
-        return None
-
-    monkeypatch.setattr(colab, "ensure_ready", noop_ready)
-    monkeypatch.setattr(colab, "exec_json_script", fail_script)
-
-    def wait_job(jid: str) -> str:
-        for _ in range(100):
-            st = hub.jobs[jid].status
-            if st != "running":
-                return st
-            time.sleep(0.02)
-        raise AssertionError("job did not finish")
-
-    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        for kind_key, ep, payload_json in [
-            ("dry", "/api/uvr/run", {"batch_name": "b_ov", "overwrite": True}),
-            (
-                "output",
-                "/api/applio/run",
-                {
-                    "batch_name": "b_ov",
-                    "overwrite": True,
-                    "groups": [{"group": "female", "enabled": True, "pth_path": "m/x.pth"}],
-                },
-            ),
-        ]:
-            cached_f = gdrive._preview_cache_path(kind_key, "b_ov", "track.wav")
-            cached_f.parent.mkdir(parents=True, exist_ok=True)
-            cached_f.write_bytes(b"RIFF_OLD")
-            gdrive._preview_cache_index[(kind_key, "b_ov")] = {cached_f}
-
-            r_job = client.post(ep, json=payload_json, headers=HDRS)
-            assert r_job.status_code == 200
-            assert wait_job(r_job.json()["job"]["id"]) == "failed"
-            assert not cached_f.exists()
-
-    # 4. apply_gender_grouping invalidates dry cache if duplicate filenames exist across groups
-    cached_dup = gdrive._preview_cache_path("dry", "b_dup", "same.wav")
-    cached_dup.parent.mkdir(parents=True, exist_ok=True)
-    cached_dup.write_bytes(b"RIFF_DUP")
-    gdrive._preview_cache_index[("dry", "b_dup")] = {cached_dup}
-
-    async def fake_list_dry(_cfg, batch_name, **_kw):
-        return {
-            "ok": True,
-            "batch_name": batch_name,
-            "exists": True,
-            "files": [
-                {"filename": "same.wav", "size_mb": 1.0, "group": "female", "rel_path": "女声/same.wav"},
-                {"filename": "same.wav", "size_mb": 1.0, "group": "male", "rel_path": "男声/same.wav"},
-            ],
-        }
-
-    monkeypatch.setattr(gdrive, "list_dry_vocals", fake_list_dry)
-    asyncio.run(gdrive.apply_gender_grouping(cfg, "b_dup", {}))
-    assert not cached_dup.exists()
 
 
 def test_vv_critical_failed_to_kept_and_error_summary_drops_debug_tail(

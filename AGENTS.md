@@ -3,17 +3,17 @@
 ## 1. Architecture & Workflow Overview
 Windows-first local FastAPI web console (`127.0.0.1:8765`) with a zero-build vanilla frontend (`frontend/`), orchestrating two external CLIs:
 
-- **Google Drive I/O (0 GPU)** via bundled `bin/rclone.exe` + project-local `rclone.conf` (`backend/drive_manager.py`): upload tracks/models, list batches, gender grouping (`moveto`), Range audio preview cache, remote persistence verification, and output downloads.
+- **Google Drive I/O (0 GPU)** via bundled `bin/rclone.exe` + project-local `rclone.conf` (`backend/drive_manager.py`): upload tracks/models, list batches, gender grouping (`moveto`), remote persistence verification, and output downloads.
 - **GPU Compute** via `uv tool`-installed `google-colab-cli` (`backend/colab_manager.py`): OAuth login, GPU runtime lifecycle, Drive mounting, and remote execution of `colab_scripts/*.py`.
 
 End-to-end pipeline:
-`Upload raw audio (rclone)` → `3-stage UVR separation (Colab GPU)` → `Dry vocal preview & male/female grouping (rclone)` → `HF/local RVC model import & Applio batch cover (Colab GPU)` → `Verify Drive flush (rclone MD5) & auto-stop GPU` → `Download outputs (rclone)`.
+`Upload raw audio (rclone)` → `3-stage UVR separation (Colab GPU)` → `Male/female grouping (rclone; listen on Google Drive web)` → `HF/local RVC model import & Applio batch cover (Colab GPU)` → `Verify Drive flush (rclone MD5) & auto-stop GPU` → `Download outputs (rclone)`.
 
 ### Module Map
 - `backend/server.py` — FastAPI routes, global `_job_lock`, pure-ASGI `LocalOriginGuardMiddleware`, idle GPU reaper (`_idle_reaper_loop`), emergency shutdown hook (`_emergency_shutdown_sync`).
 - `backend/config.py` — `AppConfig` / `DriveFolderConfig` schemas and atomic `config.json` persistence.
 - `backend/colab_manager.py` — `colab` CLI wrapper, stream parser, interactive OAuth/Drive-mount capture, GPU/session/orphan state tracking.
-- `backend/drive_manager.py` — `rclone` CLI wrapper, token refresh lock, bounded-concurrency `lsjson`, safe `moveto` ordering/rollback, MD5 flush verification, preview cache.
+- `backend/drive_manager.py` — `rclone` CLI wrapper, token refresh lock, bounded-concurrency `lsjson`, safe `moveto` ordering/rollback, MD5 flush verification.
 - `backend/gpu_reaper.py` — Console-detached fallback GPU stopper (`.gpu_state.json`, `.gpu_reaper.log`).
 - `backend/jobs.py` — Single-active-job `LogHub` and SSE event broadcasting.
 - `backend/proc_utils.py` — Cross-platform process-tree termination (Windows `taskkill /F /T`) and bounded waits.
@@ -65,7 +65,7 @@ End-to-end pipeline:
 ---
 
 ## 4. Core Engineering Invariants
-1. **Security & CSRF**: Keep `LocalOriginGuardMiddleware` as pure ASGI (never `BaseHTTPMiddleware`, which breaks `request.is_disconnected()`). Never leak OAuth tokens or `rclone_client_secret` into logs or `/api/config` responses. Validate all local/remote paths (`validate_local_target_dir`, `_validate_preview_target`, `DriveFolderConfig`).
+1. **Security & CSRF**: Keep `LocalOriginGuardMiddleware` as pure ASGI (never `BaseHTTPMiddleware`, which breaks `request.is_disconnected()`). Never leak OAuth tokens or `rclone_client_secret` into logs or `/api/config` responses. Validate all local/remote paths (`validate_local_target_dir`, `DriveFolderConfig`).
 2. **GPU Billing Safety**:
    - `PUT /api/config` changing `session_name` while a GPU is active must return `200`, clear `drive_mounted`, and keep `active_session_name` + `.gpu_state.json` bound to the running session; `ensure_ready` / `mount_drive` / `exec_json_script` must operate on the active running session rather than overwriting the ledger with an unstarted name.
    - Always verify remote Drive persistence (`wait_for_remote_files`) before auto-stopping GPU after UVR/Applio jobs.

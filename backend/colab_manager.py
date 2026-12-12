@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ TRANSIENT_NET_ERRORS = (
     "ReadTimeout",
     "ConnectTimeout",
     "ConnectionError",
+    "handshake operation timed out",
 )
 WS_CLOSED_ERRORS = (
     "WebSocketConnectionClosedException",
@@ -50,16 +52,52 @@ def _strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
 
-def _summarize_error(out: str, rc: int) -> str:
+_PY_CHAIN_NOISE_PREFIXES = (
+    "The above exception was the direct cause",
+    "During handling of the above exception",
+)
+
+
+def _extract_clean_error_tail(out: str, max_lines: int = 6) -> str:
     clean_lines = [
         ln.strip()
         for ln in out.splitlines()
         if ln.strip()
         and not ln.lstrip().startswith(RICH_BOX_PREFIXES)
         and not ln.startswith("___JSON_")
+        and not ln.strip().startswith(_PY_CHAIN_NOISE_PREFIXES)
     ]
-    tail = "\n".join(clean_lines[-6:]) if clean_lines else out[-400:]
-    return f"远端执行失败 (exit={rc}): {tail}"
+    return "\n".join(clean_lines[-max_lines:]) if clean_lines else out[-400:].strip()
+
+
+def _colab_network_hint(out: str) -> str:
+    compact = re.sub(r"\s+", "", out).lower()
+    is_timeout_or_tls = any(
+        tok in compact
+        for tok in (
+            "readtimeout",
+            "connecttimeout",
+            "handshakeoperationtimedout",
+            "sslerror",
+            "proxyerror",
+        )
+    )
+    if is_timeout_or_tls and ("colab.dev" in compact or "handshakeoperationtimedout" in compact):
+        return (
+            "\n提示：连接 Colab GPU 节点 (*.colab.dev) 超时，请检查代理分流规则是否已包含 "
+            "colab.dev / prod.r.colab.dev，或切换延迟更低的节点后重试。"
+        )
+    return ""
+
+
+def _summarize_error(out: str, rc: int) -> str:
+    tail = _extract_clean_error_tail(out)
+    return f"远端执行失败 (exit={rc}): {tail}{_colab_network_hint(out)}"
+
+
+def _summarize_mount_error(out: str, rc: int) -> str:
+    tail = _extract_clean_error_tail(out)
+    return f"Google Drive 挂载失败 (exit={rc}): {tail}{_colab_network_hint(out)}"
 
 
 async def _iter_stream_lines(
@@ -152,6 +190,8 @@ class ColabManager:
         self.pending_auth: Optional[dict[str, Any]] = None
         self.drive_mounted: bool = False
         self._mount_in_progress: bool = False
+        self._last_drive_auth_submit_auto: bool = False
+        self._auth_prompt_seq: int = 0
         self._status_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._status_cache_is_synthetic: bool = False
         self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
@@ -330,6 +370,19 @@ class ColabManager:
         env["PYTHONIOENCODING"] = "utf-8"
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["no_proxy"] = "127.0.0.1,localhost"
+        # jupyter_kernel_client defaults REQUEST_TIMEOUT to 10s, which often trips
+        # TLS handshake / cold-start kernel creation over high-latency proxies.
+        raw_req_timeout = (env.get("REQUEST_TIMEOUT") or "").strip()
+        try:
+            parsed_timeout = float(raw_req_timeout) if raw_req_timeout else 0.0
+            if not math.isfinite(parsed_timeout) or parsed_timeout < 30.0:
+                env["REQUEST_TIMEOUT"] = "30"
+            else:
+                # Upstream jupyter_kernel_client parses REQUEST_TIMEOUT with int();
+                # normalize float strings (e.g. "60.0" -> "60") so it never crashes.
+                env["REQUEST_TIMEOUT"] = str(int(parsed_timeout))
+        except ValueError:
+            env["REQUEST_TIMEOUT"] = "30"
         for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env.pop(k, None)
         proxy = (cfg.proxy_url or "").strip()
@@ -1076,19 +1129,47 @@ class ColabManager:
             "reused_existing": bool(captured_url.get("reused_existing")),
         }
 
-    async def submit_auth_input(self, value: str = "") -> dict[str, Any]:
+    async def submit_auth_input(
+        self,
+        value: str = "",
+        *,
+        auto: bool = False,
+        prompt_id: str = "",
+    ) -> dict[str, Any]:
         proc = self._auth_proc
         if not proc or proc.returncode is not None or proc.stdin is None:
             self._set_pending_auth(None)
             return {"ok": False, "message": "当前没有等待中的交互式授权进程。"}
+        if auto and (
+            not self._mount_in_progress
+            or not self.pending_auth
+            or self.pending_auth.get("kind") != "drive"
+        ):
+            return {"ok": False, "message": "当前未处于等待 Google Drive 挂载授权状态。"}
+        clean_pid = (prompt_id or "").strip()
+        cur_pid = str((self.pending_auth or {}).get("prompt_id") or "").strip()
+        if auto:
+            if not clean_pid or clean_pid != cur_pid:
+                msg = "该授权提示已过期，已忽略旧的自动确认请求。" if cur_pid else "当前没有匹配的等待中授权提示。"
+                return {"ok": False, "message": msg}
+        elif cur_pid:
+            if not clean_pid or clean_pid != cur_pid:
+                return {"ok": False, "message": "该授权提示已过期，已忽略旧的确认请求。"}
+        elif self._mount_in_progress or not self.pending_auth or clean_pid:
+            return {"ok": False, "message": "当前没有匹配的等待中授权提示。"}
         payload = (value.strip() + "\n").encode("utf-8")
+        self._last_drive_auth_submit_auto = bool(auto and self._mount_in_progress)
         try:
             proc.stdin.write(payload)
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self._last_drive_auth_submit_auto = False
             self._set_pending_auth(None)
             return {"ok": False, "message": "授权进程已关闭，请重新点击授权。"}
-        self.hub.log("已提交授权确认，等待 Colab CLI 完成校验...", level="info")
+        if auto:
+            self.hub.log("检测到你已返回控制台，正在自动校验 Google Drive 授权并继续挂载...", level="info")
+        else:
+            self.hub.log("已提交授权确认，等待 Colab CLI 完成校验...", level="info")
         return {"ok": True}
 
     async def logout(self, cfg: AppConfig) -> str:
@@ -1261,11 +1342,13 @@ class ColabManager:
         *,
         job_id: Optional[str] = None,
         retry_on_timeout: bool = True,
+        auto_probe_retries: int = 3,
         timeout: float = 300.0,
+        _prompt_notice: Optional[str] = None,
     ) -> dict[str, Any]:
         """Mounts Google Drive on the active Colab session, supporting interactive first-time OAuth."""
         if self._mount_in_progress:
-            raise RuntimeError("当前已有 Google Drive 挂载流程正在等待浏览器授权，请先在顶部黄色横幅完成授权确认。")
+            raise RuntimeError("当前已有 Google Drive 挂载流程正在等待浏览器授权，请先在授权弹窗完成授权确认。")
         target_session = self._resolve_running_session_name(cfg)
         was_active = self.gpu_active
         prev_session = self.active_session_name
@@ -1273,6 +1356,7 @@ class ColabManager:
 
         try:
             self._mount_in_progress = True
+            self._last_drive_auth_submit_auto = False
             if not was_active:
                 self._mark_gpu_state(
                     True,
@@ -1297,36 +1381,53 @@ class ColabManager:
             self._active_proc = proc
             self._live_procs.add(proc)
             lines: list[str] = []
+            saw_auth_prompt = False
             propagated_after_prompt = False
             saw_mount_failed = False
+            saw_transient_net_err = False
 
             try:
                 assert proc.stdout is not None
                 async for text in _iter_stream_lines(proc.stdout, timeout=timeout):
                     lines.append(text)
-                    if text.strip():
+                    is_rich_box = text.lstrip().startswith(RICH_BOX_PREFIXES)
+                    if text.strip() and not is_rich_box:
                         self.hub.log(text, job_id=job_id)
                     m = URL_RE.search(text)
                     if m:
+                        saw_auth_prompt = True
+                        prompt_msg = (
+                            _prompt_notice
+                            or "需要授权 Google Drive：请在浏览器中用与当前登录一致的 Google 账号点“允许”，切回本页后程序会自动检测并继续挂载。"
+                        )
+                        self._auth_prompt_seq += 1
                         self._set_pending_auth(
                             {
                                 "kind": "drive",
                                 "url": m.group(0),
-                                "message": "需要授权 Google Drive：请在浏览器中用与当前登录一致的 Google 账号点“允许”，然后点击下方【我已同意，继续挂载】。",
+                                "prompt_id": f"drive-{self._auth_prompt_seq}",
+                                "auto_probe_remaining": max(0, int(auto_probe_retries)),
+                                "message": prompt_msg,
                             }
                         )
                     if "Credentials propagated" in text:
                         self._set_pending_auth(None)
                         propagated_after_prompt = True
-                    if "mounted at /content/drive" in text.lower():
+                    low = text.lower()
+                    if "mounted at /content/drive" in low:
                         self.drive_mounted = True
-                    if "mount failed" in text.lower() or "valueerror" in text.lower():
-                        saw_mount_failed = True
-                    if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
-                        saw_mount_failed = True
-                        await asyncio.sleep(1.0)
-                        await self._kill_proc_tree_async(proc)
-                        break
+                    if not is_rich_box:
+                        if "mount failed" in low or (
+                            propagated_after_prompt and low.strip().startswith("valueerror:")
+                        ):
+                            saw_mount_failed = True
+                        if any(tok.lower() in low for tok in TRANSIENT_NET_ERRORS):
+                            saw_transient_net_err = True
+                        if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
+                            saw_transient_net_err = True
+                            await asyncio.sleep(1.0)
+                            await self._kill_proc_tree_async(proc)
+                            break
                 rc = await self._wait_proc_safe(proc)
             except asyncio.CancelledError:
                 await self._kill_proc_tree_async(proc)
@@ -1359,21 +1460,74 @@ class ColabManager:
                 self.hub.emit_event("status_refresh", {})
                 return {"ok": True, "mounted": True}
 
-            if retry_on_timeout and (propagated_after_prompt or saw_mount_failed):
+            if (
+                saw_auth_prompt
+                and self._last_drive_auth_submit_auto
+                and not propagated_after_prompt
+                and auto_probe_retries > 0
+                and not saw_transient_net_err
+            ):
+                remaining = auto_probe_retries - 1
+                self._last_drive_auth_submit_auto = False
                 self.hub.log(
-                    "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
+                    f"自动检测尚未发现 Google Drive 授权生效（请确认已在浏览器点“允许”），"
+                    f"正在重新等待授权（剩余自动检测 {remaining} 次）...",
                     level="warn",
                     job_id=job_id,
                 )
+                await asyncio.sleep(1.0)
+                effective_cfg = (
+                    cfg
+                    if target_session == cfg.session_name
+                    else cfg.model_copy(update={"session_name": target_session})
+                )
+                return await self.mount_drive(
+                    effective_cfg,
+                    job_id=job_id,
+                    retry_on_timeout=retry_on_timeout,
+                    auto_probe_retries=remaining,
+                    timeout=timeout,
+                    _prompt_notice=(
+                        "尚未检测到 Google Drive 授权生效：请确认已在浏览器中完成登录并点击“允许”，"
+                        "切回本页后会自动继续，或直接点下方按钮手动继续挂载。"
+                    ),
+                )
+
+            if retry_on_timeout and (propagated_after_prompt or saw_mount_failed or saw_transient_net_err):
+                self._last_drive_auth_submit_auto = False
+                if saw_transient_net_err:
+                    self.hub.log(
+                        "连接 Colab GPU 节点遇到网络或握手波动，正在自动重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
+                elif propagated_after_prompt:
+                    self.hub.log(
+                        "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
+                else:
+                    self.hub.log(
+                        "Google Drive 挂载返回异常，正在自动重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
                 await asyncio.sleep(1.5)
                 effective_cfg = (
                     cfg
                     if target_session == cfg.session_name
                     else cfg.model_copy(update={"session_name": target_session})
                 )
-                return await self.mount_drive(effective_cfg, job_id=job_id, retry_on_timeout=False)
+                return await self.mount_drive(
+                    effective_cfg,
+                    job_id=job_id,
+                    retry_on_timeout=False,
+                    auto_probe_retries=auto_probe_retries,
+                    timeout=timeout,
+                )
 
-            raise RuntimeError(f"Google Drive 挂载失败 (exit={rc}):\n{full_out[-1200:]}")
+            raise RuntimeError(_summarize_mount_error(full_out, rc))
         except BaseException:
             if not was_active:
                 self._mark_gpu_state(
@@ -1384,6 +1538,7 @@ class ColabManager:
             raise
         finally:
             self._mount_in_progress = False
+            self._last_drive_auth_submit_auto = False
             if self._status_cache_is_synthetic:
                 self.invalidate_status_cache()
 
