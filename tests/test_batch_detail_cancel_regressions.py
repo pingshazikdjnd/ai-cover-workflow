@@ -787,7 +787,7 @@ def test_wait_for_remote_files_error_classification_and_round_counting(
     before_logs = len(hub.recent_logs(200))
     ok = asyncio.run(
         gdrive.wait_for_remote_files(
-            cfg, "De-reverb/b_to_quota", [{"rel_path": "q.wav", "size": 100, "md5": "abc"}], timeout=0.05, interval=0.005
+            cfg, "De-reverb/b_to_quota", [{"rel_path": "q.wav", "size": 100, "md5": "abc"}], timeout=0.15, interval=0.005
         )
     )
     assert ok is False
@@ -820,4 +820,31 @@ def test_wait_for_remote_files_error_classification_and_round_counting(
     assert ok is False
     logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
     assert any("轮询云盘落盘状态遇到临时波动" in m and "insufficientFilePermissions" in m for m in logs)
+    assert any("另有目录查询失败" in m and "insufficientFilePermissions" in m for m in logs)
+
+    # 7. Reverse order: non-RL error first, then TimeoutError must NOT suppress timeout warning log
+    async def multi_dir_reverse_lsjson(_cfg, subpath: str, **_kwargs):
+        if subpath == "d1":
+            raise RuntimeError("lsjson failed: 403 insufficientFilePermissions")
+        await asyncio.sleep(0.002)
+        raise TimeoutError("rclone 命令超时")
+
+    monkeypatch.setattr(gdrive, "_lsjson", multi_dir_reverse_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg,
+            "",
+            [
+                {"rel_path": "d1/a.wav", "size": 100, "md5": "1"},
+                {"rel_path": "d2/b.wav", "size": 100, "md5": "2"},
+            ],
+            timeout=0.05,
+            interval=0.005,
+        )
+    )
+    assert ok is False
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("轮询云盘落盘状态遇到临时波动" in m and "insufficientFilePermissions" in m for m in logs)
+    assert any("轮询云盘落盘状态遇到临时波动" in m and "rclone 命令超时" in m for m in logs)
     assert any("另有目录查询失败" in m and "insufficientFilePermissions" in m for m in logs)

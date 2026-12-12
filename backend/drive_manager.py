@@ -2360,14 +2360,13 @@ class DriveManager:
 
         warned_dups: set[str] = set()
         timeout_or_rl_rounds = 0
-        logged_any_poll_warn = False
+        logged_rl_poll_warn = False
         logged_other_poll_warn = False
         last_other_err_msg = ""
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
             attempt += 1
-            logged_round_warn = False
             round_timeout_or_rl = False
             round_other_err = False
 
@@ -2405,15 +2404,14 @@ class DriveManager:
                 except Exception as exc:
                     if _is_timeout_or_rate_limit_error(exc):
                         round_timeout_or_rl = True
-                        should_log_warn = (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn
+                        should_log_warn = not logged_rl_poll_warn
+                        logged_rl_poll_warn = True
                     else:
                         round_other_err = True
                         last_other_err_msg = str(exc or "").strip()
                         should_log_warn = not logged_other_poll_warn
                         logged_other_poll_warn = True
                     if should_log_warn:
-                        logged_round_warn = True
-                        logged_any_poll_warn = True
                         self.hub.log(
                             f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
                             level="warn",
@@ -2427,7 +2425,7 @@ class DriveManager:
                 sem = asyncio.Semaphore(3)
 
                 async def _check_sub_dir(dir_idx: int, sub_dir: str, rels: list[str]) -> None:
-                    nonlocal logged_round_warn, logged_any_poll_warn, logged_other_poll_warn, round_timeout_or_rl, round_other_err, last_other_err_msg
+                    nonlocal logged_rl_poll_warn, logged_other_poll_warn, round_timeout_or_rl, round_other_err, last_other_err_msg
                     async with sem:
                         if self.hub.is_cancelled(job_id):
                             raise asyncio.CancelledError()
@@ -2468,15 +2466,14 @@ class DriveManager:
                         except Exception as exc:
                             if _is_timeout_or_rate_limit_error(exc):
                                 round_timeout_or_rl = True
-                                should_log_warn = (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn
+                                should_log_warn = not logged_rl_poll_warn
+                                logged_rl_poll_warn = True
                             else:
                                 round_other_err = True
                                 last_other_err_msg = str(exc or "").strip()
                                 should_log_warn = not logged_other_poll_warn
                                 logged_other_poll_warn = True
                             if should_log_warn:
-                                logged_round_warn = True
-                                logged_any_poll_warn = True
                                 self.hub.log(
                                     f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
                                     level="warn",

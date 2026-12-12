@@ -1718,9 +1718,9 @@ function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth
   const pthBase = (pthFile.name || pthFile.path).replace(/\.pth$/i, "").toLowerCase();
   const pthClean = pthBase
     .replace(/(?:^|[_-])\d+e(?:_\d+s)?(?=[_.-]|$)/gi, "")
-    .replace(/^[_-\s]+|[_-\s]+$/g, "");
+    .replace(/^[_\s-]+|[_\s-]+$/g, "");
   const idxStem = (f) => (f.name || f.path).replace(/\.index$/i, "").toLowerCase();
-  const matchByStem = (stem) => {
+  const matchExactOrContains = (stem) => {
     if (!stem) return null;
     const exactHit = pool.find((f) => idxStem(f) === stem);
     if (exactHit) return exactHit;
@@ -1734,7 +1734,10 @@ function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth
         if (aBound !== bBound) return aBound - bBound;
         return idxStem(a).length - idxStem(b).length;
       });
-    if (containsHits.length) return containsHits[0];
+    return containsHits[0] || null;
+  };
+  const matchReverse = (stem) => {
+    if (!stem) return null;
     const reverseHits = pool
       .filter((f) => {
         const s = idxStem(f);
@@ -1743,7 +1746,10 @@ function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth
       .sort((a, b) => idxStem(b).length - idxStem(a).length);
     return reverseHits[0] || null;
   };
-  const stemHit = matchByStem(pthBase) || (pthClean && pthClean !== pthBase ? matchByStem(pthClean) : null);
+  const stems = pthClean && pthClean !== pthBase ? [pthBase, pthClean] : [pthBase];
+  const stemHit =
+    stems.reduce((hit, s) => hit || matchExactOrContains(s), null)
+    || stems.reduce((hit, s) => hit || matchReverse(s), null);
   if (stemHit) return stemHit;
   if (recommendedIndex && !recommendedPth) {
     const rec = pool.find((f) => f.path === recommendedIndex);
@@ -1779,7 +1785,7 @@ function hfInspectMatchesDefaultRepo() {
   const inHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normIn);
   const canonHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normCanon);
   if (normIn && normDefault === normIn) {
-    return !canonHasExplicitRefOrSubpath || normDefault === normCanon;
+    return inHasExplicitRefOrSubpath || !canonHasExplicitRefOrSubpath || normDefault === normCanon;
   }
   if (inHasExplicitRefOrSubpath || canonHasExplicitRefOrSubpath) return false;
   return (

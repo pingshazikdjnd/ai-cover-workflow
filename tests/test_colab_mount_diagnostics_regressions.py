@@ -1204,6 +1204,15 @@ vm.runInContext(testableSrc, ctx);
     canonical_url: "https://huggingface.co/demo/models/tree/main",
   };
   assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), true);
+  // Non-default branch with subpath normalized across mirror/trailing-slash must still match even though canonical_url omits subpath
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://hf-mirror.com/demo/models/tree/v2/singerA/" };
+  ctx.__state.hfInspect = {
+    ...inspectResp,
+    input_url: "https://huggingface.co/demo/models/tree/v2/singerA",
+    canonical_url: "https://huggingface.co/demo/models/tree/v2",
+  };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), true);
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://huggingface.co/demo/models/tree/main" };
 
   // 11. [P2-2] Editing #hfRepoUrl while advanced panel inspects default repo URL must cancel in-flight request
   getEl("hfRepoUrl").value = "https://huggingface.co/demo/models/tree/main";
@@ -1240,6 +1249,16 @@ vm.runInContext(testableSrc, ctx);
     ""
   );
   assert.strictEqual(matchedEpoch.path, "added_IVF1024_Flat_nprobe_1_voiceB_v2.index");
+  const matchedCleanOverReverse = ctx.findMatchingHfIndex(
+    { path: "singerB_40k_200e_1000s.pth", name: "singerB_40k_200e_1000s.pth", folder: "", ext: ".pth" },
+    [
+      { path: "40k.index", name: "40k.index", folder: "", ext: ".index" },
+      { path: "added_IVF256_singerB_40k.index", name: "added_IVF256_singerB_40k.index", folder: "", ext: ".index" },
+    ],
+    "",
+    ""
+  );
+  assert.strictEqual(matchedCleanOverReverse.path, "added_IVF256_singerB_40k.index");
 
   console.log("JS_HF_QUICK_FLOW_OK");
 })().catch((err) => {
