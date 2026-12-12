@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -47,13 +47,20 @@ class _FakeProc:
 
 @pytest.fixture
 def isolated_colab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    dl_dir = tmp_path / "downloads"
+    up_dir = tmp_path / "tmp_uploads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    up_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(cfg_mod, "GPU_STATE_PATH", tmp_path / ".gpu_state.json")
     monkeypatch.setattr(cfg_mod, "GPU_REAPER_LOG_PATH", tmp_path / ".gpu_reaper.log")
+    monkeypatch.setattr(cfg_mod, "DOWNLOADS_DIR", dl_dir)
+    monkeypatch.setattr(srv_mod, "DOWNLOADS_DIR", dl_dir)
+    monkeypatch.setattr(srv_mod, "UPLOAD_TMP_DIR", up_dir)
     hub = LogHub()
     colab = ColabManager(hub)
     monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
-    cfg = cfg_mod.AppConfig(download_dir=str(tmp_path / "downloads"))
+    cfg = cfg_mod.AppConfig(download_dir=str(dl_dir))
     return {"hub": hub, "colab": colab, "cfg": cfg}
 
 
@@ -384,6 +391,43 @@ def test_mount_drive_auto_probe_reprompts_and_rejects_stale_prompt_id(
     assert any("Google Drive 挂载成功" in m for m in logs)
 
 
+def test_submit_auth_input_rejects_prompt_id_when_cleared_but_allows_idless_oauth(
+    isolated_colab: dict[str, Any],
+) -> None:
+    colab: ColabManager = isolated_colab["colab"]
+
+    class _FakeStdin:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+    class _RunningProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdin = _FakeStdin()
+
+    proc = _RunningProc()
+    colab._auth_proc = proc  # type: ignore[assignment]
+    colab._mount_in_progress = True
+    # Simulate Credentials propagated having cleared pending_auth while CLI is still running
+    colab._set_pending_auth(None)
+
+    async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
+        delayed_manual = await colab.submit_auth_input("", auto=False, prompt_id="drive-1")
+        idless_oauth = await colab.submit_auth_input("4/0AcvDMr-oauth-code", auto=False, prompt_id="")
+        return delayed_manual, idless_oauth
+
+    delayed_manual, idless_oauth = asyncio.run(_run())
+    assert delayed_manual["ok"] is False
+    assert idless_oauth == {"ok": True}
+    assert proc.stdin.written == [b"4/0AcvDMr-oauth-code\n"]
+
+
 def test_auth_submit_api_forwards_auto_and_prompt_id_and_rejects_idle(
     isolated_colab: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -392,32 +436,38 @@ def test_auth_submit_api_forwards_auto_and_prompt_id_and_rejects_idle(
     monkeypatch.setattr(srv_mod, "colab", colab)
     monkeypatch.setattr(srv_mod, "hub", hub)
 
-    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
-        # 1. Idle manager rejects auto probe
-        r_idle = client.post(
-            "/api/auth/submit",
-            headers={"X-Requested-With": "ai-cover-console"},
-            json={"value": "", "auto": True, "prompt_id": "drive-99"},
-        )
-        assert r_idle.status_code == 200
-        assert r_idle.json()["ok"] is False
+    recorded: list[dict[str, Any]] = []
 
-        # 2. Recording spy confirms value, auto, and prompt_id are forwarded
-        recorded: list[dict[str, Any]] = []
+    async def _run() -> tuple[httpx.Response, httpx.Response]:
+        # ASGITransport avoids running app lifespan (preventing any side effects on repo dirs)
+        transport = httpx.ASGITransport(app=srv_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            # 1. Idle manager rejects auto probe
+            r_idle = await client.post(
+                "/api/auth/submit",
+                headers={"X-Requested-With": "ai-cover-console"},
+                json={"value": "", "auto": True, "prompt_id": "drive-99"},
+            )
 
-        async def spy_submit(value: str = "", *, auto: bool = False, prompt_id: str = "") -> dict[str, Any]:
-            recorded.append({"value": value, "auto": auto, "prompt_id": prompt_id})
-            return {"ok": True}
+            # 2. Recording spy confirms value, auto, and prompt_id are forwarded
+            async def spy_submit(value: str = "", *, auto: bool = False, prompt_id: str = "") -> dict[str, Any]:
+                recorded.append({"value": value, "auto": auto, "prompt_id": prompt_id})
+                return {"ok": True}
 
-        monkeypatch.setattr(colab, "submit_auth_input", spy_submit)
-        r_fwd = client.post(
-            "/api/auth/submit",
-            headers={"X-Requested-With": "ai-cover-console"},
-            json={"value": "", "auto": True, "prompt_id": "drive-99"},
-        )
-        assert r_fwd.status_code == 200
-        assert r_fwd.json() == {"ok": True}
-        assert recorded == [{"value": "", "auto": True, "prompt_id": "drive-99"}]
+            monkeypatch.setattr(colab, "submit_auth_input", spy_submit)
+            r_fwd = await client.post(
+                "/api/auth/submit",
+                headers={"X-Requested-With": "ai-cover-console"},
+                json={"value": "", "auto": True, "prompt_id": "drive-99"},
+            )
+            return r_idle, r_fwd
+
+    r_idle, r_fwd = asyncio.run(_run())
+    assert r_idle.status_code == 200
+    assert r_idle.json()["ok"] is False
+    assert r_fwd.status_code == 200
+    assert r_fwd.json() == {"ok": True}
+    assert recorded == [{"value": "", "auto": True, "prompt_id": "drive-99"}]
 
 
 def test_frontend_auth_modal_and_auto_return_guards() -> None:
@@ -439,7 +489,8 @@ def test_frontend_auth_modal_and_auto_return_guards() -> None:
         assert token in html
     assert "--shadow-md" not in css
     assert css.index(".modal-card.auth-modal-card") > css.index(".modal-card {")
-    for token in ("authWatch", "scheduleAutoDriveSubmit", "handleAuthReturnToPage", "visibilitychange", "submitAuthConfirmation"):
+    assert "calc(var(--topbar-h, 76px) + 8px)" in css
+    for token in ("authWatch", "scheduleAutoDriveSubmit", "handleAuthReturnToPage", "handleAuthLeavePage", "visibilitychange", "submitAuthConfirmation"):
         assert token in js
 
     node_bin = shutil.which("node")
@@ -447,7 +498,7 @@ def test_frontend_auth_modal_and_auto_return_guards() -> None:
         proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
 
-        # Execute real frontend/app.js auth modal + minimized countdown + auto-return submission flow
+        # Execute real frontend/app.js auth modal + CLI-opened auto-return + departure cancel + focus/inert + stale submit/cancel races
         harness = r"""
 const fs = require("fs");
 const vm = require("vm");
@@ -457,11 +508,17 @@ const src = fs.readFileSync(process.argv[1], "utf8");
 const fetches = [];
 const winListeners = {};
 const docListeners = {};
-const intervals = [];
+const intervals = new Map();
+let nextTimerId = 1;
+let focusedEl = null;
 
-function makeEl() {
+const authBannerChildren = new Set(["btnExpandAuthModal", "authBannerLinkQuick", "btnSubmitAuthQuick", "btnCancelAuthQuick"]);
+const authModalChildren = new Set(["authBannerLink", "authCodeInput", "btnSubmitAuth", "btnCancelAuth", "btnMinimizeAuth"]);
+
+function makeEl(id = "") {
   const classes = new Set();
-  return {
+  const el = {
+    id,
     innerHTML: "",
     textContent: "",
     value: "",
@@ -469,8 +526,10 @@ function makeEl() {
     title: "",
     disabled: false,
     checked: false,
+    inert: false,
+    isConnected: true,
     dataset: {},
-    style: {},
+    style: { setProperty() {} },
     classList: {
       add(...cs) { cs.forEach((c) => classes.add(c)); },
       remove(...cs) { cs.forEach((c) => classes.delete(c)); },
@@ -481,23 +540,45 @@ function makeEl() {
       },
       contains(c) { return classes.has(c); },
     },
+    focus() { focusedEl = el; ctx.document.activeElement = el; },
+    contains(child) {
+      if (!child) return false;
+      if (id === "authBanner") return authBannerChildren.has(child.id);
+      if (id === "authModal") return authModalChildren.has(child.id);
+      return false;
+    },
+    closest(sel) {
+      if (sel === ".hidden") {
+        if (classes.has("hidden")) return el;
+        if (authBannerChildren.has(id) && getEl("authBanner").classList.contains("hidden")) return getEl("authBanner");
+        if (authModalChildren.has(id) && getEl("authModal").classList.contains("hidden")) return getEl("authModal");
+      }
+      return null;
+    },
     appendChild() {},
     remove() {},
     addEventListener() {},
+    getBoundingClientRect() { return { height: 64 }; },
   };
+  return el;
 }
 const els = new Map();
 const getEl = (id) => {
-  if (!els.has(id)) els.set(id, makeEl());
+  if (!els.has(id)) els.set(id, makeEl(id));
   return els.get(id);
 };
+const appShell = makeEl("appShell");
+const topbar = makeEl("topbar");
+const triggerBtn = getEl("btnStartSession");
+
+let fetchResponder = async (url, opts) => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
 
 const ctx = {
   console,
   setTimeout: () => 1,
   clearTimeout() {},
-  setInterval: (fn) => { intervals.push(fn); return intervals.length; },
-  clearInterval() {},
+  setInterval: (fn) => { const id = nextTimerId++; intervals.set(id, fn); return id; },
+  clearInterval: (id) => { intervals.delete(id); },
   Date,
   Math,
   JSON,
@@ -512,16 +593,22 @@ const ctx = {
   },
   document: {
     hidden: false,
+    activeElement: triggerBtn,
+    body: makeEl("body"),
+    hasFocus: () => true,
     getElementById: getEl,
+    querySelector: (sel) => (sel === ".app-shell" ? appShell : sel === ".topbar" ? topbar : null),
+    querySelectorAll: () => [],
     createElement: () => makeEl(),
     addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
-    documentElement: { setAttribute() {}, getAttribute() { return "light"; } },
+    documentElement: { setAttribute() {}, getAttribute() { return "light"; }, style: { setProperty() {} } },
   },
   localStorage: { getItem: () => null, setItem() {} },
   EventSource: function () { return { onmessage: null, onerror: null }; },
   fetch: async (url, opts = {}) => {
-    fetches.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
-    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    const rec = { url, body: opts.body ? JSON.parse(opts.body) : null };
+    fetches.push(rec);
+    return fetchResponder(url, opts, rec);
   },
 };
 vm.createContext(ctx);
@@ -532,45 +619,112 @@ vm.runInContext(testableSrc, ctx);
   ctx.__state.status = { pending_auth: null };
   ctx.renderJobCard = () => {};
   ctx.updateGuideAndFocus = () => {};
+  ctx.bindEvents();
 
-  const prompt = {
+  // Initialize hidden state like real DOM
+  getEl("authModal").classList.add("hidden");
+  getEl("authBanner").classList.add("hidden");
+  triggerBtn.focus();
+
+  const prompt1 = {
     kind: "drive",
     url: "https://accounts.google.com/o/oauth2/auth?x=1",
     prompt_id: "drive-7",
     auto_probe_remaining: 3,
     message: "Please approve",
   };
-  ctx.__state.status.pending_auth = prompt;
-  ctx.renderAuthBanner(prompt);
+  ctx.__state.status.pending_auth = prompt1;
+  ctx.renderAuthBanner(prompt1);
 
-  // Centered modal shown, top bar hidden
+  // 1. Centered modal shown, background inert, focus moved into modal, and CLI auto-open arms openedAt immediately
   assert.strictEqual(getEl("authModal").classList.contains("hidden"), false);
   assert.strictEqual(getEl("authBanner").classList.contains("hidden"), true);
+  assert.strictEqual(appShell.inert, true);
+  assert.strictEqual(focusedEl, getEl("authBannerLink"));
+  assert.ok(ctx.__state.authWatch.openedAt > 0, "Expected first drive prompt to arm openedAt for CLI-opened browser tab");
 
-  // Minimize to sticky banner & open auth link
+  // 2. Minimize to sticky banner restores background interactivity and focuses expand button
   ctx.__state.authWatch.minimized = true;
-  ctx.renderAuthBanner(prompt);
+  ctx.renderAuthBanner(prompt1);
   assert.strictEqual(getEl("authModal").classList.contains("hidden"), true);
   assert.strictEqual(getEl("authBanner").classList.contains("hidden"), false);
+  assert.strictEqual(appShell.inert, false);
+  assert.strictEqual(focusedEl, getEl("btnExpandAuthModal"));
 
-  ctx.markAuthLinkOpened();
+  // 3. CLI-opened tab flow (without clicking link #1): leave -> return starts countdown -> leaving again clears countdown
   ctx.__state.authWatch.openedAt -= 2500;
-  ctx.__state.authWatch.leftPage = true;
+  ctx.handleAuthLeavePage();
   ctx.handleAuthReturnToPage();
-
-  // Countdown + pause/continue controls must be visible on minimized banner too
   assert.strictEqual(getEl("authAutoBoxQuick").classList.contains("hidden"), false);
   assert.strictEqual(getEl("authAutoActionsQuick").classList.contains("hidden"), false);
-  assert.strictEqual(intervals.length, 1);
+  assert.strictEqual(intervals.size, 1);
 
-  // Advance 2 ticks to trigger automatic submission with auto=true & prompt_id
-  intervals[0]();
-  intervals[0]();
+  // User leaves again mid-countdown: timer must be cleared so no premature submission occurs
+  ctx.handleAuthLeavePage();
+  assert.strictEqual(intervals.size, 0);
+  assert.strictEqual(ctx.__state.authWatch.countdownTimer, null);
+
+  // Return again restarts countdown and completes auto-submit
+  ctx.handleAuthReturnToPage();
+  assert.strictEqual(intervals.size, 1);
+  const tickFn = [...intervals.values()][0];
+  tickFn();
+  tickFn();
   await new Promise((r) => setImmediate(r));
-
   assert.strictEqual(fetches.length, 1);
   assert.strictEqual(fetches[0].url, "/api/auth/submit");
   assert.deepStrictEqual(fetches[0].body, { value: "", auto: true, prompt_id: "drive-7" });
+
+  // 4. Stale submit rejection from prompt A must NOT clear submitting flag of prompt B
+  let rejectA;
+  let resolveB;
+  let submitCall = 0;
+  fetchResponder = (url) => {
+    if (url === "/api/auth/submit") {
+      submitCall += 1;
+      if (submitCall === 1) return new Promise((_, rej) => { rejectA = rej; });
+      return new Promise((res) => { resolveB = res; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  const promptA = { kind: "drive", url: "https://accounts.google.com/a", prompt_id: "drive-10", auto_probe_remaining: 3 };
+  const promptB = { kind: "drive", url: "https://accounts.google.com/b", prompt_id: "drive-11", auto_probe_remaining: 2 };
+  ctx.__state.status.pending_auth = promptA;
+  ctx.renderAuthBanner(promptA);
+  const subA = ctx.submitAuthConfirmation(false);
+  ctx.__state.status.pending_auth = promptB;
+  ctx.renderAuthBanner(promptB);
+  const subB = ctx.submitAuthConfirmation(false);
+  assert.strictEqual(ctx.__state.authWatch.submitting, true);
+  rejectA(new Error("old network error"));
+  await subA;
+  assert.strictEqual(ctx.__state.authWatch.submitting, true, "Stale rejection from A must not clear B's submitting state");
+  resolveB({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await subB;
+
+  // 5. Cancel response for prompt B must NOT wipe prompt C that arrives while cancel is in flight (including when state.status is null)
+  let resolveCancel;
+  fetchResponder = (url) => {
+    if (url === "/api/auth/cancel") {
+      return new Promise((res) => { resolveCancel = res; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  ctx.__state.status = null; // test banner-only path too
+  ctx.renderAuthBanner(promptB);
+  const cancelPromise = getEl("btnCancelAuth").onclick();
+  const promptC = { kind: "drive", url: "https://accounts.google.com/c", prompt_id: "drive-12", auto_probe_remaining: 3 };
+  ctx.renderAuthBanner(promptC);
+  resolveCancel({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await cancelPromise;
+  assert.strictEqual(ctx.__state.authWatch.key, "drive-12", "Newer prompt C must survive stale cancel response");
+  assert.strictEqual(getEl("authModal").classList.contains("hidden"), false);
+
+  // 6. Closing modal restores inert=false and returns focus to the triggering page control
+  ctx.renderAuthBanner(null);
+  assert.strictEqual(appShell.inert, false);
+  assert.strictEqual(focusedEl, triggerBtn);
+
   console.log("JS_AUTH_FLOW_OK");
 })().catch((err) => {
   console.error(err);

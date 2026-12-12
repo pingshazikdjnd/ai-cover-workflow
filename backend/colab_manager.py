@@ -1148,10 +1148,9 @@ class ColabManager:
             return {"ok": False, "message": "当前未处于等待 Google Drive 挂载授权状态。"}
         clean_pid = (prompt_id or "").strip()
         cur_pid = str((self.pending_auth or {}).get("prompt_id") or "").strip()
-        if clean_pid and cur_pid and clean_pid != cur_pid:
-            return {"ok": False, "message": "该授权提示已过期，已忽略旧的确认请求。"}
-        if auto and clean_pid and not cur_pid:
-            return {"ok": False, "message": "当前没有匹配的等待中授权提示。"}
+        if clean_pid and clean_pid != cur_pid:
+            msg = "该授权提示已过期，已忽略旧的确认请求。" if cur_pid else "当前没有匹配的等待中授权提示。"
+            return {"ok": False, "message": msg}
         payload = (value.strip() + "\n").encode("utf-8")
         self._last_drive_auth_submit_auto = bool(auto and self._mount_in_progress)
         try:

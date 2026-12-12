@@ -445,3 +445,91 @@ vm.runInContext(testableSrc, ctx);
         )
         assert run.returncode == 0, f"Node batch flow test failed:\n{run.stdout}\n{run.stderr}"
         assert "JS_BATCH_FLOW_OK" in run.stdout
+
+
+def test_reads_without_client_id_do_not_supersede_each_other(
+    isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_run_rclone(_cfg, extra_args, **_kwargs):
+        target = extra_args[1]
+        if "batchOne" in target:
+            first_started.set()
+            await release_first.wait()
+            if target.startswith("gdrive:music/"):
+                return 0, json.dumps([{"Name": "a.flac", "Size": 100, "IsDir": False}]), ""
+            return 0, "[]", ""
+        if "batchTwo" in target and target.startswith("gdrive:music/"):
+            return 0, json.dumps([{"Name": "b.flac", "Size": 200, "IsDir": False}]), ""
+        return 0, "[]", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+
+    async def _run() -> tuple[httpx.Response, httpx.Response]:
+        transport = httpx.ASGITransport(app=srv_mod.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            r1_task = asyncio.create_task(
+                client.get("/api/drive/batch-detail", params={"batch_name": "batchOne", "manual": "1"})
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=3.0)
+            r2 = await client.get("/api/drive/batch-detail", params={"batch_name": "batchTwo", "manual": "1"})
+            release_first.set()
+            r1 = await asyncio.wait_for(r1_task, timeout=3.0)
+            return r1, r2
+
+    r1, r2 = asyncio.run(_run())
+    assert r1.status_code == 200
+    assert r1.json()["batch"]["name"] == "batchOne"
+    assert r2.status_code == 200
+    assert r2.json()["batch"]["name"] == "batchTwo"
+
+
+def test_cancellable_drive_read_starts_cleanup_deadline_on_cancel(isolated_env: dict[str, Any]) -> None:
+    import time
+
+    class _DisconnectSoonRequest:
+        def __init__(self) -> None:
+            self.disconnected = False
+
+        async def is_disconnected(self) -> bool:
+            return self.disconnected
+
+    async def _run() -> float:
+        req = _DisconnectSoonRequest()
+        cleanup_started = asyncio.Event()
+
+        async def slow_cleanup_coro() -> dict[str, Any]:
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                # Simulate slow process termination exceeding cleanup_timeout
+                await asyncio.sleep(1.5)
+                raise
+            return {"ok": True}
+
+        async def trigger_disconnect() -> None:
+            await asyncio.sleep(0.05)
+            req.disconnected = True
+
+        t0 = time.monotonic()
+        trig = asyncio.create_task(trigger_disconnect())
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                await srv_mod._run_cancellable_drive_read(
+                    req,  # type: ignore[arg-type]
+                    slow_cleanup_coro(),
+                    cancel_detail="cancelled",
+                    cleanup_timeout=0.15,
+                )
+            assert exc_info.value.status_code == 499
+            assert cleanup_started.is_set()
+            return time.monotonic() - t0
+        finally:
+            await trig
+
+    elapsed = asyncio.run(_run())
+    assert elapsed < 0.7, f"Expected cleanup_timeout (0.15s) to bound wait, but took {elapsed:.2f}s"

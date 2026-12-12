@@ -49,11 +49,14 @@ const state = {
     autoProbeRemaining: 0,
     minimized: false,
     openedAt: 0,
+    linkClicked: false,
     leftPage: false,
     countdownTimer: null,
     countdownLeft: 0,
     submitting: false,
     autoPaused: false,
+    generation: 0,
+    previousFocus: null,
   },
   preview: {
     dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
@@ -628,6 +631,7 @@ function clearAuthWatchTimers() {
 
 function resetAuthWatch() {
   clearAuthWatchTimers();
+  state.authWatch.generation += 1;
   state.authWatch.key = "";
   state.authWatch.kind = "";
   state.authWatch.url = "";
@@ -635,9 +639,23 @@ function resetAuthWatch() {
   state.authWatch.autoProbeRemaining = 0;
   state.authWatch.minimized = false;
   state.authWatch.openedAt = 0;
+  state.authWatch.linkClicked = false;
   state.authWatch.leftPage = false;
   state.authWatch.submitting = false;
   state.authWatch.autoPaused = false;
+  state.authWatch.previousFocus = null;
+}
+
+function setAuthModalBackgroundInert(isInert) {
+  const shell = typeof document.querySelector === "function" ? document.querySelector(".app-shell") : null;
+  if (shell) shell.inert = !!isInert;
+}
+
+function isFocusableElement(el) {
+  if (!el || typeof el.focus !== "function" || el.disabled) return false;
+  if (el.isConnected === false) return false;
+  if (typeof el.closest === "function" && el.closest(".hidden")) return false;
+  return true;
 }
 
 function syncAuthAutoUI() {
@@ -674,8 +692,10 @@ function syncAuthAutoUI() {
     msgText = "已暂停本次自动检测，完成授权后请点击下方【2. 我已在浏览器点允许，继续挂载】。";
   } else if (aw.autoProbeRemaining <= 0) {
     msgText = "请确认已在浏览器完成授权，然后点击下方【2. 我已在浏览器点允许，继续挂载】。";
-  } else if (aw.openedAt) {
+  } else if (aw.linkClicked) {
     msgText = "🔍 已打开 Google 授权页：在浏览器点击“允许”并切回本页后，程序将自动继续挂载。";
+  } else if (aw.openedAt) {
+    msgText = "✨ 浏览器若已自动打开授权页，点击“允许”并切回本页即可自动继续；若未弹出，请点下方按钮 1 打开。";
   } else {
     msgText = "✨ 打开授权页完成“允许”后切回本页，程序会自动检测并继续挂载，无需手动返回点确认。";
   }
@@ -694,6 +714,7 @@ async function submitAuthConfirmation(auto = false) {
   const input = $("authCodeInput");
   const val = (!auto && input && !input.classList.contains("hidden")) ? input.value : "";
   const promptId = aw.key && aw.key.startsWith("drive-") ? aw.key : "";
+  const submitGen = aw.generation;
   aw.submitting = true;
   syncAuthAutoUI();
   try {
@@ -702,6 +723,7 @@ async function submitAuthConfirmation(auto = false) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ value: val, auto: !!auto, prompt_id: promptId }),
     });
+    if (aw.generation !== submitGen) return;
     if (res && res.ok === false) {
       aw.submitting = false;
       syncAuthAutoUI();
@@ -710,6 +732,7 @@ async function submitAuthConfirmation(auto = false) {
     }
     toast(auto ? "已自动提交授权校验，等待挂载完成..." : "已提交确认，等待挂载完成...");
   } catch (err) {
+    if (aw.generation !== submitGen) return;
     aw.submitting = false;
     syncAuthAutoUI();
     if (!auto) toast(err.message, "err");
@@ -721,9 +744,20 @@ function markAuthLinkOpened() {
   if (!aw.key) return;
   clearAuthWatchTimers();
   aw.openedAt = Date.now();
+  aw.linkClicked = true;
   aw.leftPage = false;
   aw.autoPaused = false;
   syncAuthAutoUI();
+}
+
+function handleAuthLeavePage() {
+  const aw = state.authWatch;
+  if (!aw.key || aw.openedAt <= 0) return;
+  aw.leftPage = true;
+  if (aw.countdownTimer) {
+    clearAuthWatchTimers();
+    syncAuthAutoUI();
+  }
 }
 
 function scheduleAutoDriveSubmit() {
@@ -768,10 +802,17 @@ function handleAuthReturnToPage() {
 function renderAuthBanner(pending) {
   const banner = $("authBanner");
   const modal = $("authModal");
+  const wasModalVisible = Boolean(modal && !modal.classList.contains("hidden"));
   if (!pending || !pending.url) {
+    const prevFocus = state.authWatch.previousFocus;
     resetAuthWatch();
     if (banner) banner.classList.add("hidden");
     if (modal) modal.classList.add("hidden");
+    setAuthModalBackgroundInert(false);
+    if (wasModalVisible) {
+      const target = isFocusableElement(prevFocus) ? prevFocus : $("btnStartSession");
+      if (isFocusableElement(target)) target.focus();
+    }
     renderJobCard();
     return;
   }
@@ -783,16 +824,22 @@ function renderAuthBanner(pending) {
     clearAuthWatchTimers();
     const probeRem =
       pending.auto_probe_remaining !== undefined ? Number(pending.auto_probe_remaining) : (kind === "drive" ? 3 : 0);
+    state.authWatch.generation += 1;
     state.authWatch.key = key;
     state.authWatch.kind = kind;
     state.authWatch.url = pending.url;
     state.authWatch.message = pending.message || "";
     state.authWatch.autoProbeRemaining = probeRem;
     state.authWatch.minimized = false;
-    // If backend re-prompted after an early auto-probe, user may switch back to the
-    // already-open Google tab without clicking link #1 again; arm leave/return watcher.
-    state.authWatch.openedAt = (kind === "drive" && probeRem > 0 && probeRem < 3) ? Date.now() : 0;
-    state.authWatch.leftPage = false;
+    // google-colab-cli opens the Drive consent page in the default browser automatically,
+    // so arm leave/return tracking immediately (including if focus already moved away).
+    state.authWatch.openedAt = (kind === "drive" && probeRem > 0) ? Date.now() : 0;
+    state.authWatch.linkClicked = false;
+    state.authWatch.leftPage = Boolean(
+      kind === "drive"
+      && probeRem > 0
+      && (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
+    );
     state.authWatch.submitting = false;
     state.authWatch.autoPaused = false;
   } else if (pending.message) {
@@ -849,9 +896,29 @@ function renderAuthBanner(pending) {
   if (state.authWatch.minimized) {
     if (modal) modal.classList.add("hidden");
     if (banner) banner.classList.remove("hidden");
+    setAuthModalBackgroundInert(false);
+    if (wasModalVisible) {
+      const expandBtn = $("btnExpandAuthModal");
+      if (isFocusableElement(expandBtn)) expandBtn.focus();
+    }
   } else {
+    if (!wasModalVisible) {
+      const active = document.activeElement;
+      const inModal = Boolean(active && modal && typeof modal.contains === "function" && modal.contains(active));
+      const inBanner = Boolean(active && banner && typeof banner.contains === "function" && banner.contains(active));
+      if (active && active !== document.body && !inModal && !inBanner) {
+        state.authWatch.previousFocus = active;
+      }
+    }
     if (banner) banner.classList.add("hidden");
     if (modal) modal.classList.remove("hidden");
+    setAuthModalBackgroundInert(true);
+    if (!wasModalVisible || isNewPrompt) {
+      const focusTarget = (kind === "oauth" && input && !input.classList.contains("hidden"))
+        ? input
+        : $("authBannerLink");
+      if (isFocusableElement(focusTarget)) focusTarget.focus();
+    }
   }
   syncAuthAutoUI();
   renderJobCard();
@@ -2633,31 +2700,52 @@ function bindEvents() {
 
   const doCancelAuth = async () => {
     clearAuthWatchTimers();
+    const cancelGen = state.authWatch.generation;
+    const cancelledPending = state.status?.pending_auth || null;
     await api("/api/auth/cancel", { method: "POST" }).catch(() => {});
-    if (state.status) state.status.pending_auth = null;
-    renderAuthBanner(null);
+    if (state.authWatch.generation !== cancelGen) {
+      renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+      updateGuideAndFocus();
+      return;
+    }
+    if (state.status && state.status.pending_auth === cancelledPending) {
+      state.status.pending_auth = null;
+    }
+    renderAuthBanner(state.status?.pending_auth || null);
     updateGuideAndFocus();
   };
   $("btnCancelAuth").onclick = doCancelAuth;
   if ($("btnCancelAuthQuick")) $("btnCancelAuthQuick").onclick = doCancelAuth;
 
   window.addEventListener("blur", () => {
-    if (state.authWatch.key && state.authWatch.openedAt > 0) {
-      state.authWatch.leftPage = true;
-    }
+    handleAuthLeavePage();
   });
   window.addEventListener("focus", () => {
     handleAuthReturnToPage();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      if (state.authWatch.key && state.authWatch.openedAt > 0) {
-        state.authWatch.leftPage = true;
-      }
+      handleAuthLeavePage();
     } else {
       handleAuthReturnToPage();
     }
   });
+
+  const topbar = typeof document.querySelector === "function" ? document.querySelector(".topbar") : null;
+  const syncTopbarHeight = () => {
+    if (!topbar || !document.documentElement?.style?.setProperty) return;
+    const h = Math.ceil(
+      typeof topbar.getBoundingClientRect === "function"
+        ? topbar.getBoundingClientRect().height
+        : (topbar.offsetHeight || 0)
+    );
+    if (h > 0) document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+  };
+  syncTopbarHeight();
+  if (topbar && typeof ResizeObserver === "function") {
+    new ResizeObserver(syncTopbarHeight).observe(topbar);
+  }
+  window.addEventListener("resize", syncTopbarHeight);
 
   $("btnStartSession").onclick = async () => {
     try {

@@ -273,7 +273,7 @@ _no_client_idle_since: Optional[float] = None
 _idle_warning_stage: int = 0
 _idle_reaper_task: Optional[asyncio.Task[Any]] = None
 _last_mismatch_log_pair: Optional[tuple[int, str, str]] = None
-_active_drive_read_tasks: dict[str, tuple[asyncio.Task[Any], list[bool]]] = {}
+_active_drive_read_tasks: dict[str, tuple[asyncio.Task[Any], list[bool], asyncio.Event]] = {}
 
 
 def touch_activity() -> None:
@@ -1278,21 +1278,24 @@ async def _run_cancellable_drive_read(
     *,
     cancel_detail: str,
     supersede_key: Optional[str] = None,
+    cleanup_timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Runs a Drive read coroutine, cancelling it on client disconnect or superseding request."""
     loop = asyncio.get_running_loop()
     if supersede_key:
         prev = _active_drive_read_tasks.get(supersede_key)
         if prev is not None:
-            prev_task, prev_superseded = prev
+            prev_task, prev_superseded, prev_cancel_event = prev
             if not prev_task.done() and prev_task.get_loop() is loop:
                 prev_superseded[0] = True
+                prev_cancel_event.set()
                 prev_task.cancel()
 
     task = asyncio.create_task(coro)
     superseded = [False]
+    cancel_event = asyncio.Event()
     if supersede_key:
-        _active_drive_read_tasks[supersede_key] = (task, superseded)
+        _active_drive_read_tasks[supersede_key] = (task, superseded, cancel_event)
     disconnected = False
 
     async def _watch_disconnect() -> None:
@@ -1301,6 +1304,7 @@ async def _run_cancellable_drive_read(
             try:
                 if await request.is_disconnected():
                     disconnected = True
+                    cancel_event.set()
                     if not task.done():
                         task.cancel()
                     return
@@ -1311,33 +1315,46 @@ async def _run_cancellable_drive_read(
             await asyncio.sleep(0.05)
 
     watcher = asyncio.create_task(_watch_disconnect())
+    cancel_waiter = asyncio.create_task(cancel_event.wait())
     try:
-        res = await task
-        if disconnected or superseded[0] or await request.is_disconnected():
+        done, _pending = await asyncio.wait(
+            {task, cancel_waiter},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_waiter in done or disconnected or superseded[0]:
+            if not task.done():
+                task.cancel()
+            await _wait_task_handle_release(task, cleanup_timeout)
+            raise HTTPException(status_code=499, detail=cancel_detail)
+        res = task.result()
+        if await request.is_disconnected():
             disconnected = True
-            raise asyncio.CancelledError()
+            raise HTTPException(status_code=499, detail=cancel_detail)
         return res
     except asyncio.CancelledError:
         if not task.done():
             task.cancel()
-        await _wait_task_handle_release(task, 5.0)
+        await _wait_task_handle_release(task, cleanup_timeout)
         if disconnected or superseded[0]:
             raise HTTPException(status_code=499, detail=cancel_detail)
         raise
     finally:
-        if supersede_key and _active_drive_read_tasks.get(supersede_key) == (task, superseded):
+        if supersede_key and _active_drive_read_tasks.get(supersede_key) == (task, superseded, cancel_event):
             _active_drive_read_tasks.pop(supersede_key, None)
-        if not watcher.done():
-            watcher.cancel()
-        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        for helper_task in (watcher, cancel_waiter):
+            if not helper_task.done():
+                helper_task.cancel()
+            helper_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        if disconnected or superseded[0] or not task.done():
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
 
-def _scoped_supersede_key(request: Request, base_key: str) -> str:
+def _scoped_supersede_key(request: Request, base_key: str) -> Optional[str]:
     headers = getattr(request, "headers", None)
     raw_cid = (headers.get("x-client-id") or "").strip() if headers is not None else ""
     if raw_cid:
         return f"{base_key}:{raw_cid[:64]}"
-    return base_key
+    return None
 
 
 @app.get("/api/drive/batches")
