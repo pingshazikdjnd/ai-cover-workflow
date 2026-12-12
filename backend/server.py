@@ -634,6 +634,7 @@ UVR_MODEL_CHOICES = {
 class AuthSubmitRequest(BaseModel):
     value: str = ""
     auto: bool = False
+    prompt_id: str = ""
 
 
 class SessionStartRequest(BaseModel):
@@ -1109,9 +1110,12 @@ async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
 
 @app.post("/api/auth/submit")
 async def auth_submit(req: AuthSubmitRequest) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
     if _supports_kwarg(colab.submit_auth_input, "auto"):
-        return await colab.submit_auth_input(req.value, auto=req.auto)
-    return await colab.submit_auth_input(req.value)
+        kwargs["auto"] = req.auto
+    if _supports_kwarg(colab.submit_auth_input, "prompt_id"):
+        kwargs["prompt_id"] = req.prompt_id
+    return await colab.submit_auth_input(req.value, **kwargs)
 
 
 @app.post("/api/auth/cancel")
@@ -1328,6 +1332,14 @@ async def _run_cancellable_drive_read(
         watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
 
+def _scoped_supersede_key(request: Request, base_key: str) -> str:
+    headers = getattr(request, "headers", None)
+    raw_cid = (headers.get("x-client-id") or "").strip() if headers is not None else ""
+    if raw_cid:
+        return f"{base_key}:{raw_cid[:64]}"
+    return base_key
+
+
 @app.get("/api/drive/batches")
 async def list_drive_batches(request: Request, manual: bool = False) -> dict[str, Any]:
     cfg = load_config()
@@ -1341,7 +1353,7 @@ async def list_drive_batches(request: Request, manual: bool = False) -> dict[str
             request,
             coro,
             cancel_detail="刷新批次列表请求已取消",
-            supersede_key="list_batches",
+            supersede_key=_scoped_supersede_key(request, "list_batches"),
         )
     except HTTPException:
         raise
@@ -1363,7 +1375,7 @@ async def get_drive_batch_detail(request: Request, batch_name: str, manual: bool
             request,
             coro,
             cancel_detail="读取批次详情请求已取消",
-            supersede_key="batch_detail",
+            supersede_key=_scoped_supersede_key(request, "batch_detail"),
         )
     except HTTPException:
         raise

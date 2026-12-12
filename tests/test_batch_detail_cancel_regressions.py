@@ -53,13 +53,15 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     srv_mod._active_drive_read_tasks.clear()
 
 
-def test_batch_detail_supersede_cancels_stale_request_and_subtasks(
+def test_batch_detail_supersede_scoped_per_client_and_cancels_subtasks(
     isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gdrive: DriveManager = isolated_env["gdrive"]
     hub: LogHub = isolated_env["hub"]
 
     first_started = asyncio.Event()
+    other_tab_started = asyncio.Event()
+    release_other_tab = asyncio.Event()
     cancelled_targets: list[str] = []
 
     async def fake_run_rclone(_cfg, extra_args, **_kwargs):
@@ -71,34 +73,117 @@ def test_batch_detail_supersede_cancels_stale_request_and_subtasks(
             except asyncio.CancelledError:
                 cancelled_targets.append(target)
                 raise
+        if "batchOther" in target:
+            other_tab_started.set()
+            await release_other_tab.wait()
+            if target.startswith("gdrive:music/"):
+                return 0, json.dumps([{"Name": "other.flac", "Size": 1024, "IsDir": False}]), ""
+            return 0, "[]", ""
         if "batchB" in target and target.startswith("gdrive:music/"):
             return 0, json.dumps([{"Name": "songB.flac", "Size": 2048, "IsDir": False}]), ""
         return 0, "[]", ""
 
     monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
 
-    async def _run() -> tuple[httpx.Response, httpx.Response]:
+    async def _run() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
         transport = httpx.ASGITransport(app=srv_mod.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
-            req1 = asyncio.create_task(
-                client.get("/api/drive/batch-detail", params={"batch_name": "batchA", "manual": "1"})
+            req_tab1_a = asyncio.create_task(
+                client.get(
+                    "/api/drive/batch-detail",
+                    params={"batch_name": "batchA", "manual": "1"},
+                    headers={"X-Client-Id": "tab-1"},
+                )
+            )
+            req_tab2 = asyncio.create_task(
+                client.get(
+                    "/api/drive/batch-detail",
+                    params={"batch_name": "batchOther", "manual": "1"},
+                    headers={"X-Client-Id": "tab-2"},
+                )
             )
             await asyncio.wait_for(first_started.wait(), timeout=3.0)
-            resp2 = await client.get("/api/drive/batch-detail", params={"batch_name": "batchB", "manual": "1"})
-            resp1 = await asyncio.wait_for(req1, timeout=3.0)
-            return resp1, resp2
+            await asyncio.wait_for(other_tab_started.wait(), timeout=3.0)
 
-    resp1, resp2 = asyncio.run(_run())
+            # Same tab switching from batchA -> batchB cancels batchA, NOT tab-2's batchOther
+            resp_tab1_b = await client.get(
+                "/api/drive/batch-detail",
+                params={"batch_name": "batchB", "manual": "1"},
+                headers={"X-Client-Id": "tab-1"},
+            )
+            resp_tab1_a = await asyncio.wait_for(req_tab1_a, timeout=3.0)
+            release_other_tab.set()
+            resp_tab2 = await asyncio.wait_for(req_tab2, timeout=3.0)
+            return resp_tab1_a, resp_tab1_b, resp_tab2
+
+    resp1, resp2, resp_other = asyncio.run(_run())
     assert resp1.status_code == 499
     assert resp2.status_code == 200
     assert resp2.json()["batch"]["name"] == "batchB"
     assert resp2.json()["batch"]["music_count"] == 1
+    assert resp_other.status_code == 200
+    assert resp_other.json()["batch"]["name"] == "batchOther"
+    assert resp_other.json()["batch"]["music_count"] == 1
     assert cancelled_targets, "Expected stale batchA rclone subtasks to be cancelled"
 
     logs = hub.recent_logs(100)
-    assert any("已取消读取批次「batchA」详情的旧请求" in e["message"] for e in logs)
+    assert any("已取消读取批次「batchA」详情的请求" in e["message"] for e in logs)
     assert not any(e["level"] == "error" and "batchA" in e["message"] for e in logs)
     assert srv_mod._active_drive_read_tasks == {}
+
+
+def test_real_exec_rclone_cancellation_terminates_subprocess_tree(
+    isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    cfg = isolated_env["cfg"]
+
+    started = asyncio.Event()
+    killed_pids: list[int] = []
+
+    class _BlockingStream:
+        async def read(self, _n: int = 65536) -> bytes:
+            started.set()
+            await asyncio.sleep(30.0)
+            return b""
+
+        async def readline(self) -> bytes:
+            await asyncio.sleep(30.0)
+            return b""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.pid = 77889
+            self.returncode: int | None = None
+            self.stdout = _BlockingStream()
+            self.stderr = _BlockingStream()
+
+        async def wait(self) -> int:
+            return 1
+
+    async def fake_spawn(*_args, **_kwargs):
+        return _FakeProc()
+
+    async def fake_kill_tree(proc, **_kwargs):
+        killed_pids.append(proc.pid)
+        proc.returncode = -9
+
+    monkeypatch.setattr(gdrive, "_resolve_rclone", lambda: "rclone")
+    monkeypatch.setattr(gdrive, "_ensure_fresh_token", lambda _cfg: asyncio.sleep(0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(dm_mod, "kill_proc_tree_async", fake_kill_tree)
+
+    async def _run() -> None:
+        task = asyncio.create_task(gdrive.get_batch_detail(cfg, "cancel_proc_batch", manual=True))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(_run())
+    assert killed_pids, "Expected real _exec_rclone cancellation to invoke kill_proc_tree_async"
+    assert 77889 in killed_pids
+    assert len(gdrive._live_procs) == 0
 
 
 def test_drive_read_endpoints_cancel_on_client_disconnect(
@@ -110,6 +195,7 @@ def test_drive_read_endpoints_cancel_on_client_disconnect(
     class _FakeRequest:
         def __init__(self) -> None:
             self.disconnected = False
+            self.headers: dict[str, str] = {"x-client-id": "disconnect-tab"}
 
         async def is_disconnected(self) -> bool:
             return self.disconnected
@@ -148,8 +234,8 @@ def test_drive_read_endpoints_cancel_on_client_disconnect(
     asyncio.run(_run_disconnect_case("list"))
 
     logs = hub.recent_logs(100)
-    assert any("已取消读取批次「slow_batch」详情的旧请求" in e["message"] for e in logs)
-    assert any("已取消上一次刷新云盘批次列表的请求" in e["message"] for e in logs)
+    assert any("已取消读取批次「slow_batch」详情的请求" in e["message"] for e in logs)
+    assert any("已取消刷新云盘批次列表的请求" in e["message"] for e in logs)
     assert not any(e["level"] == "error" for e in logs)
     assert srv_mod._active_drive_read_tasks == {}
 
@@ -163,12 +249,14 @@ def test_list_operation_stream_tracker_uses_listing_wording(
 
     async def fake_run_rclone(_cfg, extra_args, **kwargs):
         tracker = kwargs.get("stream_tracker")
-        if tracker is not None and extra_args[1].startswith("gdrive:music/"):
+        if tracker is not None and (
+            extra_args[1] == f"gdrive:{cfg.folders.music_dir}"
+            or extra_args[1].startswith(f"gdrive:{cfg.folders.music_dir}/")
+        ):
             tracker.handle_line(
                 "2026/12/12 14:00:00 DEBUG : pacer: low level retry 1/10 "
                 "(error googleapi: Error 403: rateLimitExceeded)"
             )
-            # Advance shared throttle window so second message is also emitted
             if tracker._shared_rate_warn_state is not None:
                 tracker._shared_rate_warn_state[0] -= 20.0
             tracker.handle_line(
@@ -177,19 +265,25 @@ def test_list_operation_stream_tracker_uses_listing_wording(
         return 0, "[]", ""
 
     monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+    listed = asyncio.run(gdrive.list_batches(cfg, manual=True))
+    assert listed["ok"] is True
     detail = asyncio.run(gdrive.get_batch_detail(cfg, "demo_batch", manual=True))
     assert detail["ok"] is True
 
     warns = [e["message"] for e in hub.recent_logs(100) if e["level"] == "warn"]
     rate_warns = [m for m in warns if "触发接口限流" in m]
     net_warns = [m for m in warns if "网络波动" in m]
-    assert len(rate_warns) == 1
-    assert "读取目录较慢属正常限流等待" in rate_warns[0]
-    assert "同一文件重传叠加" not in rate_warns[0]
-    assert "并非额外文件" not in rate_warns[0]
-    assert len(net_warns) == 1
-    assert "读取云盘遇到网络波动" in net_warns[0]
-    assert "传输遇到网络波动" not in net_warns[0]
+    assert len(rate_warns) == 2
+    assert any("刷新云盘批次" in m for m in rate_warns)
+    assert any("读取批次「demo_batch」" in m for m in rate_warns)
+    for m in rate_warns:
+        assert "读取目录较慢属正常限流等待" in m
+        assert "同一文件重传叠加" not in m
+        assert "并非额外文件" not in m
+    assert len(net_warns) == 2
+    for m in net_warns:
+        assert "读取云盘遇到网络波动" in m
+        assert "传输遇到网络波动" not in m
 
 
 def test_frontend_batch_abort_and_dedupe_guards() -> None:
@@ -198,11 +292,156 @@ def test_frontend_batch_abort_and_dedupe_guards() -> None:
     assert "batchDetailAbort" in src
     assert "batchDetailTarget" in src
     assert "refreshBatchesAbort" in src
+    assert "X-Client-Id" in src
     assert "new AbortController()" in src
     assert 'err?.name === "AbortError"' in src
-    assert "正在读取中，请稍候" in src
 
     node_bin = shutil.which("node")
     if node_bin:
         proc = subprocess.run([node_bin, "--check", str(app_js)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+        # Execute real frontend/app.js batch selection & refresh flows in an isolated Node vm
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const calls = [];
+
+function makeEl() {
+  return {
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    href: "",
+    title: "",
+    disabled: false,
+    checked: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() { return false; },
+    },
+    appendChild(c) { this.children.push(c); },
+    remove() {},
+    addEventListener() {},
+    querySelectorAll() { return []; },
+  };
+}
+const els = new Map();
+const getEl = (id) => {
+  if (!els.has(id)) els.set(id, makeEl());
+  return els.get(id);
+};
+
+const ctx = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  Date,
+  Math,
+  JSON,
+  Promise,
+  Headers,
+  AbortController,
+  encodeURIComponent,
+  crypto: { randomUUID: () => "test-tab-uuid" },
+  window: { addEventListener() {}, location: { reload() {} } },
+  document: {
+    hidden: false,
+    getElementById: getEl,
+    createElement: () => makeEl(),
+    addEventListener() {},
+    documentElement: { setAttribute() {}, getAttribute() { return "light"; } },
+  },
+  localStorage: { getItem: () => null, setItem() {} },
+  EventSource: function () { return { onmessage: null, onerror: null }; },
+  fetch: (url, opts = {}) => {
+    const rec = { url, signal: opts.signal, headers: opts.headers };
+    return new Promise((resolve, reject) => {
+      rec.resolve = (payload) => resolve({ ok: true, status: 200, json: async () => payload });
+      rec.reject = reject;
+      if (opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+      }
+      calls.push(rec);
+    });
+  },
+};
+vm.createContext(ctx);
+// Strip init() invocation and expose lexical state for deterministic testing
+const testableSrc = src.replace(/init\(\);\s*$/, "\nthis.__state = state;");
+vm.runInContext(testableSrc, ctx);
+
+(async () => {
+  ctx.__state.status = { gdrive: { connected: true, installed: true } };
+  ctx.__state.batches = [{ name: "batchA" }, { name: "batchB" }];
+  ctx.__state.applioModels = [{ name: "m1" }];
+  ctx.renderBatches = () => {};
+  ctx.renderDryVocals = () => {};
+  ctx.renderOutputs = () => {};
+  ctx.updateGuideAndFocus = () => {};
+  ctx.stopPreview = () => {};
+
+  // 1. Selecting batchA starts request with AbortSignal + X-Client-Id
+  const pA = ctx.onSelectBatch("batchA", false);
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].url.includes("batch_name=batchA"));
+  assert.ok(calls[0].signal, "Expected AbortSignal passed to fetch");
+  assert.strictEqual(calls[0].headers.get("X-Client-Id"), "test-tab-uuid");
+  assert.strictEqual(calls[0].signal.aborted, false);
+
+  // 2. Duplicate click on loading batchA does not issue a second request
+  await ctx.onSelectBatch("batchA", false);
+  assert.strictEqual(calls.length, 1);
+
+  // 3. Switching to batchB aborts batchA request and starts batchB
+  const pB = ctx.onSelectBatch("batchB", false);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[0].signal.aborted, true);
+  assert.strictEqual(calls[1].signal.aborted, false);
+  calls[1].resolve({
+    ok: true,
+    batch: { name: "batchB", music_count: 2, summary_only: false },
+    dry_vocals: [],
+    outputs: [],
+    output_dir: "out/batchB",
+  });
+  await Promise.all([pA, pB]);
+  assert.strictEqual(ctx.__state.activeBatch, "batchB");
+  assert.strictEqual(ctx.__state.loadingBatchDetail, false);
+
+  // 4. Overlapping refreshBatches aborts prior refresh request
+  const r1 = ctx.refreshBatches(true);
+  const r2 = ctx.refreshBatches(true);
+  assert.strictEqual(calls.length, 4);
+  assert.strictEqual(calls[2].signal.aborted, true);
+  assert.strictEqual(calls[3].signal.aborted, false);
+  calls[3].resolve({ ok: true, batches: [{ name: "batchB" }] });
+  await Promise.all([r1, r2]);
+  console.log("JS_BATCH_FLOW_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        run = subprocess.run(
+            [node_bin, "-e", harness, str(app_js)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, f"Node batch flow test failed:\n{run.stdout}\n{run.stderr}"
+        assert "JS_BATCH_FLOW_OK" in run.stdout

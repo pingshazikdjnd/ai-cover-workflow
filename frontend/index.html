@@ -94,6 +94,13 @@
             <div class="auth-banner-body">
               <div class="auth-title" id="authBannerTitle">需要浏览器授权</div>
               <p class="auth-msg" id="authBannerMsg"></p>
+              <div class="auth-auto-box hidden" id="authAutoBoxQuick">
+                <div class="auth-auto-text" id="authAutoTextQuick"></div>
+                <div class="auth-auto-actions hidden" id="authAutoActionsQuick">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnPauseAutoAuthQuick">暂不自动</button>
+                  <button type="button" class="btn btn-success btn-xs" id="btnNowAutoAuthQuick">立即继续</button>
+                </div>
+              </div>
               <div class="auth-controls">
                 <button type="button" class="btn btn-primary btn-sm" id="btnExpandAuthModal">展开授权窗口</button>
                 <a class="btn btn-secondary btn-sm" id="authBannerLinkQuick" href="#" target="_blank" rel="noopener">
@@ -585,6 +592,7 @@
           <input
             type="text"
             id="authCodeInput"
+            aria-label="Google 授权码"
             class="input auth-input hidden"
             placeholder="把网页显示的授权码粘贴到这里..."
           />

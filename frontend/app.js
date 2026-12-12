@@ -103,9 +103,14 @@ function toast(msg, kind = "ok") {
   setTimeout(() => el.remove(), 3600);
 }
 
+const CLIENT_ID = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+  ? crypto.randomUUID()
+  : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 async function api(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
   headers.set("X-Requested-With", "ai-cover-console");
+  headers.set("X-Client-Id", CLIENT_ID);
   const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || data.error || `请求失败 (${res.status})`);
@@ -637,54 +642,48 @@ function resetAuthWatch() {
 
 function syncAuthAutoUI() {
   const aw = state.authWatch;
-  const box = $("authAutoBox");
-  const text = $("authAutoText");
-  const actions = $("authAutoActions");
+  const pairs = [
+    [$("authAutoBox"), $("authAutoText"), $("authAutoActions")],
+    [$("authAutoBoxQuick"), $("authAutoTextQuick"), $("authAutoActionsQuick")],
+  ];
   const submitBtn = $("btnSubmitAuth");
   const submitQuick = $("btnSubmitAuthQuick");
-  if (!box || !text || !actions) return;
-
-  if (!aw.key || aw.kind === "oauth") {
-    box.classList.add("hidden");
-    actions.classList.add("hidden");
-    if (submitBtn) submitBtn.disabled = aw.submitting;
-    if (submitQuick) submitQuick.disabled = aw.submitting;
-    return;
-  }
-
-  box.classList.remove("hidden");
-  actions.classList.add("hidden");
   if (submitBtn) submitBtn.disabled = aw.submitting;
   if (submitQuick) submitQuick.disabled = aw.submitting;
 
-  if (aw.kind === "rclone") {
-    text.textContent = aw.openedAt
-      ? "🔍 已打开 Google 授权页，点击“允许”后将自动回调完成，无需手动提交。"
-      : "点击下方按钮打开 Google 授权页并点“允许”，授权完成后窗口会自动关闭。";
+  if (!aw.key || aw.kind === "oauth") {
+    for (const [box, , actions] of pairs) {
+      if (box) box.classList.add("hidden");
+      if (actions) actions.classList.add("hidden");
+    }
     return;
   }
 
-  if (aw.submitting) {
-    text.textContent = "⏳ 正在校验 Google Drive 授权并继续挂载，请稍候...";
-    return;
-  }
-  if (aw.countdownTimer && aw.countdownLeft > 0) {
-    text.textContent = `⏱ 检测到你已返回控制台，${aw.countdownLeft} 秒后自动校验授权并继续挂载...`;
-    actions.classList.remove("hidden");
-    return;
-  }
-  if (aw.autoPaused) {
-    text.textContent = "已暂停本次自动检测，完成授权后请点击下方【2. 我已在浏览器点允许，继续挂载】。";
-    return;
-  }
-  if (aw.autoProbeRemaining <= 0) {
-    text.textContent = "请确认已在浏览器完成授权，然后点击下方【2. 我已在浏览器点允许，继续挂载】。";
-    return;
-  }
-  if (aw.openedAt) {
-    text.textContent = "🔍 已打开 Google 授权页：在浏览器点击“允许”并切回本页后，程序将自动继续挂载。";
+  let msgText = "";
+  let showActions = false;
+  if (aw.kind === "rclone") {
+    msgText = aw.openedAt
+      ? "🔍 已打开 Google 授权页，点击“允许”后将自动回调完成，无需手动提交。"
+      : "点击下方按钮打开 Google 授权页并点“允许”，授权完成后窗口会自动关闭。";
+  } else if (aw.submitting) {
+    msgText = "⏳ 正在校验 Google Drive 授权并继续挂载，请稍候...";
+  } else if (aw.countdownTimer && aw.countdownLeft > 0) {
+    msgText = `⏱ 检测到你已返回控制台，${aw.countdownLeft} 秒后自动校验授权并继续挂载...`;
+    showActions = true;
+  } else if (aw.autoPaused) {
+    msgText = "已暂停本次自动检测，完成授权后请点击下方【2. 我已在浏览器点允许，继续挂载】。";
+  } else if (aw.autoProbeRemaining <= 0) {
+    msgText = "请确认已在浏览器完成授权，然后点击下方【2. 我已在浏览器点允许，继续挂载】。";
+  } else if (aw.openedAt) {
+    msgText = "🔍 已打开 Google 授权页：在浏览器点击“允许”并切回本页后，程序将自动继续挂载。";
   } else {
-    text.textContent = "✨ 打开授权页完成“允许”后切回本页，程序会自动检测并继续挂载，无需手动返回点确认。";
+    msgText = "✨ 打开授权页完成“允许”后切回本页，程序会自动检测并继续挂载，无需手动返回点确认。";
+  }
+
+  for (const [box, text, actions] of pairs) {
+    if (box) box.classList.remove("hidden");
+    if (text) text.textContent = msgText;
+    if (actions) actions.classList.toggle("hidden", !showActions);
   }
 }
 
@@ -694,13 +693,14 @@ async function submitAuthConfirmation(auto = false) {
   clearAuthWatchTimers();
   const input = $("authCodeInput");
   const val = (!auto && input && !input.classList.contains("hidden")) ? input.value : "";
+  const promptId = aw.key && aw.key.startsWith("drive-") ? aw.key : "";
   aw.submitting = true;
   syncAuthAutoUI();
   try {
     const res = await api("/api/auth/submit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ value: val, auto: !!auto }),
+      body: JSON.stringify({ value: val, auto: !!auto, prompt_id: promptId }),
     });
     if (res && res.ok === false) {
       aw.submitting = false;
@@ -742,7 +742,6 @@ function scheduleAutoDriveSubmit() {
   }
   if (Date.now() - aw.openedAt < 1200) return;
   aw.countdownLeft = 2;
-  syncAuthAutoUI();
   aw.countdownTimer = setInterval(() => {
     aw.countdownLeft -= 1;
     if (aw.countdownLeft <= 0) {
@@ -752,6 +751,7 @@ function scheduleAutoDriveSubmit() {
       syncAuthAutoUI();
     }
   }, 1000);
+  syncAuthAutoUI();
 }
 
 function handleAuthReturnToPage() {
@@ -2620,16 +2620,16 @@ function bindEvents() {
   if ($("btnExpandAuthModal")) $("btnExpandAuthModal").onclick = expandAuthModal;
   if ($("btnJobAuthResume")) $("btnJobAuthResume").onclick = expandAuthModal;
 
-  if ($("btnPauseAutoAuth")) {
-    $("btnPauseAutoAuth").onclick = () => {
-      clearAuthWatchTimers();
-      state.authWatch.autoPaused = true;
-      syncAuthAutoUI();
-    };
-  }
-  if ($("btnNowAutoAuth")) {
-    $("btnNowAutoAuth").onclick = () => submitAuthConfirmation(true);
-  }
+  const pauseAutoAuth = () => {
+    clearAuthWatchTimers();
+    state.authWatch.autoPaused = true;
+    syncAuthAutoUI();
+  };
+  const nowAutoAuth = () => submitAuthConfirmation(true);
+  if ($("btnPauseAutoAuth")) $("btnPauseAutoAuth").onclick = pauseAutoAuth;
+  if ($("btnPauseAutoAuthQuick")) $("btnPauseAutoAuthQuick").onclick = pauseAutoAuth;
+  if ($("btnNowAutoAuth")) $("btnNowAutoAuth").onclick = nowAutoAuth;
+  if ($("btnNowAutoAuthQuick")) $("btnNowAutoAuthQuick").onclick = nowAutoAuth;
 
   const doCancelAuth = async () => {
     clearAuthWatchTimers();

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import shutil
@@ -373,8 +374,13 @@ class ColabManager:
         # TLS handshake / cold-start kernel creation over high-latency proxies.
         raw_req_timeout = (env.get("REQUEST_TIMEOUT") or "").strip()
         try:
-            if not raw_req_timeout or int(raw_req_timeout) < 30:
+            parsed_timeout = float(raw_req_timeout) if raw_req_timeout else 0.0
+            if not math.isfinite(parsed_timeout) or parsed_timeout < 30.0:
                 env["REQUEST_TIMEOUT"] = "30"
+            else:
+                # Upstream jupyter_kernel_client parses REQUEST_TIMEOUT with int();
+                # normalize float strings (e.g. "60.0" -> "60") so it never crashes.
+                env["REQUEST_TIMEOUT"] = str(int(parsed_timeout))
         except ValueError:
             env["REQUEST_TIMEOUT"] = "30"
         for k in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -1123,7 +1129,13 @@ class ColabManager:
             "reused_existing": bool(captured_url.get("reused_existing")),
         }
 
-    async def submit_auth_input(self, value: str = "", *, auto: bool = False) -> dict[str, Any]:
+    async def submit_auth_input(
+        self,
+        value: str = "",
+        *,
+        auto: bool = False,
+        prompt_id: str = "",
+    ) -> dict[str, Any]:
         proc = self._auth_proc
         if not proc or proc.returncode is not None or proc.stdin is None:
             self._set_pending_auth(None)
@@ -1134,6 +1146,12 @@ class ColabManager:
             or self.pending_auth.get("kind") != "drive"
         ):
             return {"ok": False, "message": "当前未处于等待 Google Drive 挂载授权状态。"}
+        clean_pid = (prompt_id or "").strip()
+        cur_pid = str((self.pending_auth or {}).get("prompt_id") or "").strip()
+        if clean_pid and cur_pid and clean_pid != cur_pid:
+            return {"ok": False, "message": "该授权提示已过期，已忽略旧的确认请求。"}
+        if auto and clean_pid and not cur_pid:
+            return {"ok": False, "message": "当前没有匹配的等待中授权提示。"}
         payload = (value.strip() + "\n").encode("utf-8")
         self._last_drive_auth_submit_auto = bool(auto and self._mount_in_progress)
         try:
@@ -1400,11 +1418,11 @@ class ColabManager:
                             saw_mount_failed = True
                         if any(tok.lower() in low for tok in TRANSIENT_NET_ERRORS):
                             saw_transient_net_err = True
-                    if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
-                        saw_transient_net_err = True
-                        await asyncio.sleep(1.0)
-                        await self._kill_proc_tree_async(proc)
-                        break
+                        if any(tok in text for tok in FATAL_HUNG_LINE_TOKENS):
+                            saw_transient_net_err = True
+                            await asyncio.sleep(1.0)
+                            await self._kill_proc_tree_async(proc)
+                            break
                 rc = await self._wait_proc_safe(proc)
             except asyncio.CancelledError:
                 await self._kill_proc_tree_async(proc)
@@ -1472,7 +1490,13 @@ class ColabManager:
 
             if retry_on_timeout and (propagated_after_prompt or saw_mount_failed or saw_transient_net_err):
                 self._last_drive_auth_submit_auto = False
-                if propagated_after_prompt or saw_mount_failed:
+                if saw_transient_net_err:
+                    self.hub.log(
+                        "连接 Colab GPU 节点遇到网络或握手波动，正在自动重试挂载...",
+                        level="warn",
+                        job_id=job_id,
+                    )
+                elif propagated_after_prompt:
                     self.hub.log(
                         "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
                         level="warn",
@@ -1480,7 +1504,7 @@ class ColabManager:
                     )
                 else:
                     self.hub.log(
-                        "连接 Colab GPU 节点遇到网络或握手波动，正在自动重试挂载...",
+                        "Google Drive 挂载返回异常，正在自动重试挂载...",
                         level="warn",
                         job_id=job_id,
                     )

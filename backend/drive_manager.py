@@ -1735,7 +1735,7 @@ class DriveManager:
             )
         except asyncio.CancelledError:
             if manual:
-                self.hub.log("已取消上一次刷新云盘批次列表的请求。", level="info")
+                self.hub.log("已取消刷新云盘批次列表的请求（已被新请求取代或客户端已断开）。", level="info")
             raise
         except Exception as exc:
             if manual:
@@ -1817,7 +1817,7 @@ class DriveManager:
             )
         except asyncio.CancelledError:
             if manual:
-                self.hub.log(f"已取消读取批次「{clean}」详情的旧请求。", level="info")
+                self.hub.log(f"已取消读取批次「{clean}」详情的请求（已被新请求取代或客户端已断开）。", level="info")
             raise
         except Exception as exc:
             if manual:

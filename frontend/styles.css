@@ -365,7 +365,7 @@ code {
   flex-wrap: wrap;
 }
 
-/* Auth Banner & Centered Consent Modal */
+/* Auth Banner */
 .auth-banner {
   background: var(--accent-soft);
   border: 1px solid var(--accent-ring);
@@ -376,41 +376,8 @@ code {
 .auth-banner-sticky {
   position: sticky;
   top: 10px;
-  z-index: 25;
-  box-shadow: var(--shadow-md);
-}
-
-.auth-modal-card {
-  max-width: 540px;
-}
-
-.auth-modal-head {
-  background: var(--accent-soft);
-  border-bottom-color: var(--accent-ring);
-}
-
-.auth-modal-head-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.auth-modal-badge {
-  display: inline-flex;
-  align-self: flex-start;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.auth-modal-msg {
-  margin: 0 0 14px 0;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--text);
+  z-index: 15;
+  box-shadow: var(--shadow-hover);
 }
 
 .auth-auto-box {
@@ -419,7 +386,7 @@ code {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--amber-soft);
@@ -438,27 +405,6 @@ code {
   display: flex;
   gap: 6px;
   align-items: center;
-}
-
-.auth-modal-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.auth-modal-steps .btn {
-  justify-content: center;
-  width: 100%;
-}
-
-.auth-modal-steps .auth-input {
-  width: 100%;
-  max-width: none;
-  min-width: 0;
-}
-
-.auth-modal-hint {
-  font-size: 12px;
 }
 
 .job-card-auth-row {
@@ -1758,6 +1704,60 @@ select.input {
   padding: 18px 20px;
   max-height: 70vh;
   overflow-y: auto;
+}
+
+.modal-card.auth-modal-card {
+  max-width: 540px;
+}
+
+.modal-head.auth-modal-head {
+  background: var(--accent-soft);
+  border-bottom-color: var(--accent-ring);
+}
+
+.auth-modal-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-modal-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.auth-modal-msg {
+  margin: 0 0 14px 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.auth-modal-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-modal-steps .btn {
+  justify-content: center;
+  width: 100%;
+}
+
+.auth-modal-steps .auth-input {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+.auth-modal-hint {
+  font-size: 12px;
 }
 
 .section-sub {
