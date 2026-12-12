@@ -1803,17 +1803,17 @@ class DriveManager:
             self.hub.log(f"正在读取云盘批次「{clean}」详情（原曲 / 分离阶段 / 干音 / 成品）...", level="info")
         sem = asyncio.Semaphore(3)
 
-        async def _guarded(coro: Any) -> Any:
+        async def _guarded(factory: Any) -> Any:
             async with sem:
-                return await coro
+                return await factory()
 
         try:
             m_items, v_items, h_items, d_res, o_res = await self._gather_cancel_on_error(
-                _guarded(self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
-                _guarded(self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
-                _guarded(self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
-                _guarded(self.list_dry_vocals(cfg, clean, stream_tracker=_mk_tracker())),
-                _guarded(self.list_outputs(cfg, clean, stream_tracker=_mk_tracker())),
+                _guarded(lambda: self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
+                _guarded(lambda: self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
+                _guarded(lambda: self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
+                _guarded(lambda: self.list_dry_vocals(cfg, clean, stream_tracker=_mk_tracker())),
+                _guarded(lambda: self.list_outputs(cfg, clean, stream_tracker=_mk_tracker())),
             )
         except asyncio.CancelledError:
             if manual:
