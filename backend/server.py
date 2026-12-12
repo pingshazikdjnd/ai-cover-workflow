@@ -1286,7 +1286,6 @@ async def _run_cancellable_drive_read(
             if not prev_task.done() and prev_task.get_loop() is loop:
                 prev_superseded[0] = True
                 prev_cancel_event.set()
-                prev_task.cancel()
 
     task = asyncio.create_task(coro)
     superseded = [False]
@@ -1294,6 +1293,13 @@ async def _run_cancellable_drive_read(
     if supersede_key:
         _active_drive_read_tasks[supersede_key] = (task, superseded, cancel_event)
     disconnected = False
+    cancel_sent = False
+
+    def _cancel_task_once() -> None:
+        nonlocal cancel_sent
+        if not cancel_sent and not task.done():
+            cancel_sent = True
+            task.cancel()
 
     async def _watch_disconnect() -> None:
         nonlocal disconnected
@@ -1302,8 +1308,6 @@ async def _run_cancellable_drive_read(
                 if await request.is_disconnected():
                     disconnected = True
                     cancel_event.set()
-                    if not task.done():
-                        task.cancel()
                     return
             except asyncio.CancelledError:
                 raise
@@ -1319,8 +1323,7 @@ async def _run_cancellable_drive_read(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if cancel_waiter in done or disconnected or superseded[0]:
-            if not task.done():
-                task.cancel()
+            _cancel_task_once()
             await _wait_task_handle_release(task, cleanup_timeout)
             raise HTTPException(status_code=499, detail=cancel_detail)
         res = task.result()
@@ -1329,8 +1332,7 @@ async def _run_cancellable_drive_read(
             raise HTTPException(status_code=499, detail=cancel_detail)
         return res
     except asyncio.CancelledError:
-        if not task.done():
-            task.cancel()
+        _cancel_task_once()
         await _wait_task_handle_release(task, cleanup_timeout)
         if disconnected or superseded[0]:
             raise HTTPException(status_code=499, detail=cancel_detail)

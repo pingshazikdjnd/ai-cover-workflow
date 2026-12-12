@@ -304,7 +304,6 @@ code {
   .topbar { height: auto; padding: 10px 16px; flex-wrap: wrap; position: sticky; top: 0; }
   .workspace { grid-template-columns: 1fr; overflow: visible; }
   .flow-column { padding: 16px 16px 24px; overflow: visible; }
-  .auth-banner-sticky { top: calc(var(--topbar-h, 76px) + 8px); }
   .log-panel { height: 420px; border-left: none; border-top: 1px solid var(--border); }
 }
 
@@ -379,6 +378,14 @@ code {
   top: 10px;
   z-index: 15;
   box-shadow: var(--shadow-hover);
+}
+
+@media (max-width: 1120px) {
+  .auth-banner-sticky { top: calc(var(--topbar-h, 76px) + 8px); }
+}
+
+#authModal.modal-backdrop {
+  z-index: 60;
 }
 
 .auth-auto-box {

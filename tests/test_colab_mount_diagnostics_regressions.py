@@ -411,21 +411,37 @@ def test_submit_auth_input_rejects_prompt_id_when_cleared_but_allows_idless_oaut
             self.returncode: int | None = None
             self.stdin = _FakeStdin()
 
-    proc = _RunningProc()
-    colab._auth_proc = proc  # type: ignore[assignment]
-    colab._mount_in_progress = True
-    # Simulate Credentials propagated having cleared pending_auth while CLI is still running
-    colab._set_pending_auth(None)
+    drive_proc = _RunningProc()
+    oauth_proc = _RunningProc()
 
-    async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
+    async def _run() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        # 1. Delayed manual Drive confirmation after pending_auth cleared is rejected
+        colab._auth_proc = drive_proc  # type: ignore[assignment]
+        colab._mount_in_progress = True
+        colab._set_pending_auth(None)
         delayed_manual = await colab.submit_auth_input("", auto=False, prompt_id="drive-1")
-        idless_oauth = await colab.submit_auth_input("4/0AcvDMr-oauth-code", auto=False, prompt_id="")
-        return delayed_manual, idless_oauth
 
-    delayed_manual, idless_oauth = asyncio.run(_run())
+        # 2. Automatic Drive confirmation without a matching prompt_id is rejected
+        colab._set_pending_auth(
+            {"kind": "drive", "url": "https://accounts.google.com/o/oauth2/auth?x=2", "prompt_id": "drive-2", "message": "ok"}
+        )
+        missing_pid_auto = await colab.submit_auth_input("", auto=True, prompt_id="")
+
+        # 3. ID-less manual OAuth submission against a separate live OAuth login process succeeds
+        colab._auth_proc = oauth_proc  # type: ignore[assignment]
+        colab._mount_in_progress = False
+        colab._set_pending_auth(
+            {"kind": "oauth", "url": "https://accounts.google.com/o/oauth2/auth?login=1", "message": "paste code"}
+        )
+        idless_oauth = await colab.submit_auth_input("4/0AcvDMr-oauth-code", auto=False, prompt_id="")
+        return delayed_manual, missing_pid_auto, idless_oauth
+
+    delayed_manual, missing_pid_auto, idless_oauth = asyncio.run(_run())
     assert delayed_manual["ok"] is False
+    assert missing_pid_auto["ok"] is False
+    assert drive_proc.stdin.written == []
     assert idless_oauth == {"ok": True}
-    assert proc.stdin.written == [b"4/0AcvDMr-oauth-code\n"]
+    assert oauth_proc.stdin.written == [b"4/0AcvDMr-oauth-code\n"]
 
 
 def test_auth_submit_api_forwards_auto_and_prompt_id_and_rejects_idle(
@@ -633,10 +649,12 @@ vm.runInContext(testableSrc, ctx);
     auto_probe_remaining: 3,
     message: "Please approve",
   };
+  // 1. Opening auth modal hides an open settings modal, sets inert, moves focus, and arms openedAt
+  getEl("settingsModal").classList.remove("hidden");
   ctx.__state.status.pending_auth = prompt1;
   ctx.renderAuthBanner(prompt1);
 
-  // 1. Centered modal shown, background inert, focus moved into modal, and CLI auto-open arms openedAt immediately
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), true, "Settings modal must be hidden when auth modal opens");
   assert.strictEqual(getEl("authModal").classList.contains("hidden"), false);
   assert.strictEqual(getEl("authBanner").classList.contains("hidden"), true);
   assert.strictEqual(appShell.inert, true);
@@ -720,10 +738,46 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(ctx.__state.authWatch.key, "drive-12", "Newer prompt C must survive stale cancel response");
   assert.strictEqual(getEl("authModal").classList.contains("hidden"), false);
 
-  // 6. Closing modal restores inert=false and returns focus to the triggering page control
-  ctx.renderAuthBanner(null);
+  // 6. Cancel clears state.status.pending_auth even if a status poll replaced it with a new object for the same prompt
+  let resolveCancelSame;
+  fetchResponder = (url) => {
+    if (url === "/api/auth/cancel") {
+      return new Promise((res) => { resolveCancelSame = res; });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  };
+  const promptCClone = { ...promptC };
+  ctx.__state.status = { pending_auth: promptC };
+  const cancelSamePromise = getEl("btnCancelAuth").onclick();
+  // Simulate mid-cancel status refresh with a fresh JSON object for the same prompt
+  ctx.__state.status = { pending_auth: promptCClone };
+  ctx.renderAuthBanner(promptCClone);
+  resolveCancelSame({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await cancelSamePromise;
+  assert.strictEqual(ctx.__state.status.pending_auth, null, "Same prompt_id/url must still be cleared after status refresh");
+  assert.strictEqual(getEl("authModal").classList.contains("hidden"), true);
   assert.strictEqual(appShell.inert, false);
   assert.strictEqual(focusedEl, triggerBtn);
+
+  // 7. Auth completing while minimized restores focus if activeElement was inside banner, but not if user is working elsewhere
+  const promptD = { kind: "drive", url: "https://accounts.google.com/d", prompt_id: "drive-13", auto_probe_remaining: 3 };
+  triggerBtn.focus();
+  ctx.__state.status = { pending_auth: promptD };
+  ctx.renderAuthBanner(promptD);
+  ctx.__state.authWatch.minimized = true;
+  ctx.renderAuthBanner(promptD);
+  assert.strictEqual(focusedEl, getEl("btnExpandAuthModal"));
+  ctx.renderAuthBanner(null);
+  assert.strictEqual(focusedEl, triggerBtn, "Focus in disappearing minimized banner must be restored");
+
+  const otherWorkBtn = getEl("btnOtherWork");
+  ctx.__state.status = { pending_auth: promptD };
+  ctx.renderAuthBanner(promptD);
+  ctx.__state.authWatch.minimized = true;
+  ctx.renderAuthBanner(promptD);
+  otherWorkBtn.focus();
+  ctx.renderAuthBanner(null);
+  assert.strictEqual(focusedEl, otherWorkBtn, "Focus outside banner must not be stolen on completion");
 
   console.log("JS_AUTH_FLOW_OK");
 })().catch((err) => {
@@ -757,6 +811,10 @@ def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow() -> None:
     ):
         assert token in html
     assert ".hf-quick-card" in css
+    # Ensure responsive .auth-banner-sticky override comes AFTER base rule so it wins CSS cascade
+    base_sticky_pos = css.find(".auth-banner-sticky {")
+    media_sticky_pos = css.rfind(".auth-banner-sticky { top: calc(var(--topbar-h")
+    assert base_sticky_pos != -1 and media_sticky_pos > base_sticky_pos
     assert "syncHfQuickUI" in js
 
     node_bin = shutil.which("node")
@@ -833,10 +891,28 @@ const inspectResp = {
   files: [
     { path: "singerA/voiceA.pth", name: "voiceA.pth", folder: "singerA", ext: ".pth", size_mb: 52.1, is_training_weight: false },
     { path: "singerA/voiceA.index", name: "voiceA.index", folder: "singerA", ext: ".index", size_mb: 12.0, is_training_weight: false },
+    { path: "singerA/voiceA2.pth", name: "voiceA2.pth", folder: "singerA", ext: ".pth", size_mb: 50.0, is_training_weight: false },
+    { path: "singerA/voiceA2.index", name: "voiceA2.index", folder: "singerA", ext: ".index", size_mb: 10.5, is_training_weight: false },
     { path: "singerB/voiceB.pth", name: "voiceB.pth", folder: "singerB", ext: ".pth", size_mb: 48.5, is_training_weight: false },
     { path: "singerB/voiceB.index", name: "voiceB.index", folder: "singerB", ext: ".index", size_mb: 11.4, is_training_weight: false },
   ],
 };
+const inspectRespB = {
+  repo_id: "other/repoB",
+  revision: "main",
+  input_url: "https://huggingface.co/other/repoB/tree/main",
+  canonical_url: "https://huggingface.co/other/repoB/tree/main",
+  suggested_folder_name: "repoB",
+  folders: [],
+  recommended_pth: "alt.pth",
+  recommended_index: "alt.index",
+  recommended_files: ["alt.pth", "alt.index"],
+  files: [
+    { path: "alt.pth", name: "alt.pth", folder: "", ext: ".pth", size_mb: 40.0, is_training_weight: false },
+    { path: "alt.index", name: "alt.index", folder: "", ext: ".index", size_mb: 8.0, is_training_weight: false },
+  ],
+};
+let pendingInspectResolver = null;
 
 const ctx = {
   console,
@@ -871,6 +947,14 @@ const ctx = {
     const body = opts.body ? JSON.parse(opts.body) : null;
     fetches.push({ url, body });
     if (url === "/api/hf/inspect") {
+      if (pendingInspectResolver) {
+        const fn = pendingInspectResolver;
+        pendingInspectResolver = null;
+        return fn(body);
+      }
+      if (body && body.repo_url && body.repo_url.includes("other/repoB")) {
+        return { ok: true, status: 200, json: async () => inspectRespB };
+      }
       return { ok: true, status: 200, json: async () => inspectResp };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -882,31 +966,44 @@ vm.runInContext(testableSrc, ctx);
 
 (async () => {
   ctx.__state.status = { logged_in: true, pending_auth: null };
-  ctx.__state.config = {
-    hf_model_repo: "https://huggingface.co/demo/models/tree/main",
-    uvr: { stage1_vocal_model: "", stage2_karaoke_model: "", stage3_dereverb_model: "", output_format: "WAV" },
-    folders: { music_dir: "music", vocal_sep_dir: "v", deharmony_dir: "h", dereverb_dir: "r", output_dir: "o", applio_backup_dir: "ApplioBackup" },
-  };
+  getEl("btnInspectHf").textContent = "解析仓库模型";
   getEl("hfQuickBody").classList.add("hidden");
   getEl("chkHfExtractZip").checked = true;
   ctx.bindEvents();
-  ctx.syncConfigToUI(true);
 
-  // Badge shows default HF repo from config
-  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
-  assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), true);
-
-  // 1. Checking checkbox expands body and auto-inspects default repo
+  // 0. Checking quick checkbox BEFORE initial config loads triggers inspection once config arrives
   getEl("chkHfQuickDownload").checked = true;
   getEl("chkHfQuickDownload").dispatch("change");
+  assert.strictEqual(fetches.length, 0);
+
+  ctx.__state.config = {
+    hf_model_repo: "https://huggingface.co/demo/models/tree/main",
+    uvr: { stage1_vocal_model: "", stage2_karaoke_model: "", stage3_dereverb_model: "", output_format: "WAV" },
+    folders: { music_dir: "music", vocal_sep_dir: "v", deharmony_dir: "h", dereverb_dir: "Dry Vocals", output_dir: "o", applio_backup_dir: "ApplioBackup" },
+  };
+  ctx.syncConfigToUI(true);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
 
+  // Dry listen path follows configured dereverb_dir
+  assert.strictEqual(getEl("dryListenPath").textContent, "Dry Vocals/<批次名>/");
+
+  // Badge shows default HF repo from config and auto-inspected on initial config sync
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
   assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), false);
   assert.strictEqual(fetches.length, 1);
   assert.strictEqual(fetches[0].url, "/api/hf/inspect");
+  assert.strictEqual(fetches[0].body.repo_url, "https://huggingface.co/demo/models/tree/main");
   assert.strictEqual(getEl("hfQuickModelSelect").value, "singerA/voiceA.pth");
   assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
+
+  // 1b. Same-folder non-recommended .pth (voiceA2.pth) pairs with its own stem index (voiceA2.index), NOT recommended voiceA.index
+  getEl("hfQuickModelSelect").value = "singerA/voiceA2.pth";
+  getEl("hfQuickModelSelect").dispatch("change");
+  assert.deepStrictEqual(
+    Array.from(ctx.__state.hfSelectedFiles).sort(),
+    ["singerA/voiceA2.index", "singerA/voiceA2.pth"]
+  );
 
   // 2. Selecting singerB/voiceB.pth auto-pairs singerB/voiceB.index and updates folder
   getEl("hfQuickModelSelect").value = "singerB/voiceB.pth";
@@ -917,14 +1014,44 @@ vm.runInContext(testableSrc, ctx);
     ["singerB/voiceB.index", "singerB/voiceB.pth"]
   );
 
-  // 3. Clicking download button triggers /api/applio/import-hf with paired files
+  // 3. Clicking quick download button triggers /api/applio/import-hf with paired files
   await getEl("btnHfQuickImport").onclick();
   assert.strictEqual(fetches.length, 2);
   assert.strictEqual(fetches[1].url, "/api/applio/import-hf");
+  assert.strictEqual(fetches[1].body.repo_url, "https://huggingface.co/demo/models/tree/main");
   assert.strictEqual(fetches[1].body.folder_name, "singerB");
   assert.deepStrictEqual(fetches[1].body.files.slice().sort(), ["singerB/voiceB.index", "singerB/voiceB.pth"]);
 
-  // 4. Unchecking hides quick body cleanly
+  // 4. Typing repo B into advanced field does NOT hijack quick card refresh; quick card stays bound to configured repo A
+  getEl("hfRepoUrl").value = "https://huggingface.co/other/repoB/tree/main";
+  getEl("hfRepoUrl").dispatch("input");
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, true);
+  // Advanced inspect loads B, quick download remains disabled until quick refresh loads A
+  await getEl("btnInspectHf").onclick();
+  assert.strictEqual(fetches[2].body.repo_url, "https://huggingface.co/other/repoB/tree/main");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, true);
+  assert.strictEqual(getEl("btnImportHf").disabled, false);
+  // Quick refresh explicitly inspects configured default repo A (not B)
+  await getEl("btnHfQuickRefresh").onclick();
+  assert.strictEqual(fetches[3].body.repo_url, "https://huggingface.co/demo/models/tree/main");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
+
+  // 5. Clearing default repo in Settings invalidates an in-flight inspection and restores button text (never stuck on "解析中...")
+  let resolveStale;
+  pendingInspectResolver = () => new Promise((res) => { resolveStale = res; });
+  const inFlightA = ctx.inspectHfRepo("https://huggingface.co/demo/models/tree/main");
+  assert.strictEqual(getEl("btnInspectHf").textContent, "解析中...");
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "" };
+  ctx.syncConfigToUI(false);
+  assert.strictEqual(ctx.__state.hfInspectLoading, false);
+  assert.strictEqual(getEl("btnInspectHf").textContent, "解析仓库模型");
+  resolveStale({ ok: true, status: 200, json: async () => inspectResp });
+  await inFlightA;
+  assert.strictEqual(ctx.__state.hfInspect, null, "Stale inspection response must not repopulate after clearing default repo");
+  assert.strictEqual(getEl("btnInspectHf").textContent, "解析仓库模型");
+
+  // 6. Unchecking hides quick body cleanly
   getEl("chkHfQuickDownload").checked = false;
   getEl("chkHfQuickDownload").dispatch("change");
   assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), true);

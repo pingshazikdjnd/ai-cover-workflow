@@ -2325,13 +2325,37 @@ class DriveManager:
             cap = 60.0 if total_timeout > 90.0 else 30.0
             return min(cap, max(floor, rem_now))
 
+        def _is_timeout_or_rate_limit_error(exc: Exception) -> bool:
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                return True
+            msg = str(exc or "").lower()
+            return any(
+                tok in msg
+                for tok in (
+                    "命令超时",
+                    "timed out",
+                    "timeout",
+                    "ratelimit",
+                    "rate limit",
+                    "rate_limit",
+                    "userratelimitexceeded",
+                    "403",
+                    "429",
+                    "too many requests",
+                    "quota",
+                    "pacer",
+                )
+            )
+
         warned_dups: set[str] = set()
-        saw_poll_err = False
+        rate_limit_or_timeout_errs = 0
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
             attempt += 1
             logged_round_warn = False
+            round_timeout_or_rl = False
+            round_other_err = False
 
             if clean_remote_dir:
                 try:
@@ -2365,7 +2389,11 @@ class DriveManager:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    saw_poll_err = True
+                    if _is_timeout_or_rate_limit_error(exc):
+                        rate_limit_or_timeout_errs += 1
+                        round_timeout_or_rl = True
+                    else:
+                        round_other_err = True
                     if attempt == 1:
                         self.hub.log(
                             f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
@@ -2380,7 +2408,7 @@ class DriveManager:
                 sem = asyncio.Semaphore(3)
 
                 async def _check_sub_dir(dir_idx: int, sub_dir: str, rels: list[str]) -> None:
-                    nonlocal logged_round_warn, saw_poll_err
+                    nonlocal logged_round_warn, rate_limit_or_timeout_errs, round_timeout_or_rl, round_other_err
                     async with sem:
                         if self.hub.is_cancelled(job_id):
                             raise asyncio.CancelledError()
@@ -2419,7 +2447,11 @@ class DriveManager:
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            saw_poll_err = True
+                            if _is_timeout_or_rate_limit_error(exc):
+                                rate_limit_or_timeout_errs += 1
+                                round_timeout_or_rl = True
+                            else:
+                                round_other_err = True
                             if attempt == 1 and not logged_round_warn:
                                 logged_round_warn = True
                                 self.hub.log(
@@ -2453,11 +2485,13 @@ class DriveManager:
                     }
                 )
                 dirs_preview = "、".join(rem_dirs[:4]) + (" 等" if len(rem_dirs) > 4 else "")
-                hint = (
-                    "（核验期间 rclone 查询频繁超时，公共共享 client_id 限流可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
-                    if (saw_poll_err and not (cfg.rclone_client_id or "").strip())
-                    else ""
-                )
+                is_rl_or_timeout_cause = round_timeout_or_rl or rate_limit_or_timeout_errs >= 2
+                if is_rl_or_timeout_cause and not (cfg.rclone_client_id or "").strip():
+                    hint = "（核验期间 rclone 查询频繁超时/限流，公共共享 client_id 可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
+                elif round_other_err:
+                    hint = "（核验期间部分云盘目录查询失败，请查看上方日志）"
+                else:
+                    hint = ""
                 self.hub.log(
                     f"仍有 {len(pending_map)} 个新文件未在 {int(round(total_timeout))}s 内确认落盘（目录：{dirs_preview}）{hint}",
                     level="warn",

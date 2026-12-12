@@ -499,14 +499,23 @@ def test_cancellable_drive_read_starts_cleanup_deadline_on_cancel(isolated_env: 
     async def _run() -> float:
         req = _DisconnectSoonRequest()
         cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        cancel_count = 0
 
         async def slow_cleanup_coro() -> dict[str, Any]:
+            nonlocal cancel_count
             try:
                 await asyncio.sleep(30.0)
             except asyncio.CancelledError:
+                cancel_count += 1
                 cleanup_started.set()
-                # Simulate slow process termination exceeding cleanup_timeout
-                await asyncio.sleep(1.5)
+                try:
+                    await release_cleanup.wait()
+                    cleanup_finished.set()
+                except asyncio.CancelledError:
+                    cancel_count += 1
+                    raise
                 raise
             return {"ok": True}
 
@@ -524,10 +533,18 @@ def test_cancellable_drive_read_starts_cleanup_deadline_on_cancel(isolated_env: 
                     cancel_detail="cancelled",
                     cleanup_timeout=0.15,
                 )
+            elapsed = time.monotonic() - t0
             assert exc_info.value.status_code == 499
             assert cleanup_started.is_set()
-            return time.monotonic() - t0
+            assert not cleanup_finished.is_set(), "Handler should return 499 while cleanup is still pending"
+            assert cancel_count == 1, f"Expected single cancellation signal, got {cancel_count}"
+            # Now release cleanup and verify it finishes uninterrupted before the loop closes
+            release_cleanup.set()
+            await asyncio.wait_for(cleanup_finished.wait(), timeout=1.0)
+            assert cancel_count == 1, f"Cleanup must not be interrupted by a second cancellation, got {cancel_count}"
+            return elapsed
         finally:
+            release_cleanup.set()
             await trig
 
     elapsed = asyncio.run(_run())
@@ -576,6 +593,44 @@ def test_wait_for_remote_files_runs_dirs_with_bounded_concurrency_and_logs_rate_
     assert ok_fail is False
     logs = [e["message"] for e in hub.recent_logs(100)]
     assert any("De-harmony/b1" in m and "个人 OAuth Client ID" in m for m in logs)
+
+    # Non-timeout/non-rate-limit errors must NOT falsely claim client_id rate-limit timeouts
+    async def auth_failing_lsjson(_cfg, _subpath: str, **_kwargs):
+        raise RuntimeError("读取云盘目录失败: invalid_grant token expired")
+
+    monkeypatch.setattr(gdrive, "_lsjson", auth_failing_lsjson)
+    before_auth_logs = len(hub.recent_logs(200))
+    ok_auth_fail = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "", [{"rel_path": "Vocal/b2/y.wav", "size": 100, "md5": "abc"}], timeout=0.02, interval=0.005
+        )
+    )
+    assert ok_auth_fail is False
+    new_auth_logs = [e["message"] for e in hub.recent_logs(200)[before_auth_logs:]]
+    assert any("Vocal/b2" in m and "部分云盘目录查询失败" in m for m in new_auth_logs)
+    assert not any("Vocal/b2" in m and "个人 OAuth Client ID" in m for m in new_auth_logs)
+
+    # One transient unrelated error followed by clean empty listings must NOT claim timeouts
+    calls_transient = {"n": 0}
+
+    async def transient_then_empty_lsjson(_cfg, _subpath: str, **_kwargs):
+        calls_transient["n"] += 1
+        if calls_transient["n"] == 1:
+            raise RuntimeError("malformed json payload")
+        return []
+
+    monkeypatch.setattr(gdrive, "_lsjson", transient_then_empty_lsjson)
+    before_tr_logs = len(hub.recent_logs(200))
+    ok_tr_fail = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "", [{"rel_path": "De-reverb/b3/z.wav", "size": 100, "md5": "abc"}], timeout=0.06, interval=0.005
+        )
+    )
+    assert ok_tr_fail is False
+    assert calls_transient["n"] >= 2
+    new_tr_logs = [e["message"] for e in hub.recent_logs(200)[before_tr_logs:]]
+    assert any("De-reverb/b3" in m for m in new_tr_logs)
+    assert not any("De-reverb/b3" in m and ("个人 OAuth Client ID" in m or "查询失败" in m) for m in new_tr_logs)
 
 
 def test_verify_remote_and_auto_stop_scales_timeout_by_dir_count(

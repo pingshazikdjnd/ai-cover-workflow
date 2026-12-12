@@ -798,17 +798,29 @@ function handleAuthReturnToPage() {
   }
 }
 
+function getAuthPromptKey(pending) {
+  if (!pending || !pending.url) return "";
+  return pending.prompt_id || `${pending.kind || "drive"}:${pending.url}`;
+}
+
 function renderAuthBanner(pending) {
   const banner = $("authBanner");
   const modal = $("authModal");
   const wasModalVisible = Boolean(modal && !modal.classList.contains("hidden"));
+  const wasFocusInBanner = Boolean(
+    banner
+    && !banner.classList.contains("hidden")
+    && document.activeElement
+    && typeof banner.contains === "function"
+    && banner.contains(document.activeElement)
+  );
   if (!pending || !pending.url) {
     const prevFocus = state.authWatch.previousFocus;
     resetAuthWatch();
     if (banner) banner.classList.add("hidden");
     if (modal) modal.classList.add("hidden");
     setAuthModalBackgroundInert(false);
-    if (wasModalVisible) {
+    if (wasModalVisible || wasFocusInBanner) {
       const target = isFocusableElement(prevFocus) ? prevFocus : $("btnStartSession");
       if (isFocusableElement(target)) target.focus();
     }
@@ -817,7 +829,7 @@ function renderAuthBanner(pending) {
   }
 
   const kind = pending.kind || "drive";
-  const key = pending.prompt_id || `${kind}:${pending.url}`;
+  const key = getAuthPromptKey(pending);
   const isNewPrompt = key !== state.authWatch.key;
   if (isNewPrompt) {
     clearAuthWatchTimers();
@@ -901,14 +913,17 @@ function renderAuthBanner(pending) {
       if (isFocusableElement(expandBtn)) expandBtn.focus();
     }
   } else {
+    const settingsModal = $("settingsModal");
     if (!wasModalVisible) {
       const active = document.activeElement;
       const inModal = Boolean(active && modal && typeof modal.contains === "function" && modal.contains(active));
       const inBanner = Boolean(active && banner && typeof banner.contains === "function" && banner.contains(active));
-      if (active && active !== document.body && !inModal && !inBanner) {
+      const inSettings = Boolean(active && settingsModal && typeof settingsModal.contains === "function" && settingsModal.contains(active));
+      if (active && active !== document.body && !inModal && !inBanner && !inSettings) {
         state.authWatch.previousFocus = active;
       }
     }
+    if (settingsModal) settingsModal.classList.add("hidden");
     if (banner) banner.classList.add("hidden");
     if (modal) modal.classList.remove("hidden");
     setAuthModalBackgroundInert(true);
@@ -1366,10 +1381,7 @@ async function onSelectBatch(name, silent = false, force = false) {
   state.hasUnsavedGrouping = false;
   state.loadingBatchDetail = !!(state.status?.gdrive?.connected && state.activeBatch);
 
-  const outDir = state.config?.folders?.output_dir || "推理后音频";
-  $("genderCardDesc").innerHTML = `当前批次：<code>De-reverb/${escapeHtml(state.activeBatch || "-")}/</code>，点击下方女声 / 男声后点“保存分组”。`;
-  $("applioCardDesc").innerHTML = `当前批次成品输出至：<code>${escapeHtml(outDir)}/${escapeHtml(state.activeBatch || "-")}/</code>`;
-  $("outputsPathHint").textContent = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+  syncDriveFolderHints();
   renderBatches();
   renderDryVocals();
   renderOutputs();
@@ -1663,26 +1675,94 @@ function suggestFolderForHfFile(fileObj, data) {
   return String(data?.suggested_folder_name || "").trim();
 }
 
-function findMatchingHfIndex(pthFile, allFiles, recommendedIndex) {
+function syncDriveFolderHints() {
+  const dereverbDir = (state.config?.folders?.dereverb_dir || "De-reverb").replace(/^\/+|\/+$/g, "") || "De-reverb";
+  const outDir = (state.config?.folders?.output_dir || "推理后音频").replace(/^\/+|\/+$/g, "") || "推理后音频";
+  const backupDir = (state.config?.folders?.applio_backup_dir || "ApplioBackup").replace(/^\/+|\/+$/g, "") || "ApplioBackup";
+  const batchLabel = state.activeBatch || "<批次名>";
+  const dryPath = `${dereverbDir}/${batchLabel}/`;
+  if ($("dryListenPath")) $("dryListenPath").textContent = dryPath;
+  if ($("genderCardDesc")) {
+    $("genderCardDesc").innerHTML = state.activeBatch
+      ? `当前批次：<code>${escapeHtml(dryPath)}</code>，点击下方女声 / 男声后点“保存分组”。`
+      : `自动读取 <code>${escapeHtml(dryPath)}</code> 干音，勾选后点“保存分组”云端秒移。`;
+  }
+  if ($("applioCardDesc")) {
+    $("applioCardDesc").innerHTML = state.activeBatch
+      ? `当前批次成品输出至：<code>${escapeHtml(outDir)}/${escapeHtml(state.activeBatch)}/</code>`
+      : `自动读取 <code>${escapeHtml(backupDir)}</code> 模型；成品统一汇总至 <code>${escapeHtml(outDir)}/&lt;批次名&gt;/</code>。`;
+  }
+  if ($("outputsPathHint") && !state.outputs.length) {
+    $("outputsPathHint").textContent = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+  }
+}
+
+function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth = "") {
   if (!pthFile || pthFile.ext !== ".pth") return null;
   const idxFiles = (allFiles || []).filter((f) => f.ext === ".index");
   if (!idxFiles.length) return null;
   const sameFolder = idxFiles.filter((f) => (f.folder || "") === (pthFile.folder || ""));
   const pool = sameFolder.length ? sameFolder : (pthFile.folder ? [] : idxFiles);
   if (!pool.length) return null;
-  if (recommendedIndex) {
+  if (recommendedIndex && recommendedPth && pthFile.path === recommendedPth) {
     const rec = pool.find((f) => f.path === recommendedIndex);
     if (rec) return rec;
   }
   const pthBase = (pthFile.name || pthFile.path).replace(/\.pth$/i, "").toLowerCase();
-  const stemHit = pool.find((f) => (f.name || f.path).toLowerCase().includes(pthBase));
-  return stemHit || pool[0];
+  const idxStem = (f) => (f.name || f.path).replace(/\.index$/i, "").toLowerCase();
+  const exactHit = pool.find((f) => idxStem(f) === pthBase);
+  if (exactHit) return exactHit;
+  const containsPthHit = pool.find((f) => idxStem(f).includes(pthBase));
+  if (containsPthHit) return containsPthHit;
+  const reverseHits = pool
+    .filter((f) => {
+      const s = idxStem(f);
+      return s.length >= 3 && pthBase.includes(s);
+    })
+    .sort((a, b) => idxStem(b).length - idxStem(a).length);
+  if (reverseHits.length) return reverseHits[0];
+  if (recommendedIndex && !recommendedPth) {
+    const rec = pool.find((f) => f.path === recommendedIndex);
+    if (rec) return rec;
+  }
+  return pool[0];
+}
+
+function getConfiguredHfRepo() {
+  return (state.config?.hf_model_repo || "").trim();
+}
+
+function hfInspectMatchesDefaultRepo() {
+  const defaultRepo = getConfiguredHfRepo();
+  if (!defaultRepo || !state.hfInspect) return false;
+  const inUrl = (state.hfInspect.input_url || "").trim();
+  const canonUrl = (state.hfInspect.canonical_url || "").trim();
+  return inUrl === defaultRepo || canonUrl === defaultRepo;
+}
+
+function resetHfInspectBtnUI() {
+  const btn = $("btnInspectHf");
+  const quickRefreshBtn = $("btnHfQuickRefresh");
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = (btn.dataset && btn.dataset.idleText) || "解析仓库模型";
+  }
+  if (quickRefreshBtn) quickRefreshBtn.disabled = false;
+}
+
+function invalidateHfInspect() {
+  state.hfInspectSeq += 1;
+  state.hfInspectLoading = false;
+  state.hfInspect = null;
+  state.hfSelectedFiles.clear();
+  if ($("hfInspectBox")) $("hfInspectBox").classList.add("hidden");
+  resetHfInspectBtnUI();
 }
 
 function syncHfQuickRepoLabel() {
   const badge = $("hfQuickRepoLabel");
   if (!badge) return;
-  const repoUrl = (state.config?.hf_model_repo || $("hfRepoUrl")?.value || "").trim();
+  const repoUrl = getConfiguredHfRepo();
   badge.textContent = formatHfRepoShort(repoUrl);
   badge.title = repoUrl || "在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址";
 }
@@ -1696,15 +1776,15 @@ function syncHfQuickUI() {
   if (body && chk) body.classList.toggle("hidden", !chk.checked);
   if (!sel || !statusEl) return;
 
-  const repoUrl = ($("hfRepoUrl")?.value || state.config?.hf_model_repo || "").trim();
+  const repoUrl = getConfiguredHfRepo();
   if (state.hfInspectLoading) {
     populateSelect(sel, [{ value: "", label: "正在读取 Hugging Face 仓库模型..." }], "");
     sel.disabled = true;
-    statusEl.textContent = `正在解析仓库 ${formatHfRepoShort(repoUrl)} ...`;
+    statusEl.textContent = `正在解析仓库 ${formatHfRepoShort(repoUrl || $("hfRepoUrl")?.value || "")} ...`;
     return;
   }
 
-  const data = state.hfInspect;
+  const data = hfInspectMatchesDefaultRepo() ? state.hfInspect : null;
   if (!data) {
     sel.disabled = true;
     if (!repoUrl) {
@@ -1774,8 +1854,9 @@ function updateHfImportBtnState() {
     btn.disabled = blocked;
   }
   if (quickBtn) {
-    quickBtn.textContent = count > 0 ? `下载所选模型到云盘 (${count})` : "下载所选模型到云盘";
-    quickBtn.disabled = blocked || state.hfInspectLoading;
+    const quickReady = hfInspectMatchesDefaultRepo();
+    quickBtn.textContent = (quickReady && count > 0) ? `下载所选模型到云盘 (${count})` : "下载所选模型到云盘";
+    quickBtn.disabled = blocked || state.hfInspectLoading || !quickReady;
   }
 }
 
@@ -1890,16 +1971,21 @@ function renderHfFileList() {
   updateHfImportBtnState();
 }
 
-async function inspectHfRepo() {
-  const repoUrl = ($("hfRepoUrl")?.value || state.config?.hf_model_repo || "").trim();
+async function inspectHfRepo(explicitRepoUrl = "") {
+  const override = typeof explicitRepoUrl === "string" ? explicitRepoUrl.trim() : "";
+  const repoUrl = override || ($("hfRepoUrl")?.value || getConfiguredHfRepo()).trim();
   if (!repoUrl) {
     syncHfQuickUI();
     return toast("请先在 ⚙ 设置填写默认 Hugging Face 仓库地址，或展开下方粘贴链接", "err");
   }
-  if ($("hfRepoUrl") && !$("hfRepoUrl").value.trim()) $("hfRepoUrl").value = repoUrl;
+  if ($("hfRepoUrl") && (override || !$("hfRepoUrl").value.trim())) {
+    $("hfRepoUrl").value = repoUrl;
+  }
   const btn = $("btnInspectHf");
   const quickRefreshBtn = $("btnHfQuickRefresh");
-  const prevText = btn ? btn.textContent : "";
+  if (btn && btn.dataset && !btn.dataset.idleText) {
+    btn.dataset.idleText = btn.textContent || "解析仓库模型";
+  }
   const reqSeq = ++state.hfInspectSeq;
   state.hfInspectLoading = true;
   if (btn) {
@@ -1959,19 +2045,18 @@ async function inspectHfRepo() {
   } finally {
     if (reqSeq === state.hfInspectSeq) {
       state.hfInspectLoading = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = prevText;
-      }
-      if (quickRefreshBtn) quickRefreshBtn.disabled = false;
+      resetHfInspectBtnUI();
       syncHfQuickUI();
       updateHfImportBtnState();
     }
   }
 }
 
-async function importHfModels() {
+async function importHfModels(requireDefaultRepo = false) {
   if (state.inFlightAction) return;
+  if (requireDefaultRepo === true && !hfInspectMatchesDefaultRepo()) {
+    return toast("请先点击【刷新仓库】加载默认 Hugging Face 仓库模型", "err");
+  }
   if (!state.hfInspect) return toast("请先点击【解析仓库模型】", "err");
   if (!state.status?.logged_in) return toast("请先点击顶部或设置中的【登录 Colab 账号】", "err");
   const folderName = $("hfTargetFolder").value.trim();
@@ -1979,6 +2064,7 @@ async function importHfModels() {
   const files = Array.from(state.hfSelectedFiles);
   if (!files.length) return toast("请至少选择一个要下载的 .pth / .index / .zip 文件", "err");
 
+  const usedUrl = (state.hfInspect.input_url || state.hfInspect.canonical_url || "").trim();
   state.inFlightAction = true;
   resetProgressCtx("hf_import", 1, 1);
   try {
@@ -1986,7 +2072,7 @@ async function importHfModels() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        repo_url: $("hfRepoUrl").value.trim() || state.hfInspect.canonical_url,
+        repo_url: usedUrl,
         folder_name: folderName,
         files,
         revision: state.hfInspect.revision || "main",
@@ -1995,10 +2081,10 @@ async function importHfModels() {
         auto_stop: false,
       }),
     });
-    const usedUrl = $("hfRepoUrl").value.trim();
     if (state.config) state.config.hf_model_repo = usedUrl;
     state.lastConfigHfRepo = usedUrl;
     if ($("cfgHfRepo")) $("cfgHfRepo").value = usedUrl;
+    if ($("hfRepoUrl")) $("hfRepoUrl").value = usedUrl;
     syncHfQuickRepoLabel();
     toast(`已启动 Colab 从 Hugging Face 拉取 ${files.length} 个文件到 ApplioBackup/${folderName}/`);
   } catch (err) {
@@ -2399,13 +2485,14 @@ function syncConfigToUI(isInitial = false) {
     }
   }
   if (!isInitial && prevCfgRepo !== nextCfgRepo) {
-    state.hfInspect = null;
-    state.hfSelectedFiles.clear();
-    if ($("hfInspectBox")) $("hfInspectBox").classList.add("hidden");
+    invalidateHfInspect();
     if ($("chkHfQuickDownload")?.checked && nextCfgRepo) {
-      inspectHfRepo();
+      inspectHfRepo(nextCfgRepo);
     }
+  } else if (isInitial && $("chkHfQuickDownload")?.checked && nextCfgRepo && !state.hfInspect && !state.hfInspectLoading) {
+    inspectHfRepo(nextCfgRepo);
   }
+  syncDriveFolderHints();
   syncHfQuickUI();
   updateHfImportBtnState();
   $("cfgClientId").value = cfg.rclone_client_id || "";
@@ -2633,14 +2720,15 @@ function bindEvents() {
   const doCancelAuth = async () => {
     clearAuthWatchTimers();
     const cancelGen = state.authWatch.generation;
-    const cancelledPending = state.status?.pending_auth || null;
+    const cancelledKey = getAuthPromptKey(state.status?.pending_auth) || state.authWatch.key;
     await api("/api/auth/cancel", { method: "POST" }).catch(() => {});
     if (state.authWatch.generation !== cancelGen) {
       renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
       updateGuideAndFocus();
       return;
     }
-    if (state.status && state.status.pending_auth === cancelledPending) {
+    const curKey = getAuthPromptKey(state.status?.pending_auth);
+    if (state.status && curKey && curKey === cancelledKey) {
       state.status.pending_auth = null;
     }
     renderAuthBanner(state.status?.pending_auth || null);
@@ -2760,30 +2848,27 @@ function bindEvents() {
   $("btnRunUvr").onclick = runUvr;
   $("btnSaveGrouping").onclick = saveGenderGrouping;
   $("btnLoadApplioModels").onclick = () => loadApplioModels(false, true);
-  $("btnInspectHf").onclick = inspectHfRepo;
+  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "");
   if ($("chkHfQuickDownload")) {
     $("chkHfQuickDownload").addEventListener("change", (e) => {
       const checked = !!e.target.checked;
       syncHfQuickUI();
       if (!checked) return;
-      const defaultRepo = (state.config?.hf_model_repo || "").trim();
-      if ($("hfRepoUrl") && !$("hfRepoUrl").value.trim() && defaultRepo) {
-        $("hfRepoUrl").value = defaultRepo;
-      }
-      const targetUrl = ($("hfRepoUrl")?.value || defaultRepo).trim();
-      if (!targetUrl) {
+      if (!state.config) return;
+      const defaultRepo = getConfiguredHfRepo();
+      if (!defaultRepo) {
         toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
         return;
       }
-      if (!state.hfInspect || (state.hfInspect.input_url || "") !== targetUrl) {
-        inspectHfRepo();
+      if (!hfInspectMatchesDefaultRepo()) {
+        inspectHfRepo(defaultRepo);
       }
     });
   }
   if ($("hfQuickModelSelect")) {
     $("hfQuickModelSelect").addEventListener("change", (e) => {
       const val = e.target.value;
-      if (val === "__custom__" || !state.hfInspect) return;
+      if (val === "__custom__" || !hfInspectMatchesDefaultRepo()) return;
       const allFiles = state.hfInspect.files || [];
       for (const f of allFiles) {
         if (f.ext === ".pth" || f.ext === ".zip" || f.ext === ".index") {
@@ -2794,7 +2879,12 @@ function bindEvents() {
         const picked = allFiles.find((f) => f.path === val);
         state.hfSelectedFiles.add(val);
         if (picked) {
-          const matchedIdx = findMatchingHfIndex(picked, allFiles, state.hfInspect.recommended_index);
+          const matchedIdx = findMatchingHfIndex(
+            picked,
+            allFiles,
+            state.hfInspect.recommended_index,
+            state.hfInspect.recommended_pth || ""
+          );
           if (matchedIdx) state.hfSelectedFiles.add(matchedIdx.path);
           if ($("hfTargetFolder")) {
             $("hfTargetFolder").value = suggestFolderForHfFile(picked, state.hfInspect);
@@ -2804,8 +2894,17 @@ function bindEvents() {
       renderHfFileList();
     });
   }
-  if ($("btnHfQuickRefresh")) $("btnHfQuickRefresh").onclick = inspectHfRepo;
-  if ($("btnHfQuickImport")) $("btnHfQuickImport").onclick = importHfModels;
+  if ($("btnHfQuickRefresh")) {
+    $("btnHfQuickRefresh").onclick = () => {
+      const defaultRepo = getConfiguredHfRepo();
+      if (!defaultRepo) {
+        syncHfQuickUI();
+        return toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
+      }
+      return inspectHfRepo(defaultRepo);
+    };
+  }
+  if ($("btnHfQuickImport")) $("btnHfQuickImport").onclick = () => importHfModels(true);
   if ($("btnHfQuickOpenSettings")) {
     $("btnHfQuickOpenSettings").onclick = () => {
       $("settingsModal").classList.remove("hidden");
@@ -2825,10 +2924,10 @@ function bindEvents() {
     $("hfTargetFolder").addEventListener("input", () => syncHfQuickUI());
   }
   $("hfRepoUrl").addEventListener("input", () => {
-    if (state.hfInspect && $("hfRepoUrl").value.trim() !== (state.hfInspect.input_url || "")) {
-      state.hfInspect = null;
-      state.hfSelectedFiles.clear();
-      $("hfInspectBox").classList.add("hidden");
+    const cur = $("hfRepoUrl").value.trim();
+    const inspectedUrl = (state.hfInspect?.input_url || "").trim();
+    if (state.hfInspectLoading || (state.hfInspect && cur !== inspectedUrl)) {
+      invalidateHfInspect();
       syncHfQuickUI();
       updateHfImportBtnState();
     }
@@ -2878,7 +2977,7 @@ function bindEvents() {
     state.hfSelectedFiles.clear();
     renderHfFileList();
   };
-  $("btnImportHf").onclick = importHfModels;
+  $("btnImportHf").onclick = () => importHfModels(false);
   $("btnUploadModel").onclick = uploadModelFiles;
   $("btnRunApplio").onclick = runApplio;
   $("btnRefreshOutputs").onclick = () => loadOutputs(false);
