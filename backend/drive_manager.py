@@ -2363,7 +2363,7 @@ class DriveManager:
 
         def _ls_timeout(rem_now: float) -> float:
             floor = min(5.0, total_timeout)
-            cap = 45.0 if total_timeout > 90.0 else 30.0
+            cap = 60.0 if total_timeout > 90.0 else 30.0
             return min(cap, max(floor, rem_now))
 
         warned_dups: set[str] = set()

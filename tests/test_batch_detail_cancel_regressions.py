@@ -562,7 +562,7 @@ def test_wait_for_remote_files_runs_dirs_with_bounded_concurrency_and_logs_rate_
     ok = asyncio.run(gdrive.wait_for_remote_files(cfg, "", files, timeout=240.0, interval=0.01))
     assert ok is True
     assert 2 <= max_in_flight <= 3, f"Expected bounded concurrency (2..3), got {max_in_flight}"
-    assert all(t == 45.0 for t in seen_timeouts)
+    assert all(t == 60.0 for t in seen_timeouts)
 
     # Timeout diagnostic lists remaining dirs & shared client_id rate-limit hint
     async def failing_lsjson(_cfg, _subpath: str, **_kwargs):
@@ -622,5 +622,5 @@ def test_verify_remote_and_auto_stop_scales_timeout_by_dir_count(
         )
 
     asyncio.run(_run())
-    assert recorded_timeouts == [240.0, 90.0]
+    assert recorded_timeouts == [240.0, 180.0]
     assert stopped == [True, True]

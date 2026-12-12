@@ -1928,7 +1928,7 @@ async def _verify_remote_and_auto_stop(
                     if rel
                 }
             )
-        verify_timeout = min(240.0, max(90.0, 90.0 + 30.0 * max(0, dir_count - 1)))
+        verify_timeout = min(240.0, 180.0 + 15.0 * max(0, dir_count - 1))
         verified = await gdrive.wait_for_remote_files(
             cfg, remote_dir, written_files, timeout=verify_timeout, job_id=job_id
         )
