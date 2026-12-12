@@ -2363,9 +2363,11 @@ class DriveManager:
 
         def _ls_timeout(rem_now: float) -> float:
             floor = min(5.0, total_timeout)
-            return min(30.0, max(floor, rem_now))
+            cap = 45.0 if total_timeout > 90.0 else 30.0
+            return min(cap, max(floor, rem_now))
 
         warned_dups: set[str] = set()
+        saw_poll_err = False
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
@@ -2404,6 +2406,7 @@ class DriveManager:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    saw_poll_err = True
                     if attempt == 1:
                         self.hub.log(
                             f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
@@ -2415,57 +2418,92 @@ class DriveManager:
                 for rel in pending_map:
                     parent = posixpath.dirname(rel).strip("/")
                     dir_to_rels.setdefault(parent, []).append(rel)
-                for dir_idx, (sub_dir, rels) in enumerate(dir_to_rels.items()):
-                    if self.hub.is_cancelled(job_id):
-                        raise asyncio.CancelledError()
-                    rem_now = max(0.0, deadline - time.monotonic())
-                    if dir_idx > 0 and total_timeout >= 1.0 and rem_now <= 0:
-                        break
-                    try:
-                        items = await self._lsjson(
-                            cfg,
-                            sub_dir,
-                            recursive=False,
-                            files_only=True,
-                            extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
-                            timeout=_ls_timeout(rem_now),
-                        )
-                        seen_dir: dict[str, list[tuple[int, str]]] = {}
-                        for it in items:
-                            if it.get("IsDir"):
-                                continue
-                            item_rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
-                            if not item_rel:
-                                continue
-                            full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
-                            bucket = seen_dir.setdefault(full_rel, [])
-                            bucket.append((int(it.get("Size", -1)), _extract_md5(it)))
-                            if len(bucket) == 2 and full_rel not in warned_dups:
-                                warned_dups.add(full_rel)
+                sem = asyncio.Semaphore(3)
+
+                async def _check_sub_dir(dir_idx: int, sub_dir: str, rels: list[str]) -> None:
+                    nonlocal logged_round_warn, saw_poll_err
+                    async with sem:
+                        if self.hub.is_cancelled(job_id):
+                            raise asyncio.CancelledError()
+                        rem_now = max(0.0, deadline - time.monotonic())
+                        if (attempt > 1 or dir_idx > 0) and total_timeout >= 1.0 and rem_now <= 0:
+                            return
+                        try:
+                            items = await self._lsjson(
+                                cfg,
+                                sub_dir,
+                                recursive=False,
+                                files_only=True,
+                                extra_flags=["--no-modtime", "--hash", "--hash-type", "md5"],
+                                timeout=_ls_timeout(rem_now),
+                            )
+                            seen_dir: dict[str, list[tuple[int, str]]] = {}
+                            for it in items:
+                                if it.get("IsDir"):
+                                    continue
+                                item_rel = (it.get("Path") or it.get("Name") or "").replace("\\", "/").strip("/")
+                                if not item_rel:
+                                    continue
+                                full_rel = f"{sub_dir}/{item_rel}" if sub_dir else item_rel
+                                bucket = seen_dir.setdefault(full_rel, [])
+                                bucket.append((int(it.get("Size", -1)), _extract_md5(it)))
+                                if len(bucket) == 2 and full_rel not in warned_dups:
+                                    warned_dups.add(full_rel)
+                                    self.hub.log(
+                                        f"⚠️ Google Drive 同目录存在同名重复文件 `{full_rel}`，落盘核验将匹配其中符合大小与 MD5 的条目。",
+                                        level="warn",
+                                        job_id=job_id,
+                                    )
+                            for exp_rel in rels:
+                                if _is_entry_matched(exp_rel, seen_dir.get(exp_rel)):
+                                    pending_map.pop(exp_rel, None)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            saw_poll_err = True
+                            if attempt == 1 and not logged_round_warn:
+                                logged_round_warn = True
                                 self.hub.log(
-                                    f"⚠️ Google Drive 同目录存在同名重复文件 `{full_rel}`，落盘核验将匹配其中符合大小与 MD5 的条目。",
+                                    f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
                                     level="warn",
                                     job_id=job_id,
                                 )
-                        for exp_rel in rels:
-                            if _is_entry_matched(exp_rel, seen_dir.get(exp_rel)):
-                                pending_map.pop(exp_rel, None)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        if attempt == 1 and not logged_round_warn:
-                            logged_round_warn = True
-                            self.hub.log(
-                                f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
-                                level="warn",
-                                job_id=job_id,
-                            )
+
+                dir_tasks = [
+                    asyncio.create_task(_check_sub_dir(idx, sdir, srels))
+                    for idx, (sdir, srels) in enumerate(dir_to_rels.items())
+                ]
+                try:
+                    await asyncio.gather(*dir_tasks)
+                except asyncio.CancelledError:
+                    for dt in dir_tasks:
+                        if not dt.done():
+                            dt.cancel()
+                    await asyncio.gather(*dir_tasks, return_exceptions=True)
+                    raise
 
             if not pending_map:
                 return True
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                rem_dirs = sorted(
+                    {
+                        (posixpath.dirname(rel).strip("/") or clean_remote_dir or "/")
+                        for rel in pending_map
+                    }
+                )
+                dirs_preview = "、".join(rem_dirs[:4]) + (" 等" if len(rem_dirs) > 4 else "")
+                hint = (
+                    "（核验期间 rclone 查询频繁超时，公共共享 client_id 限流可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
+                    if (saw_poll_err and not (cfg.rclone_client_id or "").strip())
+                    else ""
+                )
+                self.hub.log(
+                    f"仍有 {len(pending_map)} 个新文件未在 {int(round(total_timeout))}s 内确认落盘（目录：{dirs_preview}）{hint}",
+                    level="warn",
+                    job_id=job_id,
+                )
                 return False
             if attempt == 1:
                 self.hub.log(

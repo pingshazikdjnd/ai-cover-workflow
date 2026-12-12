@@ -1917,7 +1917,21 @@ async def _verify_remote_and_auto_stop(
                 job_id=job_id,
             )
             return
-        verified = await gdrive.wait_for_remote_files(cfg, remote_dir, written_files, job_id=job_id)
+        if remote_dir.strip("/"):
+            dir_count = 1
+        else:
+            dir_count = len(
+                {
+                    (rel.rsplit("/", 1)[0] if "/" in rel else "")
+                    for item in written_files
+                    for rel in [str(item.get("rel_path") or "").replace("\\", "/").strip("/")]
+                    if rel
+                }
+            )
+        verify_timeout = min(240.0, max(90.0, 90.0 + 30.0 * max(0, dir_count - 1)))
+        verified = await gdrive.wait_for_remote_files(
+            cfg, remote_dir, written_files, timeout=verify_timeout, job_id=job_id
+        )
         if not verified:
             if not hub.is_cancelled(job_id):
                 hub.log(

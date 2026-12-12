@@ -533,3 +533,94 @@ def test_cancellable_drive_read_starts_cleanup_deadline_on_cancel(isolated_env: 
 
     elapsed = asyncio.run(_run())
     assert elapsed < 0.7, f"Expected cleanup_timeout (0.15s) to bound wait, but took {elapsed:.2f}s"
+
+
+def test_wait_for_remote_files_runs_dirs_with_bounded_concurrency_and_logs_rate_limit_hint(
+    isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+    cfg = isolated_env["cfg"]
+
+    in_flight = 0
+    max_in_flight = 0
+    seen_timeouts: list[float] = []
+
+    async def fake_lsjson(_cfg, subpath: str, **kwargs):
+        nonlocal in_flight, max_in_flight
+        seen_timeouts.append(float(kwargs["timeout"]))
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+            return [{"Path": "f.wav", "Name": "f.wav", "Size": 100, "Hashes": {"md5": "abc"}}]
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(gdrive, "_lsjson", fake_lsjson)
+    files = [{"rel_path": f"dir{i}/f.wav", "size": 100, "md5": "abc"} for i in range(6)]
+    ok = asyncio.run(gdrive.wait_for_remote_files(cfg, "", files, timeout=240.0, interval=0.01))
+    assert ok is True
+    assert 2 <= max_in_flight <= 3, f"Expected bounded concurrency (2..3), got {max_in_flight}"
+    assert all(t == 45.0 for t in seen_timeouts)
+
+    # Timeout diagnostic lists remaining dirs & shared client_id rate-limit hint
+    async def failing_lsjson(_cfg, _subpath: str, **_kwargs):
+        raise RuntimeError("rclone 命令超时: lsjson")
+
+    monkeypatch.setattr(gdrive, "_lsjson", failing_lsjson)
+    ok_fail = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "", [{"rel_path": "De-harmony/b1/x.wav", "size": 100, "md5": "abc"}], timeout=0.02, interval=0.005
+        )
+    )
+    assert ok_fail is False
+    logs = [e["message"] for e in hub.recent_logs(100)]
+    assert any("De-harmony/b1" in m and "个人 OAuth Client ID" in m for m in logs)
+
+
+def test_verify_remote_and_auto_stop_scales_timeout_by_dir_count(
+    isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    colab: ColabManager = isolated_env["colab"]
+    cfg = isolated_env["cfg"]
+
+    monkeypatch.setattr(gdrive, "is_installed", lambda: True)
+    monkeypatch.setattr(gdrive, "_has_remote", lambda _r: True)
+
+    recorded_timeouts: list[float] = []
+    stopped: list[bool] = []
+
+    async def fake_wait(_cfg, _remote_dir, _files, *, timeout=90.0, **_kwargs):
+        recorded_timeouts.append(float(timeout))
+        return True
+
+    async def fake_stop(_cfg):
+        stopped.append(True)
+        return "stopped"
+
+    monkeypatch.setattr(gdrive, "wait_for_remote_files", fake_wait)
+    monkeypatch.setattr(colab, "stop_session", fake_stop)
+
+    six_dir_files = [
+        {"rel_path": "Vocal/b1/a.wav", "size": 10, "md5": "1"},
+        {"rel_path": "Vocal/a_inst.wav", "size": 10, "md5": "2"},
+        {"rel_path": "De-harmony/b1/a.wav", "size": 10, "md5": "3"},
+        {"rel_path": "De-harmony/a_back.wav", "size": 10, "md5": "4"},
+        {"rel_path": "De-reverb/b1/a.wav", "size": 10, "md5": "5"},
+        {"rel_path": "De-reverb/a_rev.wav", "size": 10, "md5": "6"},
+    ]
+    one_dir_files = [{"rel_path": "song_output.wav", "size": 10, "md5": "7"}]
+
+    async def _run() -> None:
+        await srv_mod._verify_remote_and_auto_stop(
+            cfg, "", six_dir_files, auto_stop=True, stop_log_msg="stop6", job_id="j1"
+        )
+        await srv_mod._verify_remote_and_auto_stop(
+            cfg, "推理后音频/b1", one_dir_files, auto_stop=True, stop_log_msg="stop1", job_id="j2"
+        )
+
+    asyncio.run(_run())
+    assert recorded_timeouts == [240.0, 90.0]
+    assert stopped == [True, True]
