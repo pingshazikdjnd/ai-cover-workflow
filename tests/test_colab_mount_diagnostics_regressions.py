@@ -1183,6 +1183,64 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(getEl("hfQuickModelSelect").value, "alt.pth");
   assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
 
+  // 10. [P2-1] Subpath / single-file links under default repo must NOT falsely match default repo, and hf-mirror short name works
+  assert.strictEqual(ctx.formatHfRepoShort("https://hf-mirror.com/demo/models/tree/main"), "demo/models");
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://huggingface.co/demo/models/tree/main" };
+  ctx.__state.hfInspect = {
+    ...inspectResp,
+    input_url: "https://huggingface.co/demo/models/tree/main/singerB",
+    canonical_url: "https://huggingface.co/demo/models/tree/main",
+  };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), false);
+  ctx.__state.hfInspect = {
+    ...inspectResp,
+    input_url: "https://huggingface.co/demo/models/blob/main/singerB/voiceB.pth",
+    canonical_url: "https://huggingface.co/demo/models/tree/main",
+  };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), false);
+  ctx.__state.hfInspect = {
+    ...inspectResp,
+    input_url: "https://huggingface.co/models/demo/models?tab=readme#top",
+    canonical_url: "https://huggingface.co/demo/models/tree/main",
+  };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), true);
+
+  // 11. [P2-2] Editing #hfRepoUrl while advanced panel inspects default repo URL must cancel in-flight request
+  getEl("hfRepoUrl").value = "https://huggingface.co/demo/models/tree/main";
+  let resolveAdvDefault;
+  pendingInspectResolver = () => new Promise((res) => { resolveAdvDefault = res; });
+  const advDefaultReq = getEl("btnInspectHf").onclick();
+  assert.strictEqual(ctx.__state.hfInspectLoading, true);
+  assert.strictEqual(ctx.__state.hfInspectSource, "advanced");
+  getEl("hfRepoUrl").value = "https://huggingface.co/other/edited/tree/main";
+  getEl("hfRepoUrl").dispatch("input");
+  assert.strictEqual(ctx.__state.hfInspectLoading, false);
+  resolveAdvDefault({ ok: true, status: 200, json: async () => inspectResp });
+  await advDefaultReq;
+
+  // 12. [P2-4] refreshBatches(true) clearing missing last_batch also resets dryListenPath and outputsPathHint
+  ctx.__state.activeBatch = "batch_missing";
+  ctx.__state.outputs = [{ filename: "stale.wav" }];
+  ctx.syncDriveFolderHints();
+  assert.strictEqual(getEl("dryListenPath").textContent, "Dry Vocals/batch_missing/");
+  assert.strictEqual(getEl("outputsPathHint").textContent, "MyDrive/CustomOut/batch_missing（共 1 首）");
+  await ctx.refreshBatches(true);
+  assert.strictEqual(ctx.__state.activeBatch, "");
+  assert.strictEqual(getEl("dryListenPath").textContent, "Dry Vocals/<批次名>/");
+  assert.strictEqual(getEl("outputsPathHint").textContent, "MyDrive/CustomOut/-");
+
+  // 13. [P2-5] findMatchingHfIndex strips training epoch suffix (_200e_1000s) before stem matching
+  const matchedEpoch = ctx.findMatchingHfIndex(
+    { path: "voiceB_200e_1000s.pth", name: "voiceB_200e_1000s.pth", folder: "", ext: ".pth" },
+    [
+      { path: "added_IVF1024_Flat_nprobe_1_voiceA_v2.index", name: "added_IVF1024_Flat_nprobe_1_voiceA_v2.index", folder: "", ext: ".index" },
+      { path: "added_IVF1024_Flat_nprobe_1_voiceB_v2.index", name: "added_IVF1024_Flat_nprobe_1_voiceB_v2.index", folder: "", ext: ".index" },
+    ],
+    "",
+    ""
+  );
+  assert.strictEqual(matchedEpoch.path, "added_IVF1024_Flat_nprobe_1_voiceB_v2.index");
+
   console.log("JS_HF_QUICK_FLOW_OK");
 })().catch((err) => {
   console.error(err);

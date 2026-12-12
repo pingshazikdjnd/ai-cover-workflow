@@ -1215,6 +1215,7 @@ function renderStatus(status, activeJob, recentJobs = null) {
     state.autoLoadedOnce = true;
     triggeredAutoLoad = true;
     if (state.config) state.config.last_batch = "";
+    syncDriveFolderHints();
   }
 
   const driveReady = driveOk && !running && !status?.pending_auth;
@@ -1460,6 +1461,7 @@ async function refreshBatches(silent = false) {
       state.genderAssignments = {};
       state.outputs = [];
       state.hasUnsavedGrouping = false;
+      syncDriveFolderHints();
       renderDryVocals();
       renderOutputs();
     }
@@ -1658,7 +1660,7 @@ function getVisibleHfFiles() {
 function formatHfRepoShort(rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "未配置默认仓库";
-  const m = clean.match(/huggingface\.co\/(?:models\/)?([^/?#]+\/[^/?#]+)/i);
+  const m = clean.match(/(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?([^/?#]+\/[^/?#]+)/i);
   if (m) return m[1];
   return clean.length > 42 ? `${clean.slice(0, 39)}...` : clean;
 }
@@ -1714,27 +1716,35 @@ function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth
     if (rec) return rec;
   }
   const pthBase = (pthFile.name || pthFile.path).replace(/\.pth$/i, "").toLowerCase();
+  const pthClean = pthBase
+    .replace(/(?:^|[_-])\d+e(?:_\d+s)?(?=[_.-]|$)/gi, "")
+    .replace(/^[_-\s]+|[_-\s]+$/g, "");
   const idxStem = (f) => (f.name || f.path).replace(/\.index$/i, "").toLowerCase();
-  const exactHit = pool.find((f) => idxStem(f) === pthBase);
-  if (exactHit) return exactHit;
-  const escapedPth = pthBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const boundaryRe = new RegExp(`(?:^|[^a-z0-9])${escapedPth}(?:[^a-z0-9]|$)`, "i");
-  const containsHits = pool
-    .filter((f) => idxStem(f).includes(pthBase))
-    .sort((a, b) => {
-      const aBound = boundaryRe.test(idxStem(a)) ? 0 : 1;
-      const bBound = boundaryRe.test(idxStem(b)) ? 0 : 1;
-      if (aBound !== bBound) return aBound - bBound;
-      return idxStem(a).length - idxStem(b).length;
-    });
-  if (containsHits.length) return containsHits[0];
-  const reverseHits = pool
-    .filter((f) => {
-      const s = idxStem(f);
-      return s.length >= 3 && pthBase.includes(s);
-    })
-    .sort((a, b) => idxStem(b).length - idxStem(a).length);
-  if (reverseHits.length) return reverseHits[0];
+  const matchByStem = (stem) => {
+    if (!stem) return null;
+    const exactHit = pool.find((f) => idxStem(f) === stem);
+    if (exactHit) return exactHit;
+    const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const boundaryRe = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, "i");
+    const containsHits = pool
+      .filter((f) => idxStem(f).includes(stem))
+      .sort((a, b) => {
+        const aBound = boundaryRe.test(idxStem(a)) ? 0 : 1;
+        const bBound = boundaryRe.test(idxStem(b)) ? 0 : 1;
+        if (aBound !== bBound) return aBound - bBound;
+        return idxStem(a).length - idxStem(b).length;
+      });
+    if (containsHits.length) return containsHits[0];
+    const reverseHits = pool
+      .filter((f) => {
+        const s = idxStem(f);
+        return s.length >= 3 && stem.includes(s);
+      })
+      .sort((a, b) => idxStem(b).length - idxStem(a).length);
+    return reverseHits[0] || null;
+  };
+  const stemHit = matchByStem(pthBase) || (pthClean && pthClean !== pthBase ? matchByStem(pthClean) : null);
+  if (stemHit) return stemHit;
   if (recommendedIndex && !recommendedPth) {
     const rec = pool.find((f) => f.path === recommendedIndex);
     if (rec) return rec;
@@ -1747,9 +1757,9 @@ function getConfiguredHfRepo() {
 }
 
 function normalizeHfRepoIdentity(rawUrl) {
-  let s = String(rawUrl || "").trim().replace(/\/+$/, "");
+  let s = String(rawUrl || "").trim().split("?", 1)[0].split("#", 1)[0].replace(/\/+$/, "");
   if (!s) return "";
-  s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\//i, "");
+  s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?/i, "");
   s = s.replace(/^\/+|\/+$/g, "");
   s = s.replace(/\/tree\/(?:main|master)$/i, "");
   return s.toLowerCase();
@@ -1760,17 +1770,21 @@ function hfInspectMatchesDefaultRepo() {
   if (!defaultRepo || !state.hfInspect) return false;
   const inUrl = (state.hfInspect.input_url || "").trim();
   const canonUrl = (state.hfInspect.canonical_url || "").trim();
-  if (inUrl === defaultRepo || canonUrl === defaultRepo) return true;
+  if (inUrl && inUrl === defaultRepo) return true;
   const normDefault = normalizeHfRepoIdentity(defaultRepo);
   if (!normDefault) return false;
   const normIn = normalizeHfRepoIdentity(inUrl);
   const normCanon = normalizeHfRepoIdentity(canonUrl);
   const normRepoId = normalizeHfRepoIdentity(state.hfInspect.repo_id || "");
-  const hasExplicitRefOrSubpath = normCanon.includes("/tree/") || normIn.includes("/tree/");
+  const inHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normIn);
+  const canonHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normCanon);
+  if (normIn && normDefault === normIn) {
+    return !canonHasExplicitRefOrSubpath || normDefault === normCanon;
+  }
+  if (inHasExplicitRefOrSubpath || canonHasExplicitRefOrSubpath) return false;
   return (
-    (normIn && normDefault === normIn)
-    || (normCanon && normDefault === normCanon)
-    || (!hasExplicitRefOrSubpath && !!normRepoId && normDefault === normRepoId)
+    (!!normCanon && normDefault === normCanon)
+    || (!!normRepoId && normDefault === normRepoId)
   );
 }
 
@@ -2975,7 +2989,8 @@ function bindEvents() {
     const quickInFlight = state.hfInspectLoading && (
       state.hfInspectSource === "quick"
       || (
-        state.hfInspectTargetUrl
+        state.hfInspectSource !== "advanced"
+        && state.hfInspectTargetUrl
         && normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getConfiguredHfRepo())
         && cur !== state.hfInspectTargetUrl
       )

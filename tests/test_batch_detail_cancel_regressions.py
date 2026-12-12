@@ -773,3 +773,51 @@ def test_wait_for_remote_files_error_classification_and_round_counting(
     logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
     assert any("仍有 3 个新文件未在" in m for m in logs)
     assert not any("频繁超时/限流" in m or "个人 OAuth Client ID" in m for m in logs)
+
+    # 5. [P2-3] Single-dir: earlier timeout + subsequent storageQuotaExceeded must still log warn & prioritize non-RL hint
+    calls_to_quota = {"n": 0}
+
+    async def timeout_then_quota_lsjson(_cfg, _subpath: str, **_kwargs):
+        calls_to_quota["n"] += 1
+        if calls_to_quota["n"] <= 2:
+            raise TimeoutError("rclone 命令超时")
+        raise RuntimeError("lsjson failed: 403 storageQuotaExceeded")
+
+    monkeypatch.setattr(gdrive, "_lsjson", timeout_then_quota_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "De-reverb/b_to_quota", [{"rel_path": "q.wav", "size": 100, "md5": "abc"}], timeout=0.05, interval=0.005
+        )
+    )
+    assert ok is False
+    assert calls_to_quota["n"] >= 3
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("轮询云盘落盘状态遇到临时波动" in m and "storageQuotaExceeded" in m for m in logs)
+    assert any("部分云盘目录查询失败" in m and "storageQuotaExceeded" in m for m in logs)
+
+    # 6. [P2-3] Multi-dir: concurrent TimeoutError + insufficientFilePermissions must log non-RL warn & append failure summary
+    async def multi_dir_mixed_lsjson(_cfg, subpath: str, **_kwargs):
+        if subpath == "d1":
+            raise TimeoutError("rclone 命令超时")
+        await asyncio.sleep(0.002)
+        raise RuntimeError("lsjson failed: 403 insufficientFilePermissions")
+
+    monkeypatch.setattr(gdrive, "_lsjson", multi_dir_mixed_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg,
+            "",
+            [
+                {"rel_path": "d1/a.wav", "size": 100, "md5": "1"},
+                {"rel_path": "d2/b.wav", "size": 100, "md5": "2"},
+            ],
+            timeout=0.03,
+            interval=0.005,
+        )
+    )
+    assert ok is False
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("轮询云盘落盘状态遇到临时波动" in m and "insufficientFilePermissions" in m for m in logs)
+    assert any("另有目录查询失败" in m and "insufficientFilePermissions" in m for m in logs)

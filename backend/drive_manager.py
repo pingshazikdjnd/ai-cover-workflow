@@ -2361,6 +2361,7 @@ class DriveManager:
         warned_dups: set[str] = set()
         timeout_or_rl_rounds = 0
         logged_any_poll_warn = False
+        logged_other_poll_warn = False
         last_other_err_msg = ""
         while True:
             if self.hub.is_cancelled(job_id):
@@ -2404,10 +2405,14 @@ class DriveManager:
                 except Exception as exc:
                     if _is_timeout_or_rate_limit_error(exc):
                         round_timeout_or_rl = True
+                        should_log_warn = (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn
                     else:
                         round_other_err = True
                         last_other_err_msg = str(exc or "").strip()
-                    if attempt == 1 or not logged_any_poll_warn:
+                        should_log_warn = not logged_other_poll_warn
+                        logged_other_poll_warn = True
+                    if should_log_warn:
+                        logged_round_warn = True
                         logged_any_poll_warn = True
                         self.hub.log(
                             f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
@@ -2422,7 +2427,7 @@ class DriveManager:
                 sem = asyncio.Semaphore(3)
 
                 async def _check_sub_dir(dir_idx: int, sub_dir: str, rels: list[str]) -> None:
-                    nonlocal logged_round_warn, logged_any_poll_warn, round_timeout_or_rl, round_other_err, last_other_err_msg
+                    nonlocal logged_round_warn, logged_any_poll_warn, logged_other_poll_warn, round_timeout_or_rl, round_other_err, last_other_err_msg
                     async with sem:
                         if self.hub.is_cancelled(job_id):
                             raise asyncio.CancelledError()
@@ -2463,10 +2468,13 @@ class DriveManager:
                         except Exception as exc:
                             if _is_timeout_or_rate_limit_error(exc):
                                 round_timeout_or_rl = True
+                                should_log_warn = (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn
                             else:
                                 round_other_err = True
                                 last_other_err_msg = str(exc or "").strip()
-                            if (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn:
+                                should_log_warn = not logged_other_poll_warn
+                                logged_other_poll_warn = True
+                            if should_log_warn:
                                 logged_round_warn = True
                                 logged_any_poll_warn = True
                                 self.hub.log(
@@ -2506,14 +2514,16 @@ class DriveManager:
                 is_rl_or_timeout_cause = round_timeout_or_rl or (
                     timeout_or_rl_rounds >= 2 and timeout_or_rl_rounds * 2 >= attempt
                 )
-                if is_rl_or_timeout_cause:
-                    if not (cfg.rclone_client_id or "").strip():
-                        hint = "（核验期间 rclone 查询频繁超时/限流，公共共享 client_id 可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
-                    else:
-                        hint = "（核验期间 rclone 查询频繁超时/限流，请检查网络/代理状态或稍后重试）"
-                elif round_other_err:
+                if round_other_err and not round_timeout_or_rl:
                     err_brief = f"：{last_other_err_msg[:120]}" if last_other_err_msg else ""
                     hint = f"（核验期间部分云盘目录查询失败{err_brief}，请查看上方日志）"
+                elif is_rl_or_timeout_cause:
+                    if not (cfg.rclone_client_id or "").strip():
+                        base_hint = "核验期间 rclone 查询频繁超时/限流，公共共享 client_id 可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID"
+                    else:
+                        base_hint = "核验期间 rclone 查询频繁超时/限流，请检查网络/代理状态或稍后重试"
+                    other_suffix = f"；另有目录查询失败：{last_other_err_msg[:120]}" if last_other_err_msg else ""
+                    hint = f"（{base_hint}{other_suffix}）"
                 else:
                     hint = ""
                 self.hub.log(
