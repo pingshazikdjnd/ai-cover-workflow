@@ -739,3 +739,202 @@ vm.runInContext(testableSrc, ctx);
         )
         assert run.returncode == 0, f"Node auth flow test failed:\n{run.stdout}\n{run.stderr}"
         assert "JS_AUTH_FLOW_OK" in run.stdout
+
+
+def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow() -> None:
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    js_path = ROOT / "frontend" / "app.js"
+    js = js_path.read_text(encoding="utf-8")
+
+    for token in (
+        'id="hfQuickCard"',
+        'id="chkHfQuickDownload"',
+        'id="hfQuickModelSelect"',
+        'id="btnHfQuickImport"',
+        'id="btnHfQuickRefresh"',
+        'id="hfQuickRepoLabel"',
+    ):
+        assert token in html
+    assert ".hf-quick-card" in css
+    assert "syncHfQuickUI" in js
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return
+
+    proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const fetches = [];
+
+function makeEl(id = "") {
+  const classes = new Set();
+  const listeners = {};
+  const el = {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    href: "",
+    title: "",
+    disabled: false,
+    checked: false,
+    open: false,
+    children: [],
+    dataset: {},
+    style: { setProperty() {} },
+    classList: {
+      add(...cs) { cs.forEach((c) => classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    appendChild(child) {
+      el.children.push(child);
+      if (child && child.selected) el.value = child.value;
+    },
+    remove() {},
+    focus() {},
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev) {
+      for (const fn of listeners[ev] || []) fn({ target: el, preventDefault() {} });
+    },
+    getBoundingClientRect() { return { height: 58 }; },
+  };
+  return el;
+}
+const els = new Map();
+const getEl = (id) => {
+  if (!els.has(id)) els.set(id, makeEl(id));
+  return els.get(id);
+};
+
+const inspectResp = {
+  repo_id: "demo/models",
+  revision: "main",
+  input_url: "https://huggingface.co/demo/models/tree/main",
+  canonical_url: "https://huggingface.co/demo/models/tree/main",
+  suggested_folder_name: "models",
+  folders: ["singerA", "singerB"],
+  recommended_pth: "singerA/voiceA.pth",
+  recommended_index: "singerA/voiceA.index",
+  recommended_files: ["singerA/voiceA.pth", "singerA/voiceA.index"],
+  files: [
+    { path: "singerA/voiceA.pth", name: "voiceA.pth", folder: "singerA", ext: ".pth", size_mb: 52.1, is_training_weight: false },
+    { path: "singerA/voiceA.index", name: "voiceA.index", folder: "singerA", ext: ".index", size_mb: 12.0, is_training_weight: false },
+    { path: "singerB/voiceB.pth", name: "voiceB.pth", folder: "singerB", ext: ".pth", size_mb: 48.5, is_training_weight: false },
+    { path: "singerB/voiceB.index", name: "voiceB.index", folder: "singerB", ext: ".index", size_mb: 11.4, is_training_weight: false },
+  ],
+};
+
+const ctx = {
+  console,
+  setTimeout: () => 1,
+  clearTimeout() {},
+  setInterval: () => 1,
+  clearInterval() {},
+  Date,
+  Math,
+  JSON,
+  Promise,
+  Headers,
+  AbortController,
+  encodeURIComponent,
+  crypto: { randomUUID: () => "hf-tab-1" },
+  window: { addEventListener() {}, location: { reload() {} } },
+  document: {
+    hidden: false,
+    activeElement: null,
+    body: makeEl("body"),
+    hasFocus: () => true,
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => makeEl(),
+    addEventListener() {},
+    documentElement: { setAttribute() {}, getAttribute() { return "light"; }, style: { setProperty() {} } },
+  },
+  localStorage: { getItem: () => null, setItem() {} },
+  EventSource: function () { return { onmessage: null, onerror: null }; },
+  fetch: async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    fetches.push({ url, body });
+    if (url === "/api/hf/inspect") {
+      return { ok: true, status: 200, json: async () => inspectResp };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  },
+};
+vm.createContext(ctx);
+const testableSrc = src.replace(/init\(\);\s*$/, "\nthis.__state = state;");
+vm.runInContext(testableSrc, ctx);
+
+(async () => {
+  ctx.__state.status = { logged_in: true, pending_auth: null };
+  ctx.__state.config = {
+    hf_model_repo: "https://huggingface.co/demo/models/tree/main",
+    uvr: { stage1_vocal_model: "", stage2_karaoke_model: "", stage3_dereverb_model: "", output_format: "WAV" },
+    folders: { music_dir: "music", vocal_sep_dir: "v", deharmony_dir: "h", dereverb_dir: "r", output_dir: "o", applio_backup_dir: "ApplioBackup" },
+  };
+  getEl("hfQuickBody").classList.add("hidden");
+  getEl("chkHfExtractZip").checked = true;
+  ctx.bindEvents();
+  ctx.syncConfigToUI(true);
+
+  // Badge shows default HF repo from config
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
+  assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), true);
+
+  // 1. Checking checkbox expands body and auto-inspects default repo
+  getEl("chkHfQuickDownload").checked = true;
+  getEl("chkHfQuickDownload").dispatch("change");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), false);
+  assert.strictEqual(fetches.length, 1);
+  assert.strictEqual(fetches[0].url, "/api/hf/inspect");
+  assert.strictEqual(getEl("hfQuickModelSelect").value, "singerA/voiceA.pth");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
+
+  // 2. Selecting singerB/voiceB.pth auto-pairs singerB/voiceB.index and updates folder
+  getEl("hfQuickModelSelect").value = "singerB/voiceB.pth";
+  getEl("hfQuickModelSelect").dispatch("change");
+  assert.strictEqual(getEl("hfTargetFolder").value, "singerB");
+  assert.deepStrictEqual(
+    Array.from(ctx.__state.hfSelectedFiles).sort(),
+    ["singerB/voiceB.index", "singerB/voiceB.pth"]
+  );
+
+  // 3. Clicking download button triggers /api/applio/import-hf with paired files
+  await getEl("btnHfQuickImport").onclick();
+  assert.strictEqual(fetches.length, 2);
+  assert.strictEqual(fetches[1].url, "/api/applio/import-hf");
+  assert.strictEqual(fetches[1].body.folder_name, "singerB");
+  assert.deepStrictEqual(fetches[1].body.files.slice().sort(), ["singerB/voiceB.index", "singerB/voiceB.pth"]);
+
+  // 4. Unchecking hides quick body cleanly
+  getEl("chkHfQuickDownload").checked = false;
+  getEl("chkHfQuickDownload").dispatch("change");
+  assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), true);
+
+  console.log("JS_HF_QUICK_FLOW_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    run = subprocess.run([node_bin, "-e", harness, str(js_path)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"Node HF quick flow test failed:\n{run.stdout}\n{run.stderr}"
+    assert "JS_HF_QUICK_FLOW_OK" in run.stdout

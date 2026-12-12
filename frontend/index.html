@@ -265,11 +265,48 @@
 
               <div class="empty-notice hidden" id="applioEmptyNotice">
                 <strong>云盘 <code>ApplioBackup/</code> 暂无 AI 翻唱模型</strong>
-                <span>项目不内置音色模型；首次使用请先在下方通过 Hugging Face 直拉到云盘，或上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+                <span>项目不内置音色模型；首次使用请先勾选下方“从默认 Hugging Face 模型仓库下载模型”直拉到云盘，或展开上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+              </div>
+
+              <!-- Visible Quick HF Repo Selector -->
+              <div class="hf-quick-card" id="hfQuickCard">
+                <div class="hf-quick-head">
+                  <label class="check-title hf-quick-toggle">
+                    <input type="checkbox" id="chkHfQuickDownload" />
+                    <span>从默认 Hugging Face 模型仓库下载模型</span>
+                  </label>
+                  <div class="header-btns">
+                    <span class="hf-quick-repo-badge" id="hfQuickRepoLabel">未配置默认仓库</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickOpenSettings">改仓库</button>
+                  </div>
+                </div>
+                <p class="muted hf-quick-desc">
+                  勾选后会自动读取 <strong>⚙ 设置</strong> 中配置的默认 Hugging Face 仓库模型列表；在下方下拉框选中模型即可由 Colab 高速直拉到云盘 <code>ApplioBackup/</code> 并自动刷新到男/女声模型下拉框（不勾则直接使用云盘已有模型）。
+                </p>
+
+                <div class="hf-quick-body hidden" id="hfQuickBody">
+                  <div class="hf-quick-controls">
+                    <label class="field flex-1">
+                      <span>选择仓库里的模型（自动配对同目录 <code>.index</code>）</span>
+                      <select id="hfQuickModelSelect" class="input input-sm">
+                        <option value="">勾选后自动读取仓库模型列表...</option>
+                      </select>
+                    </label>
+                    <div class="hf-quick-btns">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btnHfQuickRefresh">刷新仓库</button>
+                      <button type="button" class="btn btn-primary btn-sm" id="btnHfQuickImport" disabled>下载所选模型到云盘</button>
+                    </div>
+                  </div>
+                  <div class="hf-quick-meta">
+                    <span class="muted" id="hfQuickStatus">等待解析仓库...</span>
+                    <span class="muted hidden" id="hfQuickLoginHint">（需先登录 Colab 账号才能下载）</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickMore">更多 / 自定义仓库或自由多选 ▾</button>
+                  </div>
+                </div>
               </div>
 
               <details class="subtle-collapse" id="modelImportDetails">
-                <summary>导入 / 上传 AI 翻唱模型到云盘 <code>ApplioBackup/</code>（支持 Hugging Face 直拉 &amp; 本地直传）</summary>
+                <summary>高级：手动粘贴任意 Hugging Face 链接 / 自由多选文件 / 本地直传模型到 <code>ApplioBackup/</code></summary>
                 <div class="model-import-panel">
                   <!-- Section A: Hugging Face via Colab -->
                   <div class="import-block">
