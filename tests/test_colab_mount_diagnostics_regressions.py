@@ -444,6 +444,57 @@ def test_submit_auth_input_rejects_prompt_id_when_cleared_but_allows_idless_oaut
     assert oauth_proc.stdin.written == [b"4/0AcvDMr-oauth-code\n"]
 
 
+def test_submit_auth_input_blocks_idless_drive_manual_bypass(
+    isolated_colab: dict[str, Any],
+) -> None:
+    colab: ColabManager = isolated_colab["colab"]
+
+    class _FakeStdin:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+    class _RunningProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdin = _FakeStdin()
+
+    drive_proc = _RunningProc()
+
+    async def _run() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        colab._auth_proc = drive_proc  # type: ignore[assignment]
+        colab._mount_in_progress = True
+
+        # 1. Active Drive prompt with prompt_id: manual submit with empty prompt_id must be rejected
+        colab._set_pending_auth(
+            {"kind": "drive", "url": "https://accounts.google.com/o/oauth2/auth?x=9", "prompt_id": "drive-9", "message": "ok"}
+        )
+        active_idless = await colab.submit_auth_input("", auto=False, prompt_id="")
+
+        # 2. Cleared pending_auth while mount still in progress: manual submit with empty prompt_id must be rejected
+        colab._set_pending_auth(None)
+        cleared_mounting_idless = await colab.submit_auth_input("", auto=False, prompt_id="")
+
+        # 3. Cleared pending_auth and not mounting: manual submit with empty prompt_id must also be rejected
+        colab._mount_in_progress = False
+        cleared_idle_idless = await colab.submit_auth_input("", auto=False, prompt_id="")
+        return active_idless, cleared_mounting_idless, cleared_idle_idless
+
+    active_idless, cleared_mounting_idless, cleared_idle_idless = asyncio.run(_run())
+    assert active_idless["ok"] is False
+    assert "过期" in active_idless["message"]
+    assert cleared_mounting_idless["ok"] is False
+    assert "没有匹配" in cleared_mounting_idless["message"]
+    assert cleared_idle_idless["ok"] is False
+    assert "没有匹配" in cleared_idle_idless["message"]
+    assert drive_proc.stdin.written == []
+
+
 def test_auth_submit_api_forwards_auto_and_prompt_id_and_rejects_idle(
     isolated_colab: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -977,6 +1028,7 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(fetches.length, 0);
 
   ctx.__state.config = {
+    last_batch: "batch_init",
     hf_model_repo: "https://huggingface.co/demo/models/tree/main",
     uvr: { stage1_vocal_model: "", stage2_karaoke_model: "", stage3_dereverb_model: "", output_format: "WAV" },
     folders: { music_dir: "music", vocal_sep_dir: "v", deharmony_dir: "h", dereverb_dir: "Dry Vocals", output_dir: "o", applio_backup_dir: "ApplioBackup" },
@@ -985,8 +1037,18 @@ vm.runInContext(testableSrc, ctx);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
 
-  // Dry listen path follows configured dereverb_dir
-  assert.strictEqual(getEl("dryListenPath").textContent, "Dry Vocals/<批次名>/");
+  // [P1-2] Dry listen path immediately reflects last_batch + configured dereverb_dir on initial sync
+  assert.strictEqual(ctx.__state.activeBatch, "batch_init");
+  assert.strictEqual(getEl("dryListenPath").textContent, "Dry Vocals/batch_init/");
+
+  // [P1-2] outputsPathHint updates when output_dir changes even when outputs are already loaded
+  ctx.__state.outputs = [{ filename: "a.wav" }, { filename: "b.wav" }];
+  ctx.__state.config = {
+    ...ctx.__state.config,
+    folders: { ...ctx.__state.config.folders, output_dir: "CustomOut" },
+  };
+  ctx.syncConfigToUI(false);
+  assert.strictEqual(getEl("outputsPathHint").textContent, "MyDrive/CustomOut/batch_init（共 2 首）");
 
   // Badge shows default HF repo from config and auto-inspected on initial config sync
   assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
@@ -1055,6 +1117,71 @@ vm.runInContext(testableSrc, ctx);
   getEl("chkHfQuickDownload").checked = false;
   getEl("chkHfQuickDownload").dispatch("change");
   assert.strictEqual(getEl("hfQuickBody").classList.contains("hidden"), true);
+
+  // 7. [P2-2] normalizeHfRepoIdentity & hfInspectMatchesDefaultRepo handle mirror/shorthand/trailing-slash & reject non-default branch
+  ctx.__state.hfInspect = inspectResp;
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://hf-mirror.com/demo/models/" };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), true);
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "demo/models" };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), true);
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://huggingface.co/demo/models/tree/dev" };
+  assert.strictEqual(ctx.hfInspectMatchesDefaultRepo(), false);
+
+  // 8. [P2-3] findMatchingHfIndex prefers word-boundary and shorter stem over substring prefix collision (voiceA2)
+  const matchedBoundary = ctx.findMatchingHfIndex(
+    { path: "s/voiceA.pth", name: "voiceA.pth", folder: "s", ext: ".pth" },
+    [
+      { path: "s/voiceA2.index", name: "voiceA2.index", folder: "s", ext: ".index" },
+      { path: "s/added_IVF_voiceA_v2.index", name: "added_IVF_voiceA_v2.index", folder: "s", ext: ".index" },
+    ],
+    "",
+    ""
+  );
+  assert.strictEqual(matchedBoundary.path, "s/added_IVF_voiceA_v2.index");
+  const matchedShorter = ctx.findMatchingHfIndex(
+    { path: "s/voiceA.pth", name: "voiceA.pth", folder: "s", ext: ".pth" },
+    [
+      { path: "s/added_IVF9999_voiceA_extra_long.index", name: "added_IVF9999_voiceA_extra_long.index", folder: "s", ext: ".index" },
+      { path: "s/voiceA_v2.index", name: "voiceA_v2.index", folder: "s", ext: ".index" },
+    ],
+    "",
+    ""
+  );
+  assert.strictEqual(matchedShorter.path, "s/voiceA_v2.index");
+
+  // 9. [P1-1] & [P1-4] Quick refresh preserves advanced custom URL, shows true target while loading, and resists advanced input interruption
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://huggingface.co/demo/models/tree/main" };
+  ctx.__state.lastConfigHfRepo = "https://huggingface.co/demo/models/tree/main";
+  ctx.__state.hfInspect = null;
+  getEl("chkHfQuickDownload").checked = true;
+  getEl("hfRepoUrl").value = "https://huggingface.co/custom/userRepo/tree/main";
+
+  let resolveQuick;
+  pendingInspectResolver = () => new Promise((res) => { resolveQuick = res; });
+  const quickReq = getEl("btnHfQuickRefresh").onclick();
+  assert.strictEqual(getEl("hfRepoUrl").value, "https://huggingface.co/custom/userRepo/tree/main");
+  assert.ok(getEl("hfQuickStatus").textContent.includes("demo/models"));
+  // Editing advanced input while quick inspect is in-flight must NOT cancel quick inspect
+  getEl("hfRepoUrl").value = "https://huggingface.co/other/repoB/tree/main";
+  getEl("hfRepoUrl").dispatch("input");
+  assert.strictEqual(ctx.__state.hfInspectLoading, true);
+  resolveQuick({ ok: true, status: 200, json: async () => inspectResp });
+  await quickReq;
+  assert.strictEqual(ctx.__state.hfInspect && ctx.__state.hfInspect.repo_id, "demo/models");
+  assert.strictEqual(getEl("hfRepoUrl").value, "https://huggingface.co/other/repoB/tree/main");
+
+  // Advanced inspect displays actual target repoB in status while loading, and importing repoB syncs quick card UI
+  let resolveAdv;
+  pendingInspectResolver = () => new Promise((res) => { resolveAdv = res; });
+  const advReq = getEl("btnInspectHf").onclick();
+  assert.ok(getEl("hfQuickStatus").textContent.includes("other/repoB"));
+  resolveAdv({ ok: true, status: 200, json: async () => inspectRespB });
+  await advReq;
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, true);
+  await getEl("btnImportHf").onclick();
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "other/repoB");
+  assert.strictEqual(getEl("hfQuickModelSelect").value, "alt.pth");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
 
   console.log("JS_HF_QUICK_FLOW_OK");
 })().catch((err) => {

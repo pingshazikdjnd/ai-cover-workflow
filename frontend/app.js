@@ -29,6 +29,8 @@ const state = {
   hfSelectedFiles: new Set(),
   hfFolderFilter: "",
   hfInspectLoading: false,
+  hfInspectTargetUrl: "",
+  hfInspectSource: "",
   hfInspectSeq: 0,
   lastConfigHfRepo: "",
   autoOpenedEmptyImport: false,
@@ -1692,8 +1694,11 @@ function syncDriveFolderHints() {
       ? `当前批次成品输出至：<code>${escapeHtml(outDir)}/${escapeHtml(state.activeBatch)}/</code>`
       : `自动读取 <code>${escapeHtml(backupDir)}</code> 模型；成品统一汇总至 <code>${escapeHtml(outDir)}/&lt;批次名&gt;/</code>。`;
   }
-  if ($("outputsPathHint") && !state.outputs.length) {
-    $("outputsPathHint").textContent = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+  if ($("outputsPathHint")) {
+    const basePath = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+    $("outputsPathHint").textContent = state.outputs.length
+      ? `${basePath}（共 ${state.outputs.length} 首）`
+      : basePath;
   }
 }
 
@@ -1712,8 +1717,17 @@ function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth
   const idxStem = (f) => (f.name || f.path).replace(/\.index$/i, "").toLowerCase();
   const exactHit = pool.find((f) => idxStem(f) === pthBase);
   if (exactHit) return exactHit;
-  const containsPthHit = pool.find((f) => idxStem(f).includes(pthBase));
-  if (containsPthHit) return containsPthHit;
+  const escapedPth = pthBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundaryRe = new RegExp(`(?:^|[^a-z0-9])${escapedPth}(?:[^a-z0-9]|$)`, "i");
+  const containsHits = pool
+    .filter((f) => idxStem(f).includes(pthBase))
+    .sort((a, b) => {
+      const aBound = boundaryRe.test(idxStem(a)) ? 0 : 1;
+      const bBound = boundaryRe.test(idxStem(b)) ? 0 : 1;
+      if (aBound !== bBound) return aBound - bBound;
+      return idxStem(a).length - idxStem(b).length;
+    });
+  if (containsHits.length) return containsHits[0];
   const reverseHits = pool
     .filter((f) => {
       const s = idxStem(f);
@@ -1732,12 +1746,32 @@ function getConfiguredHfRepo() {
   return (state.config?.hf_model_repo || "").trim();
 }
 
+function normalizeHfRepoIdentity(rawUrl) {
+  let s = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\//i, "");
+  s = s.replace(/^\/+|\/+$/g, "");
+  s = s.replace(/\/tree\/(?:main|master)$/i, "");
+  return s.toLowerCase();
+}
+
 function hfInspectMatchesDefaultRepo() {
   const defaultRepo = getConfiguredHfRepo();
   if (!defaultRepo || !state.hfInspect) return false;
   const inUrl = (state.hfInspect.input_url || "").trim();
   const canonUrl = (state.hfInspect.canonical_url || "").trim();
-  return inUrl === defaultRepo || canonUrl === defaultRepo;
+  if (inUrl === defaultRepo || canonUrl === defaultRepo) return true;
+  const normDefault = normalizeHfRepoIdentity(defaultRepo);
+  if (!normDefault) return false;
+  const normIn = normalizeHfRepoIdentity(inUrl);
+  const normCanon = normalizeHfRepoIdentity(canonUrl);
+  const normRepoId = normalizeHfRepoIdentity(state.hfInspect.repo_id || "");
+  const hasExplicitRefOrSubpath = normCanon.includes("/tree/") || normIn.includes("/tree/");
+  return (
+    (normIn && normDefault === normIn)
+    || (normCanon && normDefault === normCanon)
+    || (!hasExplicitRefOrSubpath && !!normRepoId && normDefault === normRepoId)
+  );
 }
 
 function resetHfInspectBtnUI() {
@@ -1753,6 +1787,8 @@ function resetHfInspectBtnUI() {
 function invalidateHfInspect() {
   state.hfInspectSeq += 1;
   state.hfInspectLoading = false;
+  state.hfInspectTargetUrl = "";
+  state.hfInspectSource = "";
   state.hfInspect = null;
   state.hfSelectedFiles.clear();
   if ($("hfInspectBox")) $("hfInspectBox").classList.add("hidden");
@@ -1778,9 +1814,10 @@ function syncHfQuickUI() {
 
   const repoUrl = getConfiguredHfRepo();
   if (state.hfInspectLoading) {
+    const loadingTarget = state.hfInspectTargetUrl || repoUrl || $("hfRepoUrl")?.value || "";
     populateSelect(sel, [{ value: "", label: "正在读取 Hugging Face 仓库模型..." }], "");
     sel.disabled = true;
-    statusEl.textContent = `正在解析仓库 ${formatHfRepoShort(repoUrl || $("hfRepoUrl")?.value || "")} ...`;
+    statusEl.textContent = `正在解析仓库 ${formatHfRepoShort(loadingTarget)} ...`;
     return;
   }
 
@@ -1971,15 +2008,19 @@ function renderHfFileList() {
   updateHfImportBtnState();
 }
 
-async function inspectHfRepo(explicitRepoUrl = "") {
+async function inspectHfRepo(explicitRepoUrl = "", source = "") {
   const override = typeof explicitRepoUrl === "string" ? explicitRepoUrl.trim() : "";
+  const inspectSource = source || (override ? "quick" : "advanced");
   const repoUrl = override || ($("hfRepoUrl")?.value || getConfiguredHfRepo()).trim();
   if (!repoUrl) {
     syncHfQuickUI();
     return toast("请先在 ⚙ 设置填写默认 Hugging Face 仓库地址，或展开下方粘贴链接", "err");
   }
-  if ($("hfRepoUrl") && (override || !$("hfRepoUrl").value.trim())) {
-    $("hfRepoUrl").value = repoUrl;
+  if ($("hfRepoUrl")) {
+    const curAdvanced = $("hfRepoUrl").value.trim();
+    if (inspectSource === "advanced" || !curAdvanced || curAdvanced === (state.lastConfigHfRepo || "")) {
+      $("hfRepoUrl").value = repoUrl;
+    }
   }
   const btn = $("btnInspectHf");
   const quickRefreshBtn = $("btnHfQuickRefresh");
@@ -1988,6 +2029,8 @@ async function inspectHfRepo(explicitRepoUrl = "") {
   }
   const reqSeq = ++state.hfInspectSeq;
   state.hfInspectLoading = true;
+  state.hfInspectTargetUrl = repoUrl;
+  state.hfInspectSource = inspectSource;
   if (btn) {
     btn.disabled = true;
     btn.textContent = "解析中...";
@@ -2045,6 +2088,8 @@ async function inspectHfRepo(explicitRepoUrl = "") {
   } finally {
     if (reqSeq === state.hfInspectSeq) {
       state.hfInspectLoading = false;
+      state.hfInspectTargetUrl = "";
+      state.hfInspectSource = "";
       resetHfInspectBtnUI();
       syncHfQuickUI();
       updateHfImportBtnState();
@@ -2086,6 +2131,8 @@ async function importHfModels(requireDefaultRepo = false) {
     if ($("cfgHfRepo")) $("cfgHfRepo").value = usedUrl;
     if ($("hfRepoUrl")) $("hfRepoUrl").value = usedUrl;
     syncHfQuickRepoLabel();
+    syncHfQuickUI();
+    updateHfImportBtnState();
     toast(`已启动 Colab 从 Hugging Face 拉取 ${files.length} 个文件到 ApplioBackup/${folderName}/`);
   } catch (err) {
     toast(err.message, "err");
@@ -2492,14 +2539,13 @@ function syncConfigToUI(isInitial = false) {
   } else if (isInitial && $("chkHfQuickDownload")?.checked && nextCfgRepo && !state.hfInspect && !state.hfInspectLoading) {
     inspectHfRepo(nextCfgRepo);
   }
+  if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
   syncDriveFolderHints();
   syncHfQuickUI();
   updateHfImportBtnState();
   $("cfgClientId").value = cfg.rclone_client_id || "";
   $("cfgClientSecret").value = "";
   $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
-
-  if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
 }
 
 function applyPresetToGroup(group, presetName) {
@@ -2848,7 +2894,7 @@ function bindEvents() {
   $("btnRunUvr").onclick = runUvr;
   $("btnSaveGrouping").onclick = saveGenderGrouping;
   $("btnLoadApplioModels").onclick = () => loadApplioModels(false, true);
-  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "");
+  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "", "advanced");
   if ($("chkHfQuickDownload")) {
     $("chkHfQuickDownload").addEventListener("change", (e) => {
       const checked = !!e.target.checked;
@@ -2926,6 +2972,15 @@ function bindEvents() {
   $("hfRepoUrl").addEventListener("input", () => {
     const cur = $("hfRepoUrl").value.trim();
     const inspectedUrl = (state.hfInspect?.input_url || "").trim();
+    const quickInFlight = state.hfInspectLoading && (
+      state.hfInspectSource === "quick"
+      || (
+        state.hfInspectTargetUrl
+        && normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getConfiguredHfRepo())
+        && cur !== state.hfInspectTargetUrl
+      )
+    );
+    if (quickInFlight) return;
     if (state.hfInspectLoading || (state.hfInspect && cur !== inspectedUrl)) {
       invalidateHfInspect();
       syncHfQuickUI();

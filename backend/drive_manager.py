@@ -2329,7 +2329,7 @@ class DriveManager:
             if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 return True
             msg = str(exc or "").lower()
-            return any(
+            has_rl_token = any(
                 tok in msg
                 for tok in (
                     "命令超时",
@@ -2339,16 +2339,29 @@ class DriveManager:
                     "rate limit",
                     "rate_limit",
                     "userratelimitexceeded",
-                    "403",
-                    "429",
                     "too many requests",
-                    "quota",
                     "pacer",
                 )
+            ) or bool(
+                re.search(r"\b(?:http|status|error|code)[:\s]*429\b|\b429\s+too\s+many\s+requests\b", msg)
             )
+            if not has_rl_token and any(
+                tok in msg
+                for tok in (
+                    "insufficientfilepermissions",
+                    "insufficientpermissions",
+                    "storagequotaexceeded",
+                    "access denied",
+                    "invalid_grant",
+                )
+            ):
+                return False
+            return has_rl_token
 
         warned_dups: set[str] = set()
-        rate_limit_or_timeout_errs = 0
+        timeout_or_rl_rounds = 0
+        logged_any_poll_warn = False
+        last_other_err_msg = ""
         while True:
             if self.hub.is_cancelled(job_id):
                 raise asyncio.CancelledError()
@@ -2390,11 +2403,12 @@ class DriveManager:
                     raise
                 except Exception as exc:
                     if _is_timeout_or_rate_limit_error(exc):
-                        rate_limit_or_timeout_errs += 1
                         round_timeout_or_rl = True
                     else:
                         round_other_err = True
-                    if attempt == 1:
+                        last_other_err_msg = str(exc or "").strip()
+                    if attempt == 1 or not logged_any_poll_warn:
+                        logged_any_poll_warn = True
                         self.hub.log(
                             f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
                             level="warn",
@@ -2408,7 +2422,7 @@ class DriveManager:
                 sem = asyncio.Semaphore(3)
 
                 async def _check_sub_dir(dir_idx: int, sub_dir: str, rels: list[str]) -> None:
-                    nonlocal logged_round_warn, rate_limit_or_timeout_errs, round_timeout_or_rl, round_other_err
+                    nonlocal logged_round_warn, logged_any_poll_warn, round_timeout_or_rl, round_other_err, last_other_err_msg
                     async with sem:
                         if self.hub.is_cancelled(job_id):
                             raise asyncio.CancelledError()
@@ -2448,12 +2462,13 @@ class DriveManager:
                             raise
                         except Exception as exc:
                             if _is_timeout_or_rate_limit_error(exc):
-                                rate_limit_or_timeout_errs += 1
                                 round_timeout_or_rl = True
                             else:
                                 round_other_err = True
-                            if attempt == 1 and not logged_round_warn:
+                                last_other_err_msg = str(exc or "").strip()
+                            if (attempt == 1 or not logged_any_poll_warn) and not logged_round_warn:
                                 logged_round_warn = True
+                                logged_any_poll_warn = True
                                 self.hub.log(
                                     f"轮询云盘落盘状态遇到临时波动 ({exc})，将继续重试...",
                                     level="warn",
@@ -2473,6 +2488,9 @@ class DriveManager:
                     await asyncio.gather(*dir_tasks, return_exceptions=True)
                     raise
 
+            if round_timeout_or_rl:
+                timeout_or_rl_rounds += 1
+
             if not pending_map:
                 return True
 
@@ -2485,11 +2503,17 @@ class DriveManager:
                     }
                 )
                 dirs_preview = "、".join(rem_dirs[:4]) + (" 等" if len(rem_dirs) > 4 else "")
-                is_rl_or_timeout_cause = round_timeout_or_rl or rate_limit_or_timeout_errs >= 2
-                if is_rl_or_timeout_cause and not (cfg.rclone_client_id or "").strip():
-                    hint = "（核验期间 rclone 查询频繁超时/限流，公共共享 client_id 可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
+                is_rl_or_timeout_cause = round_timeout_or_rl or (
+                    timeout_or_rl_rounds >= 2 and timeout_or_rl_rounds * 2 >= attempt
+                )
+                if is_rl_or_timeout_cause:
+                    if not (cfg.rclone_client_id or "").strip():
+                        hint = "（核验期间 rclone 查询频繁超时/限流，公共共享 client_id 可能导致查询慢于实际同步；建议在 ⚙ 设置填写个人 OAuth Client ID）"
+                    else:
+                        hint = "（核验期间 rclone 查询频繁超时/限流，请检查网络/代理状态或稍后重试）"
                 elif round_other_err:
-                    hint = "（核验期间部分云盘目录查询失败，请查看上方日志）"
+                    err_brief = f"：{last_other_err_msg[:120]}" if last_other_err_msg else ""
+                    hint = f"（核验期间部分云盘目录查询失败{err_brief}，请查看上方日志）"
                 else:
                     hint = ""
                 self.hub.log(

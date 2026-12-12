@@ -678,3 +678,98 @@ def test_verify_remote_and_auto_stop_scales_timeout_by_dir_count(
     asyncio.run(_run())
     assert recorded_timeouts == [240.0, 180.0]
     assert stopped == [True, True]
+
+
+def test_wait_for_remote_files_error_classification_and_round_counting(
+    isolated_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    hub: LogHub = isolated_env["hub"]
+    cfg = isolated_env["cfg"]
+
+    # 1. Non-first-round error still logs warning and includes brief non-RL reason (storageQuotaExceeded is NOT rate-limit)
+    calls_r2 = {"n": 0}
+
+    async def empty_then_storage_quota_lsjson(_cfg, _subpath: str, **_kwargs):
+        calls_r2["n"] += 1
+        if calls_r2["n"] == 1:
+            return []
+        raise RuntimeError("lsjson failed: 403 storageQuotaExceeded")
+
+    monkeypatch.setattr(gdrive, "_lsjson", empty_then_storage_quota_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "De-reverb/b_quota", [{"rel_path": "x.wav", "size": 100, "md5": "abc"}], timeout=0.04, interval=0.005
+        )
+    )
+    assert ok is False
+    assert calls_r2["n"] >= 2
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("轮询云盘落盘状态遇到临时波动" in m and "storageQuotaExceeded" in m for m in logs)
+    assert any("部分云盘目录查询失败" in m and "storageQuotaExceeded" in m for m in logs)
+    assert not any("个人 OAuth Client ID" in m or "频繁超时/限流" in m for m in logs)
+
+    # 2. Directory name containing "403" + 403 Forbidden permission error must NOT trigger rate-limit/Client ID hint
+    async def perm_403_lsjson(_cfg, _subpath: str, **_kwargs):
+        raise RuntimeError("lsjson gdrive:De-harmony/batch_403 failed: 403 Forbidden insufficientFilePermissions")
+
+    monkeypatch.setattr(gdrive, "_lsjson", perm_403_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg, "", [{"rel_path": "De-harmony/batch_403/a.wav", "size": 100, "md5": "abc"}], timeout=0.02, interval=0.005
+        )
+    )
+    assert ok is False
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("部分云盘目录查询失败" in m for m in logs)
+    assert not any("个人 OAuth Client ID" in m or "频繁超时/限流" in m for m in logs)
+
+    # 3. Custom rclone_client_id configured + timeout -> neutral network/proxy hint (no shared client_id suggestion)
+    cfg_custom = cfg.model_copy(update={"rclone_client_id": "custom-id.apps.googleusercontent.com"})
+
+    async def timeout_lsjson(_cfg, _subpath: str, **_kwargs):
+        raise TimeoutError("rclone 命令超时")
+
+    monkeypatch.setattr(gdrive, "_lsjson", timeout_lsjson)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg_custom, "推理后音频/b_custom", [{"rel_path": "out.wav", "size": 100, "md5": "abc"}], timeout=0.02, interval=0.005
+        )
+    )
+    assert ok is False
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("请检查网络/代理状态或稍后重试" in m for m in logs)
+    assert not any("个人 OAuth Client ID" in m or "公共共享 client_id" in m for m in logs)
+
+    # 4. Multi-dir round-1 transient timeout followed by multiple clean empty rounds must NOT blame rate-limit
+    dir_calls: dict[str, int] = {}
+
+    async def first_round_timeout_then_empty(_cfg, subpath: str, **_kwargs):
+        dir_calls[subpath] = dir_calls.get(subpath, 0) + 1
+        if dir_calls[subpath] == 1:
+            raise RuntimeError("rclone 命令超时: lsjson")
+        return []
+
+    monkeypatch.setattr(gdrive, "_lsjson", first_round_timeout_then_empty)
+    before_logs = len(hub.recent_logs(200))
+    ok = asyncio.run(
+        gdrive.wait_for_remote_files(
+            cfg,
+            "",
+            [
+                {"rel_path": "d1/a.wav", "size": 100, "md5": "1"},
+                {"rel_path": "d2/b.wav", "size": 100, "md5": "2"},
+                {"rel_path": "d3/c.wav", "size": 100, "md5": "3"},
+            ],
+            timeout=0.08,
+            interval=0.005,
+        )
+    )
+    assert ok is False
+    assert all(c >= 3 for c in dir_calls.values())
+    logs = [e["message"] for e in hub.recent_logs(200)[before_logs:]]
+    assert any("仍有 3 个新文件未在" in m for m in logs)
+    assert not any("频繁超时/限流" in m or "个人 OAuth Client ID" in m for m in logs)
