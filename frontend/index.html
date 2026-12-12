@@ -89,23 +89,25 @@
             <div class="guide-actions" id="guideActions"></div>
           </section>
 
-          <!-- Interactive OAuth / Drive Consent Card -->
-          <section class="auth-banner hidden" id="authBanner">
+          <!-- Minimized Sticky OAuth / Drive Consent Bar -->
+          <section class="auth-banner auth-banner-sticky hidden" id="authBanner">
             <div class="auth-banner-body">
               <div class="auth-title" id="authBannerTitle">需要浏览器授权</div>
               <p class="auth-msg" id="authBannerMsg"></p>
+              <div class="auth-auto-box hidden" id="authAutoBoxQuick">
+                <div class="auth-auto-text" id="authAutoTextQuick"></div>
+                <div class="auth-auto-actions hidden" id="authAutoActionsQuick">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnPauseAutoAuthQuick">暂不自动</button>
+                  <button type="button" class="btn btn-success btn-xs" id="btnNowAutoAuthQuick">立即继续</button>
+                </div>
+              </div>
               <div class="auth-controls">
-                <a class="btn btn-primary btn-sm" id="authBannerLink" href="#" target="_blank" rel="noopener">
-                  1. 打开 Google 授权页并点“允许” ↗
+                <button type="button" class="btn btn-primary btn-sm" id="btnExpandAuthModal">展开授权窗口</button>
+                <a class="btn btn-secondary btn-sm" id="authBannerLinkQuick" href="#" target="_blank" rel="noopener">
+                  打开授权页 ↗
                 </a>
-                <input
-                  type="text"
-                  id="authCodeInput"
-                  class="input auth-input hidden"
-                  placeholder="把网页显示的授权码粘贴到这里..."
-                />
-                <button class="btn btn-success btn-sm" id="btnSubmitAuth">2. 我已允许，继续</button>
-                <button class="btn btn-ghost btn-sm" id="btnCancelAuth">取消</button>
+                <button type="button" class="btn btn-success btn-sm" id="btnSubmitAuthQuick">我已允许，继续</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnCancelAuthQuick">取消</button>
               </div>
             </div>
           </section>
@@ -228,16 +230,9 @@
                 </div>
               </div>
 
-              <div class="preview-player-bar hidden" id="dryPreviewBar">
-                <div class="preview-meta">
-                  <span class="preview-tag">干音试听</span>
-                  <strong class="preview-title" id="dryPreviewTitle">-</strong>
-                  <span class="preview-status muted" id="dryPreviewStatus"></span>
-                </div>
-                <div class="preview-controls">
-                  <audio id="dryPreviewAudio" controls preload="auto"></audio>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btnCloseDryPreview" title="收起试听">✕</button>
-                </div>
+              <div class="drive-listen-note">
+                <span>🎧 如需试听干音确认男/女声，请直接在 Google Drive 网页版对应目录（<code id="dryListenPath">De-reverb/&lt;批次名&gt;/</code>）在线播放，本控制台不再下载试听缓存到本地。</span>
+                <a class="btn btn-ghost btn-xs" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
               </div>
 
               <div class="dry-list" id="dryVocalList">
@@ -263,11 +258,48 @@
 
               <div class="empty-notice hidden" id="applioEmptyNotice">
                 <strong>云盘 <code>ApplioBackup/</code> 暂无 AI 翻唱模型</strong>
-                <span>项目不内置音色模型；首次使用请先在下方通过 Hugging Face 直拉到云盘，或上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+                <span>项目不内置音色模型；首次使用请先勾选下方“从默认 Hugging Face 模型仓库下载模型”直拉到云盘，或展开上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+              </div>
+
+              <!-- Visible Quick HF Repo Selector -->
+              <div class="hf-quick-card" id="hfQuickCard">
+                <div class="hf-quick-head">
+                  <label class="check-title hf-quick-toggle">
+                    <input type="checkbox" id="chkHfQuickDownload" />
+                    <span>从默认 Hugging Face 模型仓库下载模型</span>
+                  </label>
+                  <div class="header-btns">
+                    <span class="hf-quick-repo-badge" id="hfQuickRepoLabel">未配置默认仓库</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickOpenSettings">改仓库</button>
+                  </div>
+                </div>
+                <p class="muted hf-quick-desc">
+                  勾选后会自动读取 <strong>⚙ 设置</strong> 中配置的默认 Hugging Face 仓库模型列表；在下方下拉框选中模型即可由 Colab 高速直拉到云盘 <code>ApplioBackup/</code> 并自动刷新到男/女声模型下拉框（不勾则直接使用云盘已有模型）。
+                </p>
+
+                <div class="hf-quick-body hidden" id="hfQuickBody">
+                  <div class="hf-quick-controls">
+                    <label class="field flex-1">
+                      <span>选择仓库里的模型（自动配对同目录 <code>.index</code>）</span>
+                      <select id="hfQuickModelSelect" class="input input-sm">
+                        <option value="">勾选后自动读取仓库模型列表...</option>
+                      </select>
+                    </label>
+                    <div class="hf-quick-btns">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btnHfQuickRefresh">刷新仓库</button>
+                      <button type="button" class="btn btn-primary btn-sm" id="btnHfQuickImport" disabled>下载所选模型到云盘</button>
+                    </div>
+                  </div>
+                  <div class="hf-quick-meta">
+                    <span class="muted" id="hfQuickStatus">等待解析仓库...</span>
+                    <span class="muted hidden" id="hfQuickLoginHint">（需先登录 Colab 账号才能下载）</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickMore">更多 / 自定义仓库或自由多选 ▾</button>
+                  </div>
+                </div>
               </div>
 
               <details class="subtle-collapse" id="modelImportDetails">
-                <summary>导入 / 上传 AI 翻唱模型到云盘 <code>ApplioBackup/</code>（支持 Hugging Face 直拉 &amp; 本地直传）</summary>
+                <summary>高级：手动粘贴任意 Hugging Face 链接 / 自由多选文件 / 本地直传模型到 <code>ApplioBackup/</code></summary>
                 <div class="model-import-panel">
                   <!-- Section A: Hugging Face via Colab -->
                   <div class="import-block">
@@ -409,8 +441,8 @@
                           <option value="crepe">crepe</option>
                         </select>
                       </label>
-                      <label class="field"><span>Qfrency</span><input type="number" step="0.05" id="femaleQfrency" class="input input-sm" value="1.0" /></label>
-                      <label class="field"><span>Timbre</span><input type="number" step="0.05" id="femaleTimbre" class="input input-sm" value="1.0" /></label>
+                      <label class="field" title="共振峰倒频参数（官方默认 1.0；修改后自动切换为自定义共振峰）"><span>共振峰倒频 Qfrency</span><input type="number" step="0.05" id="femaleQfrency" class="input input-sm" value="1.0" /></label>
+                      <label class="field" title="共振峰音色参数（官方默认 1.0，M to F 为 1.2，F to M 为 0.8）"><span>共振峰音色 Timbre</span><input type="number" step="0.05" id="femaleTimbre" class="input input-sm" value="1.0" /></label>
                     </div>
                   </details>
                 </div>
@@ -467,8 +499,8 @@
                           <option value="crepe">crepe</option>
                         </select>
                       </label>
-                      <label class="field"><span>Qfrency</span><input type="number" step="0.05" id="maleQfrency" class="input input-sm" value="1.0" /></label>
-                      <label class="field"><span>Timbre</span><input type="number" step="0.05" id="maleTimbre" class="input input-sm" value="1.2" /></label>
+                      <label class="field" title="共振峰倒频参数（官方默认 1.0；修改后自动切换为自定义共振峰）"><span>共振峰倒频 Qfrency</span><input type="number" step="0.05" id="maleQfrency" class="input input-sm" value="1.0" /></label>
+                      <label class="field" title="共振峰音色参数（官方 M to F 预设为 1.2，F to M 为 0.8）"><span>共振峰音色 Timbre</span><input type="number" step="0.05" id="maleTimbre" class="input input-sm" value="1.2" /></label>
                     </div>
                   </details>
                 </div>
@@ -501,16 +533,9 @@
                     <span>自动建批次子文件夹</span>
                   </label>
                 </div>
-                <div class="preview-player-bar hidden" id="outputPreviewBar">
-                  <div class="preview-meta">
-                    <span class="preview-tag preview-tag-out">成品试听</span>
-                    <strong class="preview-title" id="outputPreviewTitle">-</strong>
-                    <span class="preview-status muted" id="outputPreviewStatus"></span>
-                  </div>
-                  <div class="preview-controls">
-                    <audio id="outputPreviewAudio" controls preload="auto"></audio>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btnCloseOutputPreview" title="收起试听">✕</button>
-                  </div>
+                <div class="drive-listen-note">
+                  <span>🎧 如需在线试听成品效果，请直接前往 Google Drive 网页版对应目录播放，或点右上角【高速直下到本地】后本地试听。</span>
+                  <a class="btn btn-ghost btn-xs" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
                 </div>
                 <div class="output-list" id="outputList">
                   <div class="muted">暂无成品（完成后可直接去 Google Drive 的 <code>推理后音频</code> 下载，也可点右上角高速直下到本地）。</div>
@@ -546,6 +571,9 @@
             <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
           </div>
           <div class="job-card-detail" id="jobProgressDetail">点击左侧操作后，这里会直观显示当前进度、成功或失败结果。</div>
+          <div class="job-card-auth-row hidden" id="jobAuthActionRow">
+            <button type="button" class="btn btn-primary btn-xs" id="btnJobAuthResume">打开 Google 授权窗口</button>
+          </div>
         </div>
 
         <!-- Compact Recent Jobs History -->
@@ -559,6 +587,46 @@
         </div>
       </aside>
     </main>
+  </div>
+
+  <!-- Interactive OAuth / Drive Consent Modal -->
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card auth-modal-card">
+      <div class="modal-head auth-modal-head">
+        <div class="auth-modal-head-copy">
+          <span class="auth-modal-badge" id="authModalBadge">需要浏览器授权</span>
+          <h3 id="authModalTitle">Colab GPU 挂载云盘授权</h3>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnMinimizeAuth" title="收起到页面顶部">收起</button>
+      </div>
+      <div class="modal-body">
+        <p class="auth-modal-msg" id="authModalMsg"></p>
+        <div class="auth-auto-box hidden" id="authAutoBox">
+          <div class="auth-auto-text" id="authAutoText"></div>
+          <div class="auth-auto-actions hidden" id="authAutoActions">
+            <button type="button" class="btn btn-ghost btn-xs" id="btnPauseAutoAuth">暂不自动</button>
+            <button type="button" class="btn btn-success btn-xs" id="btnNowAutoAuth">立即继续</button>
+          </div>
+        </div>
+        <div class="auth-modal-steps">
+          <a class="btn btn-primary" id="authBannerLink" href="#" target="_blank" rel="noopener">
+            1. 打开 Google 授权页并点“允许” ↗
+          </a>
+          <input
+            type="text"
+            id="authCodeInput"
+            aria-label="Google 授权码"
+            class="input auth-input hidden"
+            placeholder="把网页显示的授权码粘贴到这里..."
+          />
+          <button type="button" class="btn btn-success" id="btnSubmitAuth">2. 我已在浏览器点允许，继续挂载</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted auth-modal-hint" id="authModalHint">完成允许并切回本页后，程序将自动检测并继续挂载</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCancelAuth">取消</button>
+      </div>
+    </div>
   </div>
 
   <!-- Settings Modal -->

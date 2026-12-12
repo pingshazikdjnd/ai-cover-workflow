@@ -27,7 +27,7 @@ flowchart LR
 ```
 
 ### 核心特性
-- **0 GPU 日常操作**：通过 `rclone` 直连 Google Drive，支持原生 64MB 分块断点直传、按需懒加载批次详情、第 3 步干音与第 4 步成品在线试听（支持拖拽进度条快进）、云端 0 流量秒移男/女声分组、自动扫描 `ApplioBackup` 模型（自动配对 `.pth` 与 `.index` 并过滤 `G_`/`D_` 训练权重）、4 线程高速直下成品到本地自定义目录。
+- **0 GPU 日常操作**：通过 `rclone` 直连 Google Drive，支持原生 64MB 分块断点直传、按需懒加载批次详情、云端 0 流量秒移男/女声分组（干音与成品可直接去 Google Drive 网页版在线试听，不在本地落盘试听缓存）、自动扫描 `ApplioBackup` 模型（自动配对 `.pth` 与 `.index` 并过滤 `G_`/`D_` 训练权重）、4 线程高速直下成品到本地自定义目录。
 - **开箱即用模型导入（空云盘友好）**：支持在第 4 步粘贴 Hugging Face 仓库地址解析模型清单，快捷下拉或自由勾选 `.pth` / `.index` / `.zip` 通过 Colab 直拉写入 `MyDrive/ApplioBackup/`（不占本地带宽）；也支持本地 0 GPU 直传 `.pth` / `.index` / `.zip` 到云盘。
 - **一键三段 UVR 分离**（Colab 独立 `/content/uvr_venv`，默认 WAV，断点续跑）：
   1. `model_bs_roformer_ep_317_sdr_12.9755.ckpt` — 人声 / 伴奏分离

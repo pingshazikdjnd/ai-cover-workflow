@@ -12,6 +12,10 @@ const state = {
   activeBatch: "",
   selectSeq: 0,
   loadingBatchDetail: false,
+  batchDetailAbort: null,
+  batchDetailTarget: "",
+  refreshBatchesSeq: 0,
+  refreshBatchesAbort: null,
   hasUnsavedGrouping: false,
   savingGrouping: false,
   inFlightAction: false,
@@ -24,6 +28,11 @@ const state = {
   hfInspect: null,
   hfSelectedFiles: new Set(),
   hfFolderFilter: "",
+  hfInspectLoading: false,
+  hfInspectTargetUrl: "",
+  hfInspectSource: "",
+  hfInspectSeq: 0,
+  lastConfigHfRepo: "",
   autoOpenedEmptyImport: false,
   autoOpenedEmptyUpload: false,
   outputs: [],
@@ -37,9 +46,22 @@ const state = {
   pendingApplioAutoStopSave: null,
   gpuIdleRemaining: null,
   lastKeepaliveSentAt: 0,
-  preview: {
-    dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
-    output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
+  authWatch: {
+    key: "",
+    kind: "",
+    url: "",
+    message: "",
+    autoProbeRemaining: 0,
+    minimized: false,
+    openedAt: 0,
+    linkClicked: false,
+    leftPage: false,
+    countdownTimer: null,
+    countdownLeft: 0,
+    submitting: false,
+    autoPaused: false,
+    generation: 0,
+    previousFocus: null,
   },
 };
 
@@ -85,9 +107,14 @@ function toast(msg, kind = "ok") {
   setTimeout(() => el.remove(), 3600);
 }
 
+const CLIENT_ID = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+  ? crypto.randomUUID()
+  : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 async function api(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
   headers.set("X-Requested-With", "ai-cover-console");
+  headers.set("X-Client-Id", CLIENT_ID);
   const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || data.error || `请求失败 (${res.status})`);
@@ -116,8 +143,10 @@ function renderJobCard() {
   const titleEl = $("jobCardTitle");
   const fill = $("jobProgressFill");
   const detailEl = $("jobProgressDetail");
+  const authRow = $("jobAuthActionRow");
 
   fill.classList.remove("indeterminate");
+  if (authRow) authRow.classList.add("hidden");
   if (!job) {
     card.className = "job-card job-idle";
     pill.className = "job-pill pill-idle";
@@ -133,15 +162,28 @@ function renderJobCard() {
   timeEl.textContent = job.finished_at ? `${job.created_at} → ${job.finished_at}` : `开始于 ${job.created_at}`;
 
   if (job.status === "running") {
-    card.className = "job-card job-running";
-    pill.className = "job-pill pill-running";
-    pill.textContent = state.jobProgress.percent != null ? `⏳ 进行中 ${state.jobProgress.percent}%` : "⏳ 进行中";
-    if (state.jobProgress.percent != null) {
-      fill.style.width = `${Math.max(4, Math.min(100, state.jobProgress.percent))}%`;
-    } else {
+    const pendingAuth = state.status?.pending_auth;
+    if (pendingAuth && pendingAuth.url) {
+      card.className = "job-card job-warn";
+      pill.className = "job-pill pill-warn";
+      pill.textContent = "⏸ 等待浏览器授权";
       fill.classList.add("indeterminate");
+      detailEl.textContent =
+        pendingAuth.kind === "drive"
+          ? "正在等待浏览器完成 Google Drive 挂载授权，授权后切回本页会自动继续。"
+          : "正在等待浏览器完成 Google 账号授权，完成后继续执行。";
+      if (authRow) authRow.classList.remove("hidden");
+    } else {
+      card.className = "job-card job-running";
+      pill.className = "job-pill pill-running";
+      pill.textContent = state.jobProgress.percent != null ? `⏳ 进行中 ${state.jobProgress.percent}%` : "⏳ 进行中";
+      if (state.jobProgress.percent != null) {
+        fill.style.width = `${Math.max(4, Math.min(100, state.jobProgress.percent))}%`;
+      } else {
+        fill.classList.add("indeterminate");
+      }
+      detailEl.textContent = state.jobProgress.detail || "正在执行，请稍候...";
     }
-    detailEl.textContent = state.jobProgress.detail || "正在执行，请稍候...";
   } else if (job.status === "succeeded") {
     const partial = !!job.result?.partial_failure;
     if (partial) {
@@ -580,33 +622,322 @@ function updateGuideAndFocus() {
   addGuideBtn("确认并开始翻唱", "btn-primary", runApplio);
 }
 
-function renderAuthBanner(pending) {
-  const banner = $("authBanner");
-  if (!pending || !pending.url) {
-    banner.classList.add("hidden");
+function clearAuthWatchTimers() {
+  if (state.authWatch.countdownTimer) {
+    clearInterval(state.authWatch.countdownTimer);
+    state.authWatch.countdownTimer = null;
+  }
+  state.authWatch.countdownLeft = 0;
+}
+
+function resetAuthWatch() {
+  clearAuthWatchTimers();
+  state.authWatch.generation += 1;
+  state.authWatch.key = "";
+  state.authWatch.kind = "";
+  state.authWatch.url = "";
+  state.authWatch.message = "";
+  state.authWatch.autoProbeRemaining = 0;
+  state.authWatch.minimized = false;
+  state.authWatch.openedAt = 0;
+  state.authWatch.linkClicked = false;
+  state.authWatch.leftPage = false;
+  state.authWatch.submitting = false;
+  state.authWatch.autoPaused = false;
+  state.authWatch.previousFocus = null;
+}
+
+function setAuthModalBackgroundInert(isInert) {
+  const shell = typeof document.querySelector === "function" ? document.querySelector(".app-shell") : null;
+  if (shell) shell.inert = !!isInert;
+}
+
+function isFocusableElement(el) {
+  if (!el || typeof el.focus !== "function" || el.disabled) return false;
+  if (el.isConnected === false) return false;
+  if (typeof el.closest === "function" && el.closest(".hidden")) return false;
+  return true;
+}
+
+function syncAuthAutoUI() {
+  const aw = state.authWatch;
+  const pairs = [
+    [$("authAutoBox"), $("authAutoText"), $("authAutoActions")],
+    [$("authAutoBoxQuick"), $("authAutoTextQuick"), $("authAutoActionsQuick")],
+  ];
+  const submitBtn = $("btnSubmitAuth");
+  const submitQuick = $("btnSubmitAuthQuick");
+  if (submitBtn) submitBtn.disabled = aw.submitting;
+  if (submitQuick) submitQuick.disabled = aw.submitting;
+
+  if (!aw.key || aw.kind === "oauth") {
+    for (const [box, , actions] of pairs) {
+      if (box) box.classList.add("hidden");
+      if (actions) actions.classList.add("hidden");
+    }
     return;
   }
-  banner.classList.remove("hidden");
-  $("authBannerLink").href = pending.url;
+
+  let msgText = "";
+  let showActions = false;
+  if (aw.kind === "rclone") {
+    msgText = aw.openedAt
+      ? "🔍 已打开 Google 授权页，点击“允许”后将自动回调完成，无需手动提交。"
+      : "点击下方按钮打开 Google 授权页并点“允许”，授权完成后窗口会自动关闭。";
+  } else if (aw.submitting) {
+    msgText = "⏳ 正在校验 Google Drive 授权并继续挂载，请稍候...";
+  } else if (aw.countdownTimer && aw.countdownLeft > 0) {
+    msgText = `⏱ 检测到你已返回控制台，${aw.countdownLeft} 秒后自动校验授权并继续挂载...`;
+    showActions = true;
+  } else if (aw.autoPaused) {
+    msgText = "已暂停本次自动检测，完成授权后请点击下方【2. 我已在浏览器点允许，继续挂载】。";
+  } else if (aw.autoProbeRemaining <= 0) {
+    msgText = "请确认已在浏览器完成授权，然后点击下方【2. 我已在浏览器点允许，继续挂载】。";
+  } else if (aw.linkClicked) {
+    msgText = "🔍 已打开 Google 授权页：在浏览器点击“允许”并切回本页后，程序将自动继续挂载。";
+  } else if (aw.openedAt) {
+    msgText = "✨ 浏览器若已自动打开授权页，点击“允许”并切回本页即可自动继续；若未弹出，请点下方按钮 1 打开。";
+  } else {
+    msgText = "✨ 打开授权页完成“允许”后切回本页，程序会自动检测并继续挂载，无需手动返回点确认。";
+  }
+
+  for (const [box, text, actions] of pairs) {
+    if (box) box.classList.remove("hidden");
+    if (text) text.textContent = msgText;
+    if (actions) actions.classList.toggle("hidden", !showActions);
+  }
+}
+
+async function submitAuthConfirmation(auto = false) {
+  const aw = state.authWatch;
+  if (aw.submitting) return;
+  clearAuthWatchTimers();
+  const input = $("authCodeInput");
+  const val = (!auto && input && !input.classList.contains("hidden")) ? input.value : "";
+  const promptId = aw.key && aw.key.startsWith("drive-") ? aw.key : "";
+  const submitGen = aw.generation;
+  aw.submitting = true;
+  syncAuthAutoUI();
+  try {
+    const res = await api("/api/auth/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: val, auto: !!auto, prompt_id: promptId }),
+    });
+    if (aw.generation !== submitGen) return;
+    if (res && res.ok === false) {
+      aw.submitting = false;
+      syncAuthAutoUI();
+      if (!auto) toast(res.message || "提交确认失败", "err");
+      return;
+    }
+    toast(auto ? "已自动提交授权校验，等待挂载完成..." : "已提交确认，等待挂载完成...");
+  } catch (err) {
+    if (aw.generation !== submitGen) return;
+    aw.submitting = false;
+    syncAuthAutoUI();
+    if (!auto) toast(err.message, "err");
+  }
+}
+
+function markAuthLinkOpened() {
+  const aw = state.authWatch;
+  if (!aw.key) return;
+  clearAuthWatchTimers();
+  aw.openedAt = Date.now();
+  aw.linkClicked = true;
+  aw.leftPage = false;
+  aw.autoPaused = false;
+  syncAuthAutoUI();
+}
+
+function handleAuthLeavePage() {
+  const aw = state.authWatch;
+  if (!aw.key || aw.openedAt <= 0) return;
+  aw.leftPage = true;
+  if (aw.countdownTimer) {
+    clearAuthWatchTimers();
+    syncAuthAutoUI();
+  }
+}
+
+function scheduleAutoDriveSubmit() {
+  const aw = state.authWatch;
+  if (
+    aw.kind !== "drive"
+    || !aw.key
+    || !aw.openedAt
+    || !aw.leftPage
+    || aw.submitting
+    || aw.autoPaused
+    || aw.autoProbeRemaining <= 0
+    || aw.countdownTimer
+  ) {
+    return;
+  }
+  if (Date.now() - aw.openedAt < 1200) return;
+  aw.countdownLeft = 2;
+  aw.countdownTimer = setInterval(() => {
+    aw.countdownLeft -= 1;
+    if (aw.countdownLeft <= 0) {
+      clearAuthWatchTimers();
+      submitAuthConfirmation(true);
+    } else {
+      syncAuthAutoUI();
+    }
+  }, 1000);
+  syncAuthAutoUI();
+}
+
+function handleAuthReturnToPage() {
+  const aw = state.authWatch;
+  if (!aw.key || !aw.openedAt) return;
+  if (aw.kind === "drive") {
+    scheduleAutoDriveSubmit();
+  } else if (aw.kind === "rclone" && aw.leftPage) {
+    aw.leftPage = false;
+    refreshStatus();
+  }
+}
+
+function getAuthPromptKey(pending) {
+  if (!pending || !pending.url) return "";
+  return pending.prompt_id || `${pending.kind || "drive"}:${pending.url}`;
+}
+
+function renderAuthBanner(pending) {
+  const banner = $("authBanner");
+  const modal = $("authModal");
+  const wasModalVisible = Boolean(modal && !modal.classList.contains("hidden"));
+  const wasFocusInBanner = Boolean(
+    banner
+    && !banner.classList.contains("hidden")
+    && document.activeElement
+    && typeof banner.contains === "function"
+    && banner.contains(document.activeElement)
+  );
+  if (!pending || !pending.url) {
+    const prevFocus = state.authWatch.previousFocus;
+    resetAuthWatch();
+    if (banner) banner.classList.add("hidden");
+    if (modal) modal.classList.add("hidden");
+    setAuthModalBackgroundInert(false);
+    if (wasModalVisible || wasFocusInBanner) {
+      const target = isFocusableElement(prevFocus) ? prevFocus : $("btnStartSession");
+      if (isFocusableElement(target)) target.focus();
+    }
+    renderJobCard();
+    return;
+  }
+
+  const kind = pending.kind || "drive";
+  const key = getAuthPromptKey(pending);
+  const isNewPrompt = key !== state.authWatch.key;
+  if (isNewPrompt) {
+    clearAuthWatchTimers();
+    const probeRem =
+      pending.auto_probe_remaining !== undefined ? Number(pending.auto_probe_remaining) : (kind === "drive" ? 3 : 0);
+    state.authWatch.generation += 1;
+    state.authWatch.key = key;
+    state.authWatch.kind = kind;
+    state.authWatch.url = pending.url;
+    state.authWatch.message = pending.message || "";
+    state.authWatch.autoProbeRemaining = probeRem;
+    state.authWatch.minimized = false;
+    // google-colab-cli opens the Drive consent page in the default browser automatically,
+    // so arm leave/return tracking immediately (including if focus already moved away).
+    state.authWatch.openedAt = (kind === "drive" && probeRem > 0) ? Date.now() : 0;
+    state.authWatch.linkClicked = false;
+    state.authWatch.leftPage = Boolean(
+      kind === "drive"
+      && probeRem > 0
+      && (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
+    );
+    state.authWatch.submitting = false;
+    state.authWatch.autoPaused = false;
+  } else if (pending.message) {
+    state.authWatch.message = pending.message;
+  }
+
+  const titleText =
+    kind === "rclone"
+      ? "Google Drive 直连授权（浏览器点允许即自动完成）"
+      : kind === "oauth"
+        ? "Colab Google 账号登录授权"
+        : "Colab GPU 挂载云盘授权（每次新开 GPU 仅需点一次）";
+  const badgeText =
+    kind === "rclone" ? "云盘直连授权" : kind === "oauth" ? "Colab 账号登录" : "需挂载 Google 云盘";
+  const hintText =
+    kind === "rclone"
+      ? "浏览器点击“允许”后会自动回调并关闭本弹窗"
+      : kind === "oauth"
+        ? "复制 Google 页面显示的授权码粘贴到上方并提交"
+        : "完成允许并切回本页后，程序将自动检测并继续挂载";
+
+  $("authBannerTitle").textContent = titleText;
   $("authBannerMsg").textContent = pending.message || "";
+  $("authBannerLink").href = pending.url;
+  if ($("authBannerLinkQuick")) $("authBannerLinkQuick").href = pending.url;
+  if ($("authModalBadge")) $("authModalBadge").textContent = badgeText;
+  if ($("authModalTitle")) $("authModalTitle").textContent = titleText;
+  if ($("authModalMsg")) $("authModalMsg").textContent = pending.message || "";
+  if ($("authModalHint")) $("authModalHint").textContent = hintText;
+
   const input = $("authCodeInput");
   const submitBtn = $("btnSubmitAuth");
-  if (pending.kind === "rclone") {
-    $("authBannerTitle").textContent = "Google Drive 直连授权（浏览器点允许即自动完成）";
+  const submitQuick = $("btnSubmitAuthQuick");
+  if (kind === "rclone") {
     input.classList.add("hidden");
     submitBtn.classList.add("hidden");
-  } else if (pending.kind === "oauth") {
-    $("authBannerTitle").textContent = "Colab Google 账号登录授权";
+    if (submitQuick) submitQuick.classList.add("hidden");
+  } else if (kind === "oauth") {
     input.classList.remove("hidden");
-    input.value = "";
+    if (isNewPrompt) input.value = "";
     submitBtn.classList.remove("hidden");
     submitBtn.textContent = "2. 提交授权码";
+    if (submitQuick) submitQuick.classList.add("hidden");
   } else {
-    $("authBannerTitle").textContent = "Colab GPU 挂载云盘授权（每次新开 GPU 仅需点一次）";
     input.classList.add("hidden");
     submitBtn.classList.remove("hidden");
     submitBtn.textContent = "2. 我已在浏览器点允许，继续挂载";
+    if (submitQuick) {
+      submitQuick.classList.remove("hidden");
+      submitQuick.textContent = "我已允许，继续挂载";
+    }
   }
+
+  if (state.authWatch.minimized) {
+    if (modal) modal.classList.add("hidden");
+    if (banner) banner.classList.remove("hidden");
+    setAuthModalBackgroundInert(false);
+    if (wasModalVisible) {
+      const expandBtn = $("btnExpandAuthModal");
+      if (isFocusableElement(expandBtn)) expandBtn.focus();
+    }
+  } else {
+    const settingsModal = $("settingsModal");
+    if (!wasModalVisible) {
+      const active = document.activeElement;
+      const inModal = Boolean(active && modal && typeof modal.contains === "function" && modal.contains(active));
+      const inBanner = Boolean(active && banner && typeof banner.contains === "function" && banner.contains(active));
+      const inSettings = Boolean(active && settingsModal && typeof settingsModal.contains === "function" && settingsModal.contains(active));
+      if (active && active !== document.body && !inModal && !inBanner && !inSettings) {
+        state.authWatch.previousFocus = active;
+      }
+    }
+    if (settingsModal) settingsModal.classList.add("hidden");
+    if (banner) banner.classList.add("hidden");
+    if (modal) modal.classList.remove("hidden");
+    setAuthModalBackgroundInert(true);
+    if (!wasModalVisible || isNewPrompt) {
+      const focusTarget = (kind === "oauth" && input && !input.classList.contains("hidden"))
+        ? input
+        : $("authBannerLink");
+      if (isFocusableElement(focusTarget)) focusTarget.focus();
+    }
+  }
+  syncAuthAutoUI();
+  renderJobCard();
 }
 
 function formatRemainingTime(sec) {
@@ -688,163 +1019,6 @@ function notifyUserActivity(force = false) {
   api("/api/session/keepalive", { method: "POST" }).catch(() => {});
 }
 
-function getPreviewRefs(kind) {
-  if (kind === "dry") {
-    return {
-      bar: $("dryPreviewBar"),
-      titleEl: $("dryPreviewTitle"),
-      statusEl: $("dryPreviewStatus"),
-      audioEl: $("dryPreviewAudio"),
-      closeBtn: $("btnCloseDryPreview"),
-      listEl: $("dryVocalList"),
-    };
-  }
-  return {
-    bar: $("outputPreviewBar"),
-    titleEl: $("outputPreviewTitle"),
-    statusEl: $("outputPreviewStatus"),
-    audioEl: $("outputPreviewAudio"),
-    closeBtn: $("btnCloseOutputPreview"),
-    listEl: $("outputList"),
-  };
-}
-
-function syncPreviewButtonsUI(kind) {
-  const refs = getPreviewRefs(kind);
-  const slot = state.preview[kind];
-  if (!refs.listEl) return;
-  refs.listEl.querySelectorAll(".preview-btn").forEach((btn) => {
-    const isThis = slot.key && btn.dataset.previewKey === slot.key;
-    btn.classList.toggle("playing", !!(isThis && slot.playing));
-    if (isThis && slot.loading) {
-      btn.textContent = "⏳ 加载中...";
-    } else if (isThis && slot.playing) {
-      btn.textContent = "⏸ 暂停";
-    } else {
-      btn.textContent = "▶ 试听";
-    }
-    const row = btn.closest(".dry-item, .output-row");
-    if (row) row.classList.toggle("is-previewing", !!isThis);
-  });
-}
-
-function buildPreviewAudioUrl(kind, batchName, relPath, cacheVer = 0) {
-  return `/api/drive/preview-audio?kind=${encodeURIComponent(kind)}&batch_name=${encodeURIComponent(batchName)}&rel_path=${encodeURIComponent(relPath)}&v=${cacheVer}`;
-}
-
-function clearPreviewReloadHandler(slot, audioEl) {
-  if (slot._reloadHandler && audioEl) {
-    try { audioEl.removeEventListener("loadedmetadata", slot._reloadHandler); } catch (_) {}
-  }
-  slot._reloadHandler = null;
-}
-
-function stopPreview(kind, hideBar = true) {
-  const slot = state.preview[kind];
-  const refs = getPreviewRefs(kind);
-  slot.seq += 1;
-  if (slot.abort) {
-    try { slot.abort.abort(); } catch (_) {}
-    slot.abort = null;
-  }
-  clearPreviewReloadHandler(slot, refs.audioEl);
-  slot.key = "";
-  slot.relPath = "";
-  slot.batch = "";
-  slot.title = "";
-  slot.loading = false;
-  slot.playing = false;
-  if (refs.audioEl) {
-    try { refs.audioEl.pause(); } catch (_) {}
-    refs.audioEl.removeAttribute("src");
-    try { refs.audioEl.load(); } catch (_) {}
-  }
-  if (refs.statusEl) refs.statusEl.textContent = "";
-  if (refs.bar && hideBar) refs.bar.classList.add("hidden");
-  syncPreviewButtonsUI(kind);
-}
-
-async function togglePreviewAudio(kind, key, relPath, title) {
-  if (!state.activeBatch) return;
-  notifyUserActivity();
-  const otherKind = kind === "dry" ? "output" : "dry";
-  const otherRefs = getPreviewRefs(otherKind);
-  if (otherRefs.audioEl && !otherRefs.audioEl.paused) {
-    try { otherRefs.audioEl.pause(); } catch (_) {}
-  }
-
-  const slot = state.preview[kind];
-  const refs = getPreviewRefs(kind);
-  const url = buildPreviewAudioUrl(kind, state.activeBatch, relPath, slot.cacheVer || 0);
-  const curSrc = refs.audioEl ? refs.audioEl.getAttribute("src") : "";
-  if (
-    slot.key === key
-    && slot.relPath === relPath
-    && slot.batch === state.activeBatch
-    && refs.audioEl
-    && curSrc === url
-  ) {
-    if (refs.audioEl.paused) {
-      try {
-        await refs.audioEl.play();
-      } catch (err) {
-        toast(`无法播放音频：${err.message || err}`, "err");
-      }
-    } else {
-      refs.audioEl.pause();
-    }
-    return;
-  }
-
-  const seq = slot.seq + 1;
-  if (slot.abort) {
-    try { slot.abort.abort(); } catch (_) {}
-  }
-  clearPreviewReloadHandler(slot, refs.audioEl);
-  const abortCtrl = new AbortController();
-  slot.seq = seq;
-  slot.abort = abortCtrl;
-  slot.key = key;
-  slot.relPath = relPath;
-  slot.batch = state.activeBatch;
-  slot.title = title;
-  slot.loading = true;
-  slot.playing = false;
-
-  if (refs.bar) refs.bar.classList.remove("hidden");
-  if (refs.titleEl) refs.titleEl.textContent = title;
-  if (refs.statusEl) refs.statusEl.textContent = "正在从云盘缓冲到本地（0 GPU）...";
-  if (refs.audioEl) {
-    try { refs.audioEl.pause(); } catch (_) {}
-  }
-  syncPreviewButtonsUI(kind);
-
-  try {
-    const probe = await fetch(url, {
-      headers: { Range: "bytes=0-0" },
-      signal: abortCtrl.signal,
-    });
-    if (!probe.ok) {
-      const errData = await probe.json().catch(() => ({}));
-      throw new Error(errData.detail || errData.error || `试听加载失败 (${probe.status})`);
-    }
-    if (slot.seq !== seq) return;
-    slot.abort = null;
-    if (refs.statusEl) refs.statusEl.textContent = "支持拖拽进度条快进";
-    refs.audioEl.src = url;
-    refs.audioEl.load();
-    await refs.audioEl.play();
-  } catch (err) {
-    if (err && err.name === "AbortError") return;
-    if (slot.seq !== seq) return;
-    slot.loading = false;
-    slot.playing = false;
-    if (refs.statusEl) refs.statusEl.textContent = "加载失败";
-    syncPreviewButtonsUI(kind);
-    toast(err?.message || "加载试听音频失败", "err");
-  }
-}
-
 async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
   if (!job || job.status !== "succeeded" || !job.id) return;
   if (state.syncedSucceededJobs.has(job.id)) return;
@@ -864,19 +1038,12 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
     }
   }
   if (st?.gdrive?.connected) {
-    if (job.kind === "uvr") {
-      state.preview.dry.cacheVer += 1;
-      stopPreview("dry");
-    } else if (job.kind === "applio") {
-      state.preview.output.cacheVer += 1;
-      stopPreview("output");
-    }
     const nextBatch = (job.kind === "upload" && job.result?.batch_name)
       ? job.result.batch_name
       : state.activeBatch;
     if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
       await refreshBatches(true);
-      if (nextBatch) await onSelectBatch(nextBatch, true);
+      if (nextBatch) await onSelectBatch(nextBatch, true, true);
     }
     if (job.kind === "hf_import" || job.kind === "upload_model") {
       const importedFolder = job.result?.folder_name || "";
@@ -1022,13 +1189,20 @@ function renderStatus(status, activeJob, recentJobs = null) {
   const shouldWorkspaceReload = driveOk && !running && !state.savingGrouping && (workspaceSwitched || state.pendingWorkspaceReload);
   if (shouldWorkspaceReload) {
     state.pendingWorkspaceReload = false;
-    state.preview.dry.cacheVer += 1;
-    state.preview.output.cacheVer += 1;
-    stopPreview("dry");
-    stopPreview("output");
+    if (state.batchDetailAbort) {
+      try { state.batchDetailAbort.abort(); } catch (_) {}
+      state.batchDetailAbort = null;
+    }
+    if (state.refreshBatchesAbort) {
+      try { state.refreshBatchesAbort.abort(); } catch (_) {}
+      state.refreshBatchesAbort = null;
+    }
+    state.batchDetailTarget = "";
+    state.loadingBatchDetail = false;
     state.batches = [];
     state.activeBatch = "";
     state.selectSeq += 1;
+    state.refreshBatchesSeq += 1;
     state.prevGroupCounts = { female: null, male: null };
     state.dryVocals = [];
     state.genderAssignments = {};
@@ -1041,6 +1215,7 @@ function renderStatus(status, activeJob, recentJobs = null) {
     state.autoLoadedOnce = true;
     triggeredAutoLoad = true;
     if (state.config) state.config.last_batch = "";
+    syncDriveFolderHints();
   }
 
   const driveReady = driveOk && !running && !status?.pending_auth;
@@ -1180,15 +1355,28 @@ function renderStageStrip() {
   `;
 }
 
-async function onSelectBatch(name, silent = false) {
-  const seq = ++state.selectSeq;
+async function onSelectBatch(name, silent = false, force = false) {
   const prevBatch = state.activeBatch;
   const nextBatch = name || "";
+  if (
+    !force
+    && state.loadingBatchDetail
+    && nextBatch
+    && nextBatch === prevBatch
+    && state.batchDetailTarget === nextBatch
+  ) {
+    if (!silent) toast(`批次「${nextBatch}」正在读取中，请稍候...`);
+    return;
+  }
+  const seq = ++state.selectSeq;
+  if (state.batchDetailAbort) {
+    try { state.batchDetailAbort.abort(); } catch (_) {}
+    state.batchDetailAbort = null;
+  }
+  state.batchDetailTarget = "";
   state.activeBatch = nextBatch;
   if (nextBatch !== prevBatch) {
     state.prevGroupCounts = { female: null, male: null };
-    stopPreview("dry");
-    stopPreview("output");
   }
   state.dryVocals = [];
   state.genderAssignments = {};
@@ -1196,17 +1384,20 @@ async function onSelectBatch(name, silent = false) {
   state.hasUnsavedGrouping = false;
   state.loadingBatchDetail = !!(state.status?.gdrive?.connected && state.activeBatch);
 
-  const outDir = state.config?.folders?.output_dir || "推理后音频";
-  $("genderCardDesc").innerHTML = `当前批次：<code>De-reverb/${escapeHtml(state.activeBatch || "-")}/</code>，点击下方女声 / 男声后点“保存分组”。`;
-  $("applioCardDesc").innerHTML = `当前批次成品输出至：<code>${escapeHtml(outDir)}/${escapeHtml(state.activeBatch || "-")}/</code>`;
-  $("outputsPathHint").textContent = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+  syncDriveFolderHints();
   renderBatches();
   renderDryVocals();
   renderOutputs();
   if (!silent && state.activeBatch) toast(`正在读取批次「${state.activeBatch}」详情...`);
   if (state.status?.gdrive?.connected && state.activeBatch) {
+    const ac = new AbortController();
+    state.batchDetailAbort = ac;
+    state.batchDetailTarget = nextBatch;
     try {
-      const detail = await api(`/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}${silent ? "" : "&manual=1"}`);
+      const detail = await api(
+        `/api/drive/batch-detail?batch_name=${encodeURIComponent(name)}${silent ? "" : "&manual=1"}`,
+        { signal: ac.signal }
+      );
       if (seq !== state.selectSeq) return;
       const idx = state.batches.findIndex((b) => b.name === name);
       if (idx >= 0) state.batches[idx] = detail.batch;
@@ -1216,9 +1407,13 @@ async function onSelectBatch(name, silent = false) {
       state.outputs = detail.outputs || [];
       $("outputsPathHint").textContent = `${detail.output_dir}（共 ${state.outputs.length} 首）`;
     } catch (err) {
-      if (seq !== state.selectSeq) return;
+      if (err?.name === "AbortError" || seq !== state.selectSeq) return;
       if (!silent) toast(err.message, "err");
     } finally {
+      if (state.batchDetailAbort === ac) {
+        state.batchDetailAbort = null;
+        state.batchDetailTarget = "";
+      }
       if (seq === state.selectSeq) {
         state.loadingBatchDetail = false;
         renderBatches();
@@ -1233,9 +1428,17 @@ async function onSelectBatch(name, silent = false) {
 }
 
 async function refreshBatches(silent = false) {
+  const seq = ++state.refreshBatchesSeq;
+  if (state.refreshBatchesAbort) {
+    try { state.refreshBatchesAbort.abort(); } catch (_) {}
+    state.refreshBatchesAbort = null;
+  }
+  const ac = new AbortController();
+  state.refreshBatchesAbort = ac;
   try {
     if (!silent) toast("正在扫描云盘批次...");
-    const data = await api(`/api/drive/batches${silent ? "" : "?manual=1"}`);
+    const data = await api(`/api/drive/batches${silent ? "" : "?manual=1"}`, { signal: ac.signal });
+    if (seq !== state.refreshBatchesSeq) return;
     const prevActive = getBatchObj();
     const nextBatches = data.batches || [];
     // Preserve already-fetched detailed counts for silent refreshes (manual refresh re-fetches active detail below)
@@ -1245,12 +1448,20 @@ async function refreshBatches(silent = false) {
     }
     state.batches = nextBatches;
     if (state.activeBatch && !getBatchObj()) {
+      state.selectSeq += 1;
+      if (state.batchDetailAbort) {
+        try { state.batchDetailAbort.abort(); } catch (_) {}
+        state.batchDetailAbort = null;
+      }
+      state.batchDetailTarget = "";
+      state.loadingBatchDetail = false;
       state.activeBatch = "";
       state.prevGroupCounts = { female: null, male: null };
       state.dryVocals = [];
       state.genderAssignments = {};
       state.outputs = [];
       state.hasUnsavedGrouping = false;
+      syncDriveFolderHints();
       renderDryVocals();
       renderOutputs();
     }
@@ -1258,12 +1469,17 @@ async function refreshBatches(silent = false) {
     updateGuideAndFocus();
     if (!silent) {
       if (state.activeBatch && getBatchObj()) {
-        await onSelectBatch(state.activeBatch, true);
+        await onSelectBatch(state.activeBatch, true, true);
       }
       toast(`已加载 ${state.batches.length} 个批次`);
     }
   } catch (err) {
+    if (err?.name === "AbortError" || seq !== state.refreshBatchesSeq) return;
     if (!silent) toast(err.message, "err");
+  } finally {
+    if (state.refreshBatchesAbort === ac) {
+      state.refreshBatchesAbort = null;
+    }
   }
 }
 
@@ -1331,15 +1547,6 @@ function renderDryVocals(skipStatusSync = false) {
     row.className = "dry-item";
     row.innerHTML = `<div class="dry-name"><strong title="${escapeHtml(item.filename)}">${escapeHtml(title)}</strong><small title="${escapeHtml(item.rel_path)}">${item.size_mb} MB · ${escapeHtml(item.rel_path)}</small></div>`;
 
-    const previewBtn = document.createElement("button");
-    previewBtn.type = "button";
-    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
-    previewBtn.dataset.previewKind = "dry";
-    previewBtn.dataset.previewKey = key;
-    previewBtn.textContent = "▶ 试听";
-    previewBtn.onclick = () => togglePreviewAudio("dry", key, item.rel_path, title);
-    row.appendChild(previewBtn);
-
     const seg = document.createElement("div");
     seg.className = "seg-group";
     for (const opt of [
@@ -1361,7 +1568,6 @@ function renderDryVocals(skipStatusSync = false) {
     row.appendChild(seg);
     list.appendChild(row);
   }
-  syncPreviewButtonsUI("dry");
   updateGenderCountsUI();
   if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
@@ -1408,59 +1614,7 @@ async function saveGenderGrouping() {
       state.dryVocals = data.files || [];
       state.genderAssignments = {};
       for (const f of state.dryVocals) state.genderAssignments[dryKey(f)] = f.group || "unassigned";
-      const previewSlot = state.preview.dry;
-      if (previewSlot.key && previewSlot.batch === reqBatch) {
-        const oldLeaf = (previewSlot.relPath || previewSlot.key).split("/").pop();
-        let matched = state.dryVocals.find((f) => dryKey(f) === previewSlot.key);
-        if (!matched && oldLeaf) {
-          const leafMatches = state.dryVocals.filter((f) => f.filename === oldLeaf);
-          if (leafMatches.length === 1) {
-            matched = leafMatches[0];
-          }
-        }
-        if (matched) {
-          const oldRelPath = previewSlot.relPath;
-          const nextKey = dryKey(matched);
-          const nextRelPath = matched.rel_path || matched.filename;
-          previewSlot.key = nextKey;
-          previewSlot.relPath = nextRelPath;
-          const dryRefs = getPreviewRefs("dry");
-          if (oldRelPath !== nextRelPath && dryRefs.audioEl) {
-            if (previewSlot.abort) {
-              togglePreviewAudio("dry", nextKey, nextRelPath, previewSlot.title || extractSongTitle(matched.filename));
-            } else if (dryRefs.audioEl.getAttribute("src")) {
-              const audioEl = dryRefs.audioEl;
-              const wasPlaying = !audioEl.paused && !audioEl.ended;
-              const resumeTime = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
-              const nextUrl = buildPreviewAudioUrl("dry", reqBatch, nextRelPath, previewSlot.cacheVer || 0);
-              const expectedSeq = previewSlot.seq;
-              clearPreviewReloadHandler(previewSlot, audioEl);
-              const onLoaded = () => {
-                if (previewSlot._reloadHandler === onLoaded) {
-                  previewSlot._reloadHandler = null;
-                }
-                if (previewSlot.seq !== expectedSeq || previewSlot.key !== nextKey) return;
-                if (resumeTime > 0 && (!Number.isFinite(audioEl.duration) || resumeTime < audioEl.duration)) {
-                  try {
-                    audioEl.currentTime = resumeTime;
-                  } catch (_) {}
-                }
-                if (wasPlaying) {
-                  audioEl.play().catch(() => {});
-                }
-              };
-              previewSlot._reloadHandler = onLoaded;
-              audioEl.addEventListener("loadedmetadata", onLoaded, { once: true });
-              audioEl.src = nextUrl;
-              audioEl.load();
-            }
-          }
-        } else {
-          stopPreview("dry");
-        }
-      }
       renderDryVocals(true);
-      syncPreviewButtonsUI("dry");
     }
     renderBatches();
     updateGuideAndFocus();
@@ -1503,16 +1657,264 @@ function getVisibleHfFiles() {
   return files.filter((f) => f.folder === state.hfFolderFilter);
 }
 
+function formatHfRepoShort(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return "未配置默认仓库";
+  const m = clean.match(/(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?([^/?#]+\/[^/?#]+)/i);
+  if (m) return m[1];
+  return clean.length > 42 ? `${clean.slice(0, 39)}...` : clean;
+}
+
+function suggestFolderForHfFile(fileObj, data) {
+  const folder = String(fileObj?.folder || "").trim().replace(/^\/+|\/+$/g, "");
+  if (folder) {
+    const seg = folder.split("/").pop() || "";
+    const cleaned = seg
+      .replace(/\.\.+/g, "_")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .replace(/^\.+|\.+$/g, "")
+      .trim();
+    if (cleaned && cleaned !== "." && cleaned !== "..") return cleaned;
+  }
+  return String(data?.suggested_folder_name || "").trim();
+}
+
+function syncDriveFolderHints() {
+  const dereverbDir = (state.config?.folders?.dereverb_dir || "De-reverb").replace(/^\/+|\/+$/g, "") || "De-reverb";
+  const outDir = (state.config?.folders?.output_dir || "推理后音频").replace(/^\/+|\/+$/g, "") || "推理后音频";
+  const backupDir = (state.config?.folders?.applio_backup_dir || "ApplioBackup").replace(/^\/+|\/+$/g, "") || "ApplioBackup";
+  const batchLabel = state.activeBatch || "<批次名>";
+  const dryPath = `${dereverbDir}/${batchLabel}/`;
+  if ($("dryListenPath")) $("dryListenPath").textContent = dryPath;
+  if ($("genderCardDesc")) {
+    $("genderCardDesc").innerHTML = state.activeBatch
+      ? `当前批次：<code>${escapeHtml(dryPath)}</code>，点击下方女声 / 男声后点“保存分组”。`
+      : `自动读取 <code>${escapeHtml(dryPath)}</code> 干音，勾选后点“保存分组”云端秒移。`;
+  }
+  if ($("applioCardDesc")) {
+    $("applioCardDesc").innerHTML = state.activeBatch
+      ? `当前批次成品输出至：<code>${escapeHtml(outDir)}/${escapeHtml(state.activeBatch)}/</code>`
+      : `自动读取 <code>${escapeHtml(backupDir)}</code> 模型；成品统一汇总至 <code>${escapeHtml(outDir)}/&lt;批次名&gt;/</code>。`;
+  }
+  if ($("outputsPathHint")) {
+    const basePath = `MyDrive/${outDir}/${state.activeBatch || "-"}`;
+    $("outputsPathHint").textContent = state.outputs.length
+      ? `${basePath}（共 ${state.outputs.length} 首）`
+      : basePath;
+  }
+}
+
+function findMatchingHfIndex(pthFile, allFiles, recommendedIndex, recommendedPth = "") {
+  if (!pthFile || pthFile.ext !== ".pth") return null;
+  const idxFiles = (allFiles || []).filter((f) => f.ext === ".index");
+  if (!idxFiles.length) return null;
+  const sameFolder = idxFiles.filter((f) => (f.folder || "") === (pthFile.folder || ""));
+  const pool = sameFolder.length ? sameFolder : (pthFile.folder ? [] : idxFiles);
+  if (!pool.length) return null;
+  if (recommendedIndex && recommendedPth && pthFile.path === recommendedPth) {
+    const rec = pool.find((f) => f.path === recommendedIndex);
+    if (rec) return rec;
+  }
+  const pthBase = (pthFile.name || pthFile.path).replace(/\.pth$/i, "").toLowerCase();
+  const pthClean = pthBase
+    .replace(/(?:^|[_-])\d+e(?:_\d+s)?(?=[_.-]|$)/gi, "")
+    .replace(/^[_\s-]+|[_\s-]+$/g, "");
+  const idxStem = (f) => (f.name || f.path).replace(/\.index$/i, "").toLowerCase();
+  const matchExactOrContains = (stem) => {
+    if (!stem) return null;
+    const exactHit = pool.find((f) => idxStem(f) === stem);
+    if (exactHit) return exactHit;
+    const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const boundaryRe = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, "i");
+    const containsHits = pool
+      .filter((f) => idxStem(f).includes(stem))
+      .sort((a, b) => {
+        const aBound = boundaryRe.test(idxStem(a)) ? 0 : 1;
+        const bBound = boundaryRe.test(idxStem(b)) ? 0 : 1;
+        if (aBound !== bBound) return aBound - bBound;
+        return idxStem(a).length - idxStem(b).length;
+      });
+    return containsHits[0] || null;
+  };
+  const matchReverse = (stem) => {
+    if (!stem) return null;
+    const reverseHits = pool
+      .filter((f) => {
+        const s = idxStem(f);
+        return s.length >= 3 && stem.includes(s);
+      })
+      .sort((a, b) => idxStem(b).length - idxStem(a).length);
+    return reverseHits[0] || null;
+  };
+  const stems = pthClean && pthClean !== pthBase ? [pthBase, pthClean] : [pthBase];
+  const stemHit =
+    stems.reduce((hit, s) => hit || matchExactOrContains(s), null)
+    || stems.reduce((hit, s) => hit || matchReverse(s), null);
+  if (stemHit) return stemHit;
+  if (recommendedIndex && !recommendedPth) {
+    const rec = pool.find((f) => f.path === recommendedIndex);
+    if (rec) return rec;
+  }
+  return pool[0];
+}
+
+function getConfiguredHfRepo() {
+  return (state.config?.hf_model_repo || "").trim();
+}
+
+function normalizeHfRepoIdentity(rawUrl) {
+  let s = String(rawUrl || "").trim().split("?", 1)[0].split("#", 1)[0].replace(/\/+$/, "");
+  if (!s) return "";
+  s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?/i, "");
+  s = s.replace(/^\/+|\/+$/g, "");
+  s = s.replace(/\/tree\/(?:main|master)$/i, "");
+  return s.toLowerCase();
+}
+
+function hfInspectMatchesDefaultRepo() {
+  const defaultRepo = getConfiguredHfRepo();
+  if (!defaultRepo || !state.hfInspect) return false;
+  const inUrl = (state.hfInspect.input_url || "").trim();
+  const canonUrl = (state.hfInspect.canonical_url || "").trim();
+  if (inUrl && inUrl === defaultRepo) return true;
+  const normDefault = normalizeHfRepoIdentity(defaultRepo);
+  if (!normDefault) return false;
+  const normIn = normalizeHfRepoIdentity(inUrl);
+  const normCanon = normalizeHfRepoIdentity(canonUrl);
+  const normRepoId = normalizeHfRepoIdentity(state.hfInspect.repo_id || "");
+  const inHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normIn);
+  const canonHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normCanon);
+  if (normIn && normDefault === normIn) {
+    return inHasExplicitRefOrSubpath || !canonHasExplicitRefOrSubpath || normDefault === normCanon;
+  }
+  if (inHasExplicitRefOrSubpath || canonHasExplicitRefOrSubpath) return false;
+  return (
+    (!!normCanon && normDefault === normCanon)
+    || (!!normRepoId && normDefault === normRepoId)
+  );
+}
+
+function resetHfInspectBtnUI() {
+  const btn = $("btnInspectHf");
+  const quickRefreshBtn = $("btnHfQuickRefresh");
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = (btn.dataset && btn.dataset.idleText) || "解析仓库模型";
+  }
+  if (quickRefreshBtn) quickRefreshBtn.disabled = false;
+}
+
+function invalidateHfInspect() {
+  state.hfInspectSeq += 1;
+  state.hfInspectLoading = false;
+  state.hfInspectTargetUrl = "";
+  state.hfInspectSource = "";
+  state.hfInspect = null;
+  state.hfSelectedFiles.clear();
+  if ($("hfInspectBox")) $("hfInspectBox").classList.add("hidden");
+  resetHfInspectBtnUI();
+}
+
+function syncHfQuickRepoLabel() {
+  const badge = $("hfQuickRepoLabel");
+  if (!badge) return;
+  const repoUrl = getConfiguredHfRepo();
+  badge.textContent = formatHfRepoShort(repoUrl);
+  badge.title = repoUrl || "在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址";
+}
+
+function syncHfQuickUI() {
+  const chk = $("chkHfQuickDownload");
+  const body = $("hfQuickBody");
+  const sel = $("hfQuickModelSelect");
+  const statusEl = $("hfQuickStatus");
+  syncHfQuickRepoLabel();
+  if (body && chk) body.classList.toggle("hidden", !chk.checked);
+  if (!sel || !statusEl) return;
+
+  const repoUrl = getConfiguredHfRepo();
+  if (state.hfInspectLoading) {
+    const loadingTarget = state.hfInspectTargetUrl || repoUrl || $("hfRepoUrl")?.value || "";
+    populateSelect(sel, [{ value: "", label: "正在读取 Hugging Face 仓库模型..." }], "");
+    sel.disabled = true;
+    statusEl.textContent = `正在解析仓库 ${formatHfRepoShort(loadingTarget)} ...`;
+    return;
+  }
+
+  const data = hfInspectMatchesDefaultRepo() ? state.hfInspect : null;
+  if (!data) {
+    sel.disabled = true;
+    if (!repoUrl) {
+      populateSelect(sel, [{ value: "", label: "请先在 ⚙ 设置填写默认 Hugging Face 仓库地址" }], "");
+      statusEl.textContent = "尚未配置默认仓库地址，点右上角【改仓库】或在下方展开手动粘贴。";
+    } else {
+      populateSelect(sel, [{ value: "", label: "点【刷新仓库】加载模型列表" }], "");
+      statusEl.textContent = `默认仓库：${formatHfRepoShort(repoUrl)}（点击【刷新仓库】解析模型列表）`;
+    }
+    return;
+  }
+
+  const allFiles = data.files || [];
+  const mainFiles = allFiles.filter((f) => f.ext === ".pth" || f.ext === ".zip");
+  const options = mainFiles.length
+    ? [{ value: "", label: "— 请选择要下载的仓库模型 —" }]
+    : [{ value: "", label: "仓库内未找到 .pth / .zip 模型文件" }];
+  for (const f of mainFiles) {
+    const tags = [];
+    if (f.path === data.recommended_pth) tags.push("★ 推荐");
+    if (f.is_training_weight) tags.push("训练权重");
+    const suffix = tags.length ? ` [${tags.join(" · ")}]` : "";
+    options.push({ value: f.path, label: `${f.path} (${f.size_mb} MB)${suffix}` });
+  }
+
+  const checkedMains = mainFiles.filter((f) => state.hfSelectedFiles.has(f.path));
+  let curVal = "";
+  if (checkedMains.length === 1) {
+    curVal = checkedMains[0].path;
+  } else if (checkedMains.length > 1) {
+    options.push({ value: "__custom__", label: `— 已自定义多选 ${checkedMains.length} 个模型 —` });
+    curVal = "__custom__";
+  }
+  populateSelect(sel, options, curVal);
+  sel.disabled = mainFiles.length === 0;
+
+  const checkedIdxs = allFiles.filter((f) => f.ext === ".index" && state.hfSelectedFiles.has(f.path));
+  const targetFolder = ($("hfTargetFolder")?.value || data.suggested_folder_name || "").trim();
+  if (checkedMains.length === 1) {
+    const picked = checkedMains[0];
+    const idxInfo = picked.ext === ".zip"
+      ? "ZIP 压缩包（下载后自动解压）"
+      : checkedIdxs.length
+        ? `已自动配对索引：${checkedIdxs.map((f) => f.name || f.path.split("/").pop()).join(", ")}`
+        : "未发现同目录 .index（仅下载 .pth）";
+    statusEl.textContent = `${idxInfo} · 目标目录：ApplioBackup/${targetFolder || "-"}/`;
+  } else if (checkedMains.length > 1) {
+    statusEl.textContent = `已自定义选中 ${state.hfSelectedFiles.size} 个文件 · 目标目录：ApplioBackup/${targetFolder || "-"}/`;
+  } else {
+    statusEl.textContent = `共解析到 ${mainFiles.length} 个可选模型，请选择后再点击【下载所选模型到云盘】。`;
+  }
+}
+
 function updateHfImportBtnState() {
   const btn = $("btnImportHf");
   const hint = $("hfColabLoginHint");
-  if (!btn) return;
+  const quickBtn = $("btnHfQuickImport");
+  const quickHint = $("hfQuickLoginHint");
   const running = !!(state.activeJob && state.activeJob.status === "running");
   const loggedIn = !!state.status?.logged_in;
   const count = state.hfSelectedFiles.size;
+  const blocked = running || !loggedIn || !!state.status?.pending_auth || count === 0;
   if (hint) hint.classList.toggle("hidden", loggedIn);
-  btn.textContent = count > 0 ? `Colab 直拉到云盘 (${count})` : "Colab 直拉到云盘";
-  btn.disabled = running || !loggedIn || !!state.status?.pending_auth || count === 0;
+  if (quickHint) quickHint.classList.toggle("hidden", loggedIn);
+  if (btn) {
+    btn.textContent = count > 0 ? `Colab 直拉到云盘 (${count})` : "Colab 直拉到云盘";
+    btn.disabled = blocked;
+  }
+  if (quickBtn) {
+    const quickReady = hfInspectMatchesDefaultRepo();
+    quickBtn.textContent = (quickReady && count > 0) ? `下载所选模型到云盘 (${count})` : "下载所选模型到云盘";
+    quickBtn.disabled = blocked || state.hfInspectLoading || !quickReady;
+  }
 }
 
 function syncHfDropdownsFromSelection() {
@@ -1565,6 +1967,7 @@ function syncHfDropdownsFromSelection() {
     idxVal = "__custom__";
   }
   populateSelect($("hfIndexSelect"), idxOptions, idxVal);
+  syncHfQuickUI();
 }
 
 function renderHfFileList() {
@@ -1625,24 +2028,49 @@ function renderHfFileList() {
   updateHfImportBtnState();
 }
 
-async function inspectHfRepo() {
-  const repoUrl = $("hfRepoUrl").value.trim();
-  if (!repoUrl) return toast("请先粘贴 Hugging Face 仓库地址", "err");
+async function inspectHfRepo(explicitRepoUrl = "", source = "") {
+  const override = typeof explicitRepoUrl === "string" ? explicitRepoUrl.trim() : "";
+  const inspectSource = source || (override ? "quick" : "advanced");
+  const repoUrl = override || ($("hfRepoUrl")?.value || getConfiguredHfRepo()).trim();
+  if (!repoUrl) {
+    syncHfQuickUI();
+    return toast("请先在 ⚙ 设置填写默认 Hugging Face 仓库地址，或展开下方粘贴链接", "err");
+  }
+  if ($("hfRepoUrl")) {
+    const curAdvanced = $("hfRepoUrl").value.trim();
+    if (inspectSource === "advanced" || !curAdvanced || curAdvanced === (state.lastConfigHfRepo || "")) {
+      $("hfRepoUrl").value = repoUrl;
+    }
+  }
   const btn = $("btnInspectHf");
-  const prevText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "解析中...";
+  const quickRefreshBtn = $("btnHfQuickRefresh");
+  if (btn && btn.dataset && !btn.dataset.idleText) {
+    btn.dataset.idleText = btn.textContent || "解析仓库模型";
+  }
+  const reqSeq = ++state.hfInspectSeq;
+  state.hfInspectLoading = true;
+  state.hfInspectTargetUrl = repoUrl;
+  state.hfInspectSource = inspectSource;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "解析中...";
+  }
+  if (quickRefreshBtn) quickRefreshBtn.disabled = true;
+  syncHfQuickUI();
+  updateHfImportBtnState();
   try {
     const data = await api("/api/hf/inspect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ repo_url: repoUrl }),
     });
+    if (reqSeq !== state.hfInspectSeq) return;
     state.hfInspect = data;
     state.hfFolderFilter = "";
     state.hfSelectedFiles = new Set(data.recommended_files || []);
     $("hfInspectBox").classList.remove("hidden");
-    $("hfTargetFolder").value = data.suggested_folder_name || "";
+    const recMain = (data.files || []).find((f) => f.path === data.recommended_pth);
+    $("hfTargetFolder").value = recMain ? suggestFolderForHfFile(recMain, data) : (data.suggested_folder_name || "");
 
     const pthCnt = data.files.filter((f) => f.ext === ".pth" && !f.is_training_weight).length;
     const idxCnt = data.files.filter((f) => f.ext === ".index").length;
@@ -1668,18 +2096,32 @@ async function inspectHfRepo() {
       folderWrap.classList.add("hidden");
     }
 
+    state.hfInspectLoading = false;
     renderHfFileList();
     toast(`解析完成，已为你预选推荐模型（共 ${state.hfSelectedFiles.size} 个文件）`);
   } catch (err) {
+    if (reqSeq !== state.hfInspectSeq) return;
+    state.hfInspectLoading = false;
+    syncHfQuickUI();
+    updateHfImportBtnState();
     toast(err.message, "err");
   } finally {
-    btn.disabled = false;
-    btn.textContent = prevText;
+    if (reqSeq === state.hfInspectSeq) {
+      state.hfInspectLoading = false;
+      state.hfInspectTargetUrl = "";
+      state.hfInspectSource = "";
+      resetHfInspectBtnUI();
+      syncHfQuickUI();
+      updateHfImportBtnState();
+    }
   }
 }
 
-async function importHfModels() {
+async function importHfModels(requireDefaultRepo = false) {
   if (state.inFlightAction) return;
+  if (requireDefaultRepo === true && !hfInspectMatchesDefaultRepo()) {
+    return toast("请先点击【刷新仓库】加载默认 Hugging Face 仓库模型", "err");
+  }
   if (!state.hfInspect) return toast("请先点击【解析仓库模型】", "err");
   if (!state.status?.logged_in) return toast("请先点击顶部或设置中的【登录 Colab 账号】", "err");
   const folderName = $("hfTargetFolder").value.trim();
@@ -1687,6 +2129,7 @@ async function importHfModels() {
   const files = Array.from(state.hfSelectedFiles);
   if (!files.length) return toast("请至少选择一个要下载的 .pth / .index / .zip 文件", "err");
 
+  const usedUrl = (state.hfInspect.input_url || state.hfInspect.canonical_url || "").trim();
   state.inFlightAction = true;
   resetProgressCtx("hf_import", 1, 1);
   try {
@@ -1694,7 +2137,7 @@ async function importHfModels() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        repo_url: $("hfRepoUrl").value.trim() || state.hfInspect.canonical_url,
+        repo_url: usedUrl,
         folder_name: folderName,
         files,
         revision: state.hfInspect.revision || "main",
@@ -1703,8 +2146,13 @@ async function importHfModels() {
         auto_stop: false,
       }),
     });
-    if (state.config) state.config.hf_model_repo = $("hfRepoUrl").value.trim();
-    if ($("cfgHfRepo")) $("cfgHfRepo").value = $("hfRepoUrl").value.trim();
+    if (state.config) state.config.hf_model_repo = usedUrl;
+    state.lastConfigHfRepo = usedUrl;
+    if ($("cfgHfRepo")) $("cfgHfRepo").value = usedUrl;
+    if ($("hfRepoUrl")) $("hfRepoUrl").value = usedUrl;
+    syncHfQuickRepoLabel();
+    syncHfQuickUI();
+    updateHfImportBtnState();
     toast(`已启动 Colab 从 Hugging Face 拉取 ${files.length} 个文件到 ApplioBackup/${folderName}/`);
   } catch (err) {
     toast(err.message, "err");
@@ -1978,15 +2426,6 @@ function renderOutputs(skipStatusSync = false) {
     const actions = document.createElement("div");
     actions.className = "output-actions";
 
-    const previewBtn = document.createElement("button");
-    previewBtn.type = "button";
-    previewBtn.className = "btn btn-ghost btn-xs preview-btn";
-    previewBtn.dataset.previewKind = "output";
-    previewBtn.dataset.previewKey = f.filename;
-    previewBtn.textContent = "▶ 试听";
-    previewBtn.onclick = () => togglePreviewAudio("output", f.filename, f.filename, title);
-    actions.appendChild(previewBtn);
-
     const sizeEl = document.createElement("span");
     sizeEl.className = "output-size";
     sizeEl.textContent = `${f.size_mb} MB`;
@@ -1995,7 +2434,6 @@ function renderOutputs(skipStatusSync = false) {
     div.appendChild(actions);
     list.appendChild(div);
   }
-  syncPreviewButtonsUI("output");
   if (!skipStatusSync) renderStatus(state.status, state.activeJob);
 }
 
@@ -2101,15 +2539,33 @@ function syncConfigToUI(isInitial = false) {
   $("cfgDerevDir").value = cfg.folders.dereverb_dir;
   $("cfgOutDir").value = cfg.folders.output_dir;
   $("cfgApplioDir").value = cfg.folders.applio_backup_dir;
-  $("cfgHfRepo").value = cfg.hf_model_repo || "";
-  if ($("hfRepoUrl") && !$("hfRepoUrl").value.trim() && cfg.hf_model_repo) {
-    $("hfRepoUrl").value = cfg.hf_model_repo;
+  const prevCfgRepo = state.lastConfigHfRepo || "";
+  const nextCfgRepo = (cfg.hf_model_repo || "").trim();
+  state.lastConfigHfRepo = nextCfgRepo;
+  $("cfgHfRepo").value = nextCfgRepo;
+  if ($("hfRepoUrl")) {
+    const curInput = $("hfRepoUrl").value.trim();
+    if ((!curInput || curInput === prevCfgRepo) && nextCfgRepo) {
+      $("hfRepoUrl").value = nextCfgRepo;
+    } else if (!nextCfgRepo && curInput === prevCfgRepo) {
+      $("hfRepoUrl").value = "";
+    }
   }
+  if (!isInitial && prevCfgRepo !== nextCfgRepo) {
+    invalidateHfInspect();
+    if ($("chkHfQuickDownload")?.checked && nextCfgRepo) {
+      inspectHfRepo(nextCfgRepo);
+    }
+  } else if (isInitial && $("chkHfQuickDownload")?.checked && nextCfgRepo && !state.hfInspect && !state.hfInspectLoading) {
+    inspectHfRepo(nextCfgRepo);
+  }
+  if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
+  syncDriveFolderHints();
+  syncHfQuickUI();
+  updateHfImportBtnState();
   $("cfgClientId").value = cfg.rclone_client_id || "";
   $("cfgClientSecret").value = "";
   $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
-
-  if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
 }
 
 function applyPresetToGroup(group, presetName) {
@@ -2280,26 +2736,102 @@ function bindEvents() {
     }
   };
 
-  $("btnSubmitAuth").onclick = async () => {
-    const val = $("authCodeInput").classList.contains("hidden") ? "" : $("authCodeInput").value;
-    try {
-      await api("/api/auth/submit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value: val }),
-      });
-      toast("已提交确认，等待挂载完成...");
-    } catch (err) {
-      toast(err.message, "err");
+  $("authBannerLink").onclick = () => markAuthLinkOpened();
+  if ($("authBannerLinkQuick")) $("authBannerLinkQuick").onclick = () => markAuthLinkOpened();
+
+  $("btnSubmitAuth").onclick = () => submitAuthConfirmation(false);
+  if ($("btnSubmitAuthQuick")) $("btnSubmitAuthQuick").onclick = () => submitAuthConfirmation(false);
+  $("authCodeInput").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitAuthConfirmation(false);
     }
   };
 
-  $("btnCancelAuth").onclick = async () => {
+  const buildAuthFallback = () => (
+    state.authWatch.url
+      ? {
+          kind: state.authWatch.kind,
+          url: state.authWatch.url,
+          prompt_id: state.authWatch.key,
+          message: state.authWatch.message,
+          auto_probe_remaining: state.authWatch.autoProbeRemaining,
+        }
+      : null
+  );
+  if ($("btnMinimizeAuth")) {
+    $("btnMinimizeAuth").onclick = () => {
+      state.authWatch.minimized = true;
+      renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+    };
+  }
+  const expandAuthModal = () => {
+    state.authWatch.minimized = false;
+    renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+  };
+  if ($("btnExpandAuthModal")) $("btnExpandAuthModal").onclick = expandAuthModal;
+  if ($("btnJobAuthResume")) $("btnJobAuthResume").onclick = expandAuthModal;
+
+  const pauseAutoAuth = () => {
+    clearAuthWatchTimers();
+    state.authWatch.autoPaused = true;
+    syncAuthAutoUI();
+  };
+  const nowAutoAuth = () => submitAuthConfirmation(true);
+  if ($("btnPauseAutoAuth")) $("btnPauseAutoAuth").onclick = pauseAutoAuth;
+  if ($("btnPauseAutoAuthQuick")) $("btnPauseAutoAuthQuick").onclick = pauseAutoAuth;
+  if ($("btnNowAutoAuth")) $("btnNowAutoAuth").onclick = nowAutoAuth;
+  if ($("btnNowAutoAuthQuick")) $("btnNowAutoAuthQuick").onclick = nowAutoAuth;
+
+  const doCancelAuth = async () => {
+    clearAuthWatchTimers();
+    const cancelGen = state.authWatch.generation;
+    const cancelledKey = getAuthPromptKey(state.status?.pending_auth) || state.authWatch.key;
     await api("/api/auth/cancel", { method: "POST" }).catch(() => {});
-    if (state.status) state.status.pending_auth = null;
-    renderAuthBanner(null);
+    if (state.authWatch.generation !== cancelGen) {
+      renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+      updateGuideAndFocus();
+      return;
+    }
+    const curKey = getAuthPromptKey(state.status?.pending_auth);
+    if (state.status && curKey && curKey === cancelledKey) {
+      state.status.pending_auth = null;
+    }
+    renderAuthBanner(state.status?.pending_auth || null);
     updateGuideAndFocus();
   };
+  $("btnCancelAuth").onclick = doCancelAuth;
+  if ($("btnCancelAuthQuick")) $("btnCancelAuthQuick").onclick = doCancelAuth;
+
+  window.addEventListener("blur", () => {
+    handleAuthLeavePage();
+  });
+  window.addEventListener("focus", () => {
+    handleAuthReturnToPage();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      handleAuthLeavePage();
+    } else {
+      handleAuthReturnToPage();
+    }
+  });
+
+  const topbar = typeof document.querySelector === "function" ? document.querySelector(".topbar") : null;
+  const syncTopbarHeight = () => {
+    if (!topbar || !document.documentElement?.style?.setProperty) return;
+    const h = Math.ceil(
+      typeof topbar.getBoundingClientRect === "function"
+        ? topbar.getBoundingClientRect().height
+        : (topbar.offsetHeight || 0)
+    );
+    if (h > 0) document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+  };
+  syncTopbarHeight();
+  if (topbar && typeof ResizeObserver === "function") {
+    new ResizeObserver(syncTopbarHeight).observe(topbar);
+  }
+  window.addEventListener("resize", syncTopbarHeight);
 
   $("btnStartSession").onclick = async () => {
     try {
@@ -2347,56 +2879,6 @@ function bindEvents() {
 
   $("btnGpuGuardStop").onclick = () => $("btnStopSession").click();
 
-  for (const kind of ["dry", "output"]) {
-    const refs = getPreviewRefs(kind);
-    if (refs.closeBtn) {
-      refs.closeBtn.onclick = () => stopPreview(kind);
-    }
-    if (refs.audioEl) {
-      refs.audioEl.addEventListener("play", () => {
-        notifyUserActivity();
-        const slot = state.preview[kind];
-        slot.loading = false;
-        slot.playing = true;
-        if (refs.statusEl) refs.statusEl.textContent = "播放中（支持拖拽进度条快进）";
-        syncPreviewButtonsUI(kind);
-      });
-      refs.audioEl.addEventListener("pause", () => {
-        const slot = state.preview[kind];
-        slot.playing = false;
-        if (!slot.loading && refs.statusEl && slot.key) {
-          refs.statusEl.textContent = refs.audioEl.ended ? "播放结束" : "已暂停";
-        }
-        syncPreviewButtonsUI(kind);
-      });
-      refs.audioEl.addEventListener("waiting", () => {
-        const slot = state.preview[kind];
-        if (slot.key) {
-          slot.loading = true;
-          syncPreviewButtonsUI(kind);
-        }
-      });
-      refs.audioEl.addEventListener("canplay", () => {
-        const slot = state.preview[kind];
-        if (slot.loading) {
-          slot.loading = false;
-          syncPreviewButtonsUI(kind);
-        }
-      });
-      refs.audioEl.addEventListener("seeking", () => {
-        notifyUserActivity();
-      });
-      refs.audioEl.addEventListener("error", () => {
-        const slot = state.preview[kind];
-        if (!slot.key) return;
-        slot.loading = false;
-        slot.playing = false;
-        if (refs.statusEl) refs.statusEl.textContent = "音频解码失败";
-        syncPreviewButtonsUI(kind);
-      });
-    }
-  }
-
   window.addEventListener("beforeunload", (e) => {
     const running = !!(state.activeJob && state.activeJob.status === "running");
     const gpuOnline = !!(state.status?.session_active || state.status?.gpu_active);
@@ -2432,12 +2914,97 @@ function bindEvents() {
   $("btnRunUvr").onclick = runUvr;
   $("btnSaveGrouping").onclick = saveGenderGrouping;
   $("btnLoadApplioModels").onclick = () => loadApplioModels(false, true);
-  $("btnInspectHf").onclick = inspectHfRepo;
+  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "", "advanced");
+  if ($("chkHfQuickDownload")) {
+    $("chkHfQuickDownload").addEventListener("change", (e) => {
+      const checked = !!e.target.checked;
+      syncHfQuickUI();
+      if (!checked) return;
+      if (!state.config) return;
+      const defaultRepo = getConfiguredHfRepo();
+      if (!defaultRepo) {
+        toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
+        return;
+      }
+      if (!hfInspectMatchesDefaultRepo()) {
+        inspectHfRepo(defaultRepo);
+      }
+    });
+  }
+  if ($("hfQuickModelSelect")) {
+    $("hfQuickModelSelect").addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val === "__custom__" || !hfInspectMatchesDefaultRepo()) return;
+      const allFiles = state.hfInspect.files || [];
+      for (const f of allFiles) {
+        if (f.ext === ".pth" || f.ext === ".zip" || f.ext === ".index") {
+          state.hfSelectedFiles.delete(f.path);
+        }
+      }
+      if (val) {
+        const picked = allFiles.find((f) => f.path === val);
+        state.hfSelectedFiles.add(val);
+        if (picked) {
+          const matchedIdx = findMatchingHfIndex(
+            picked,
+            allFiles,
+            state.hfInspect.recommended_index,
+            state.hfInspect.recommended_pth || ""
+          );
+          if (matchedIdx) state.hfSelectedFiles.add(matchedIdx.path);
+          if ($("hfTargetFolder")) {
+            $("hfTargetFolder").value = suggestFolderForHfFile(picked, state.hfInspect);
+          }
+        }
+      }
+      renderHfFileList();
+    });
+  }
+  if ($("btnHfQuickRefresh")) {
+    $("btnHfQuickRefresh").onclick = () => {
+      const defaultRepo = getConfiguredHfRepo();
+      if (!defaultRepo) {
+        syncHfQuickUI();
+        return toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
+      }
+      return inspectHfRepo(defaultRepo);
+    };
+  }
+  if ($("btnHfQuickImport")) $("btnHfQuickImport").onclick = () => importHfModels(true);
+  if ($("btnHfQuickOpenSettings")) {
+    $("btnHfQuickOpenSettings").onclick = () => {
+      $("settingsModal").classList.remove("hidden");
+      if ($("cfgHfRepo")) $("cfgHfRepo").focus();
+    };
+  }
+  if ($("btnHfQuickMore")) {
+    $("btnHfQuickMore").onclick = () => {
+      const details = $("modelImportDetails");
+      if (details) {
+        details.open = !details.open;
+        if (details.open && $("hfRepoUrl")) $("hfRepoUrl").focus();
+      }
+    };
+  }
+  if ($("hfTargetFolder")) {
+    $("hfTargetFolder").addEventListener("input", () => syncHfQuickUI());
+  }
   $("hfRepoUrl").addEventListener("input", () => {
-    if (state.hfInspect && $("hfRepoUrl").value.trim() !== (state.hfInspect.input_url || "")) {
-      state.hfInspect = null;
-      state.hfSelectedFiles.clear();
-      $("hfInspectBox").classList.add("hidden");
+    const cur = $("hfRepoUrl").value.trim();
+    const inspectedUrl = (state.hfInspect?.input_url || "").trim();
+    const quickInFlight = state.hfInspectLoading && (
+      state.hfInspectSource === "quick"
+      || (
+        state.hfInspectSource !== "advanced"
+        && state.hfInspectTargetUrl
+        && normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getConfiguredHfRepo())
+        && cur !== state.hfInspectTargetUrl
+      )
+    );
+    if (quickInFlight) return;
+    if (state.hfInspectLoading || (state.hfInspect && cur !== inspectedUrl)) {
+      invalidateHfInspect();
+      syncHfQuickUI();
       updateHfImportBtnState();
     }
   });
@@ -2486,7 +3053,7 @@ function bindEvents() {
     state.hfSelectedFiles.clear();
     renderHfFileList();
   };
-  $("btnImportHf").onclick = importHfModels;
+  $("btnImportHf").onclick = () => importHfModels(false);
   $("btnUploadModel").onclick = uploadModelFiles;
   $("btnRunApplio").onclick = runApplio;
   $("btnRefreshOutputs").onclick = () => loadOutputs(false);

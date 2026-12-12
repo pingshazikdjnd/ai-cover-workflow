@@ -29,7 +29,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
@@ -100,6 +99,7 @@ async def lifespan(_app: FastAPI):
     _last_activity_ts = time.monotonic()
     _no_client_idle_since = None
     _idle_warning_stage = 0
+    _active_drive_read_tasks.clear()
     loop = asyncio.get_running_loop()
     saved_signal_handlers: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
@@ -272,6 +272,7 @@ _no_client_idle_since: Optional[float] = None
 _idle_warning_stage: int = 0
 _idle_reaper_task: Optional[asyncio.Task[Any]] = None
 _last_mismatch_log_pair: Optional[tuple[int, str, str]] = None
+_active_drive_read_tasks: dict[str, tuple[asyncio.Task[Any], list[bool], asyncio.Event]] = {}
 
 
 def touch_activity() -> None:
@@ -631,6 +632,8 @@ UVR_MODEL_CHOICES = {
 
 class AuthSubmitRequest(BaseModel):
     value: str = ""
+    auto: bool = False
+    prompt_id: str = ""
 
 
 class SessionStartRequest(BaseModel):
@@ -888,8 +891,6 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
         ):
             if hasattr(gdrive, "bump_workspace_epoch"):
                 gdrive.bump_workspace_epoch()
-            if hasattr(gdrive, "invalidate_preview_cache"):
-                gdrive.invalidate_preview_cache()
     if old_cfg.session_name != saved.session_name or old_cfg.folders.drive_root != saved.folders.drive_root:
         colab.drive_mounted = False
     if (
@@ -1106,7 +1107,12 @@ async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
 
 @app.post("/api/auth/submit")
 async def auth_submit(req: AuthSubmitRequest) -> dict[str, Any]:
-    return await colab.submit_auth_input(req.value)
+    kwargs: dict[str, Any] = {}
+    if _supports_kwarg(colab.submit_auth_input, "auto"):
+        kwargs["auto"] = req.auto
+    if _supports_kwarg(colab.submit_auth_input, "prompt_id"):
+        kwargs["prompt_id"] = req.prompt_id
+    return await colab.submit_auth_input(req.value, **kwargs)
 
 
 @app.post("/api/auth/cancel")
@@ -1263,25 +1269,132 @@ async def cancel_job() -> dict[str, Any]:
     return {"ok": True, "killed": killed}
 
 
+async def _run_cancellable_drive_read(
+    request: Request,
+    coro: Any,
+    *,
+    cancel_detail: str,
+    supersede_key: Optional[str] = None,
+    cleanup_timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Runs a Drive read coroutine, cancelling it on client disconnect or superseding request."""
+    loop = asyncio.get_running_loop()
+    if supersede_key:
+        prev = _active_drive_read_tasks.get(supersede_key)
+        if prev is not None:
+            prev_task, prev_superseded, prev_cancel_event = prev
+            if not prev_task.done() and prev_task.get_loop() is loop:
+                prev_superseded[0] = True
+                prev_cancel_event.set()
+
+    task = asyncio.create_task(coro)
+    superseded = [False]
+    cancel_event = asyncio.Event()
+    if supersede_key:
+        _active_drive_read_tasks[supersede_key] = (task, superseded, cancel_event)
+    disconnected = False
+    cancel_sent = False
+
+    def _cancel_task_once() -> None:
+        nonlocal cancel_sent
+        if not cancel_sent and not task.done():
+            cancel_sent = True
+            task.cancel()
+
+    async def _watch_disconnect() -> None:
+        nonlocal disconnected
+        while not task.done():
+            try:
+                if await request.is_disconnected():
+                    disconnected = True
+                    cancel_event.set()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    cancel_waiter = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {task, cancel_waiter},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_waiter in done or disconnected or superseded[0]:
+            _cancel_task_once()
+            await _wait_task_handle_release(task, cleanup_timeout)
+            raise HTTPException(status_code=499, detail=cancel_detail)
+        res = task.result()
+        if await request.is_disconnected():
+            disconnected = True
+            raise HTTPException(status_code=499, detail=cancel_detail)
+        return res
+    except asyncio.CancelledError:
+        _cancel_task_once()
+        await _wait_task_handle_release(task, cleanup_timeout)
+        if disconnected or superseded[0]:
+            raise HTTPException(status_code=499, detail=cancel_detail)
+        raise
+    finally:
+        if supersede_key and _active_drive_read_tasks.get(supersede_key) == (task, superseded, cancel_event):
+            _active_drive_read_tasks.pop(supersede_key, None)
+        for helper_task in (watcher, cancel_waiter):
+            if not helper_task.done():
+                helper_task.cancel()
+            helper_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        if disconnected or superseded[0] or not task.done():
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
+def _scoped_supersede_key(request: Request, base_key: str) -> Optional[str]:
+    headers = getattr(request, "headers", None)
+    raw_cid = (headers.get("x-client-id") or "").strip() if headers is not None else ""
+    if raw_cid:
+        return f"{base_key}:{raw_cid[:64]}"
+    return None
+
+
 @app.get("/api/drive/batches")
-async def list_drive_batches(manual: bool = False) -> dict[str, Any]:
+async def list_drive_batches(request: Request, manual: bool = False) -> dict[str, Any]:
     cfg = load_config()
     try:
-        if _supports_kwarg(gdrive.list_batches, "manual"):
-            return await gdrive.list_batches(cfg, manual=manual)
-        return await gdrive.list_batches(cfg)
+        coro = (
+            gdrive.list_batches(cfg, manual=manual)
+            if _supports_kwarg(gdrive.list_batches, "manual")
+            else gdrive.list_batches(cfg)
+        )
+        return await _run_cancellable_drive_read(
+            request,
+            coro,
+            cancel_detail="刷新批次列表请求已取消",
+            supersede_key=_scoped_supersede_key(request, "list_batches"),
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/drive/batch-detail")
-async def get_drive_batch_detail(batch_name: str, manual: bool = False) -> dict[str, Any]:
+async def get_drive_batch_detail(request: Request, batch_name: str, manual: bool = False) -> dict[str, Any]:
     clean_batch = _validate_single_folder_name(batch_name, "批次文件夹名")
     cfg = load_config()
     try:
-        if _supports_kwarg(gdrive.get_batch_detail, "manual"):
-            return await gdrive.get_batch_detail(cfg, clean_batch, manual=manual)
-        return await gdrive.get_batch_detail(cfg, clean_batch)
+        coro = (
+            gdrive.get_batch_detail(cfg, clean_batch, manual=manual)
+            if _supports_kwarg(gdrive.get_batch_detail, "manual")
+            else gdrive.get_batch_detail(cfg, clean_batch)
+        )
+        return await _run_cancellable_drive_read(
+            request,
+            coro,
+            cancel_detail="读取批次详情请求已取消",
+            supersede_key=_scoped_supersede_key(request, "batch_detail"),
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1803,7 +1916,21 @@ async def _verify_remote_and_auto_stop(
                 job_id=job_id,
             )
             return
-        verified = await gdrive.wait_for_remote_files(cfg, remote_dir, written_files, job_id=job_id)
+        if remote_dir.strip("/"):
+            dir_count = 1
+        else:
+            dir_count = len(
+                {
+                    (rel.rsplit("/", 1)[0] if "/" in rel else "")
+                    for item in written_files
+                    for rel in [str(item.get("rel_path") or "").replace("\\", "/").strip("/")]
+                    if rel
+                }
+            )
+        verify_timeout = min(240.0, 180.0 + 15.0 * max(0, dir_count - 1))
+        verified = await gdrive.wait_for_remote_files(
+            cfg, remote_dir, written_files, timeout=verify_timeout, job_id=job_id
+        )
         if not verified:
             if not hub.is_cancelled(job_id):
                 hub.log(
@@ -1838,32 +1965,22 @@ async def run_uvr(req: UVRRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_uvr if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            written_files: list[dict[str, Any]] = []
-            outer_written_files: list[dict[str, Any]] = []
-            try:
-                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-                res = await colab.exec_json_script(
-                    cfg,
-                    COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
-                    {
-                        "folders": cfg.folders.model_dump(),
-                        "uvr": cfg.uvr.model_dump(),
-                        "batch_name": clean_batch,
-                        "overwrite": req.overwrite,
-                        "stages": req.stages,
-                    },
-                    job_id=job_id,
-                    stream_logs=True,
-                )
-                written_files = res.get("written_files") or []
-                outer_written_files = res.get("outer_written_files") or []
-            finally:
-                if written_files or req.overwrite:
-                    gdrive.invalidate_preview_cache(
-                        kind="dry",
-                        batch_name=clean_batch,
-                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
-                    )
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_uvr_pipeline.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "uvr": cfg.uvr.model_dump(),
+                    "batch_name": clean_batch,
+                    "overwrite": req.overwrite,
+                    "stages": req.stages,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
+            outer_written_files = res.get("outer_written_files") or []
             verify_files = list(written_files) + list(outer_written_files)
             await _verify_remote_and_auto_stop(
                 cfg,
@@ -2030,30 +2147,21 @@ async def run_applio(req: ApplioRunRequest) -> dict[str, Any]:
         auto_stop = cfg.auto_stop_after_applio if req.auto_stop is None else req.auto_stop
 
         async def _work(job_id: str) -> dict[str, Any]:
-            written_files: list[dict[str, Any]] = []
-            try:
-                await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
-                res = await colab.exec_json_script(
-                    cfg,
-                    COLAB_SCRIPTS_DIR / "run_applio_batch.py",
-                    {
-                        "folders": cfg.folders.model_dump(),
-                        "batch_name": clean_batch,
-                        "groups": [g.model_dump() for g in enabled_groups],
-                        "overwrite": req.overwrite,
-                        "append_model_name": req.append_model_name,
-                    },
-                    job_id=job_id,
-                    stream_logs=True,
-                )
-                written_files = res.get("written_files") or []
-            finally:
-                if written_files or req.overwrite:
-                    gdrive.invalidate_preview_cache(
-                        kind="output",
-                        batch_name=clean_batch,
-                        filenames=[str(w.get("rel_path") or "") for w in written_files] if written_files else None,
-                    )
+            await colab.ensure_ready(cfg, need_gpu=True, job_id=job_id)
+            res = await colab.exec_json_script(
+                cfg,
+                COLAB_SCRIPTS_DIR / "run_applio_batch.py",
+                {
+                    "folders": cfg.folders.model_dump(),
+                    "batch_name": clean_batch,
+                    "groups": [g.model_dump() for g in enabled_groups],
+                    "overwrite": req.overwrite,
+                    "append_model_name": req.append_model_name,
+                },
+                job_id=job_id,
+                stream_logs=True,
+            )
+            written_files = res.get("written_files") or []
             remote_dir = f"{cfg.folders.output_dir.strip('/')}/{clean_batch}"
             await _verify_remote_and_auto_stop(
                 cfg,
@@ -2077,85 +2185,6 @@ async def list_outputs(batch_name: str) -> dict[str, Any]:
         return await gdrive.list_outputs(cfg, clean_batch)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-
-
-@app.get("/api/drive/preview-audio")
-async def preview_audio(
-    request: Request,
-    kind: Literal["dry", "output"],
-    batch_name: str,
-    rel_path: str,
-) -> FileResponse:
-    touch_activity()
-    cfg = load_config()
-    used_pin = _supports_kwarg(gdrive.fetch_preview_audio, "pin_use")
-    if used_pin:
-        fetch_task = asyncio.create_task(
-            gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path, pin_use=True)
-        )
-    else:
-        fetch_task = asyncio.create_task(gdrive.fetch_preview_audio(cfg, kind, batch_name, rel_path))
-    disconnected = False
-
-    async def _watch_disconnect() -> None:
-        nonlocal disconnected
-        while not fetch_task.done():
-            try:
-                if await request.is_disconnected():
-                    disconnected = True
-                    if not fetch_task.done():
-                        fetch_task.cancel()
-                    return
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return
-            await asyncio.sleep(0.05)
-
-    watcher = asyncio.create_task(_watch_disconnect())
-    pinned_path: Optional[Path] = None
-    try:
-        local_path = await fetch_task
-        if not used_pin:
-            gdrive.acquire_preview_use(local_path)
-        pinned_path = local_path
-        if disconnected or await request.is_disconnected():
-            disconnected = True
-            raise asyncio.CancelledError()
-        resp = FileResponse(
-            local_path,
-            headers={"Cache-Control": "no-store"},
-            background=BackgroundTask(gdrive.release_preview_use, local_path),
-        )
-        pinned_path = None
-        return resp
-    except asyncio.CancelledError:
-        if not fetch_task.done():
-            fetch_task.cancel()
-        await _wait_task_handle_release(fetch_task, 5.0)
-        if (
-            used_pin
-            and pinned_path is None
-            and fetch_task.done()
-            and not fetch_task.cancelled()
-            and fetch_task.exception() is None
-        ):
-            gdrive.release_preview_use(fetch_task.result())
-        if disconnected:
-            raise HTTPException(status_code=499, detail="试听请求已取消")
-        raise
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        if pinned_path is not None:
-            gdrive.release_preview_use(pinned_path)
-        if not watcher.done():
-            watcher.cancel()
-        watcher.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
 
 @app.post("/api/local/pick-folder")
