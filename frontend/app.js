@@ -41,6 +41,20 @@ const state = {
   pendingApplioAutoStopSave: null,
   gpuIdleRemaining: null,
   lastKeepaliveSentAt: 0,
+  authWatch: {
+    key: "",
+    kind: "",
+    url: "",
+    message: "",
+    autoProbeRemaining: 0,
+    minimized: false,
+    openedAt: 0,
+    leftPage: false,
+    countdownTimer: null,
+    countdownLeft: 0,
+    submitting: false,
+    autoPaused: false,
+  },
   preview: {
     dry: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
     output: { key: "", relPath: "", batch: "", title: "", loading: false, playing: false, seq: 0, abort: null, cacheVer: 0 },
@@ -120,8 +134,10 @@ function renderJobCard() {
   const titleEl = $("jobCardTitle");
   const fill = $("jobProgressFill");
   const detailEl = $("jobProgressDetail");
+  const authRow = $("jobAuthActionRow");
 
   fill.classList.remove("indeterminate");
+  if (authRow) authRow.classList.add("hidden");
   if (!job) {
     card.className = "job-card job-idle";
     pill.className = "job-pill pill-idle";
@@ -137,15 +153,28 @@ function renderJobCard() {
   timeEl.textContent = job.finished_at ? `${job.created_at} → ${job.finished_at}` : `开始于 ${job.created_at}`;
 
   if (job.status === "running") {
-    card.className = "job-card job-running";
-    pill.className = "job-pill pill-running";
-    pill.textContent = state.jobProgress.percent != null ? `⏳ 进行中 ${state.jobProgress.percent}%` : "⏳ 进行中";
-    if (state.jobProgress.percent != null) {
-      fill.style.width = `${Math.max(4, Math.min(100, state.jobProgress.percent))}%`;
-    } else {
+    const pendingAuth = state.status?.pending_auth;
+    if (pendingAuth && pendingAuth.url) {
+      card.className = "job-card job-warn";
+      pill.className = "job-pill pill-warn";
+      pill.textContent = "⏸ 等待浏览器授权";
       fill.classList.add("indeterminate");
+      detailEl.textContent =
+        pendingAuth.kind === "drive"
+          ? "正在等待浏览器完成 Google Drive 挂载授权，授权后切回本页会自动继续。"
+          : "正在等待浏览器完成 Google 账号授权，完成后继续执行。";
+      if (authRow) authRow.classList.remove("hidden");
+    } else {
+      card.className = "job-card job-running";
+      pill.className = "job-pill pill-running";
+      pill.textContent = state.jobProgress.percent != null ? `⏳ 进行中 ${state.jobProgress.percent}%` : "⏳ 进行中";
+      if (state.jobProgress.percent != null) {
+        fill.style.width = `${Math.max(4, Math.min(100, state.jobProgress.percent))}%`;
+      } else {
+        fill.classList.add("indeterminate");
+      }
+      detailEl.textContent = state.jobProgress.detail || "正在执行，请稍候...";
     }
-    detailEl.textContent = state.jobProgress.detail || "正在执行，请稍候...";
   } else if (job.status === "succeeded") {
     const partial = !!job.result?.partial_failure;
     if (partial) {
@@ -584,33 +613,248 @@ function updateGuideAndFocus() {
   addGuideBtn("确认并开始翻唱", "btn-primary", runApplio);
 }
 
-function renderAuthBanner(pending) {
-  const banner = $("authBanner");
-  if (!pending || !pending.url) {
-    banner.classList.add("hidden");
+function clearAuthWatchTimers() {
+  if (state.authWatch.countdownTimer) {
+    clearInterval(state.authWatch.countdownTimer);
+    state.authWatch.countdownTimer = null;
+  }
+  state.authWatch.countdownLeft = 0;
+}
+
+function resetAuthWatch() {
+  clearAuthWatchTimers();
+  state.authWatch.key = "";
+  state.authWatch.kind = "";
+  state.authWatch.url = "";
+  state.authWatch.message = "";
+  state.authWatch.autoProbeRemaining = 0;
+  state.authWatch.minimized = false;
+  state.authWatch.openedAt = 0;
+  state.authWatch.leftPage = false;
+  state.authWatch.submitting = false;
+  state.authWatch.autoPaused = false;
+}
+
+function syncAuthAutoUI() {
+  const aw = state.authWatch;
+  const box = $("authAutoBox");
+  const text = $("authAutoText");
+  const actions = $("authAutoActions");
+  const submitBtn = $("btnSubmitAuth");
+  const submitQuick = $("btnSubmitAuthQuick");
+  if (!box || !text || !actions) return;
+
+  if (!aw.key || aw.kind === "oauth") {
+    box.classList.add("hidden");
+    actions.classList.add("hidden");
+    if (submitBtn) submitBtn.disabled = aw.submitting;
+    if (submitQuick) submitQuick.disabled = aw.submitting;
     return;
   }
-  banner.classList.remove("hidden");
-  $("authBannerLink").href = pending.url;
+
+  box.classList.remove("hidden");
+  actions.classList.add("hidden");
+  if (submitBtn) submitBtn.disabled = aw.submitting;
+  if (submitQuick) submitQuick.disabled = aw.submitting;
+
+  if (aw.kind === "rclone") {
+    text.textContent = aw.openedAt
+      ? "🔍 已打开 Google 授权页，点击“允许”后将自动回调完成，无需手动提交。"
+      : "点击下方按钮打开 Google 授权页并点“允许”，授权完成后窗口会自动关闭。";
+    return;
+  }
+
+  if (aw.submitting) {
+    text.textContent = "⏳ 正在校验 Google Drive 授权并继续挂载，请稍候...";
+    return;
+  }
+  if (aw.countdownTimer && aw.countdownLeft > 0) {
+    text.textContent = `⏱ 检测到你已返回控制台，${aw.countdownLeft} 秒后自动校验授权并继续挂载...`;
+    actions.classList.remove("hidden");
+    return;
+  }
+  if (aw.autoPaused) {
+    text.textContent = "已暂停本次自动检测，完成授权后请点击下方【2. 我已在浏览器点允许，继续挂载】。";
+    return;
+  }
+  if (aw.autoProbeRemaining <= 0) {
+    text.textContent = "请确认已在浏览器完成授权，然后点击下方【2. 我已在浏览器点允许，继续挂载】。";
+    return;
+  }
+  if (aw.openedAt) {
+    text.textContent = "🔍 已打开 Google 授权页：在浏览器点击“允许”并切回本页后，程序将自动继续挂载。";
+  } else {
+    text.textContent = "✨ 打开授权页完成“允许”后切回本页，程序会自动检测并继续挂载，无需手动返回点确认。";
+  }
+}
+
+async function submitAuthConfirmation(auto = false) {
+  const aw = state.authWatch;
+  if (aw.submitting) return;
+  clearAuthWatchTimers();
+  const input = $("authCodeInput");
+  const val = (!auto && input && !input.classList.contains("hidden")) ? input.value : "";
+  aw.submitting = true;
+  syncAuthAutoUI();
+  try {
+    const res = await api("/api/auth/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value: val, auto: !!auto }),
+    });
+    if (res && res.ok === false) {
+      aw.submitting = false;
+      syncAuthAutoUI();
+      if (!auto) toast(res.message || "提交确认失败", "err");
+      return;
+    }
+    toast(auto ? "已自动提交授权校验，等待挂载完成..." : "已提交确认，等待挂载完成...");
+  } catch (err) {
+    aw.submitting = false;
+    syncAuthAutoUI();
+    if (!auto) toast(err.message, "err");
+  }
+}
+
+function markAuthLinkOpened() {
+  const aw = state.authWatch;
+  if (!aw.key) return;
+  clearAuthWatchTimers();
+  aw.openedAt = Date.now();
+  aw.leftPage = false;
+  aw.autoPaused = false;
+  syncAuthAutoUI();
+}
+
+function scheduleAutoDriveSubmit() {
+  const aw = state.authWatch;
+  if (
+    aw.kind !== "drive"
+    || !aw.key
+    || !aw.openedAt
+    || !aw.leftPage
+    || aw.submitting
+    || aw.autoPaused
+    || aw.autoProbeRemaining <= 0
+    || aw.countdownTimer
+  ) {
+    return;
+  }
+  if (Date.now() - aw.openedAt < 1200) return;
+  aw.countdownLeft = 2;
+  syncAuthAutoUI();
+  aw.countdownTimer = setInterval(() => {
+    aw.countdownLeft -= 1;
+    if (aw.countdownLeft <= 0) {
+      clearAuthWatchTimers();
+      submitAuthConfirmation(true);
+    } else {
+      syncAuthAutoUI();
+    }
+  }, 1000);
+}
+
+function handleAuthReturnToPage() {
+  const aw = state.authWatch;
+  if (!aw.key || !aw.openedAt) return;
+  if (aw.kind === "drive") {
+    scheduleAutoDriveSubmit();
+  } else if (aw.kind === "rclone" && aw.leftPage) {
+    aw.leftPage = false;
+    refreshStatus();
+  }
+}
+
+function renderAuthBanner(pending) {
+  const banner = $("authBanner");
+  const modal = $("authModal");
+  if (!pending || !pending.url) {
+    resetAuthWatch();
+    if (banner) banner.classList.add("hidden");
+    if (modal) modal.classList.add("hidden");
+    renderJobCard();
+    return;
+  }
+
+  const kind = pending.kind || "drive";
+  const key = pending.prompt_id || `${kind}:${pending.url}`;
+  const isNewPrompt = key !== state.authWatch.key;
+  if (isNewPrompt) {
+    clearAuthWatchTimers();
+    const probeRem =
+      pending.auto_probe_remaining !== undefined ? Number(pending.auto_probe_remaining) : (kind === "drive" ? 3 : 0);
+    state.authWatch.key = key;
+    state.authWatch.kind = kind;
+    state.authWatch.url = pending.url;
+    state.authWatch.message = pending.message || "";
+    state.authWatch.autoProbeRemaining = probeRem;
+    state.authWatch.minimized = false;
+    // If backend re-prompted after an early auto-probe, user may switch back to the
+    // already-open Google tab without clicking link #1 again; arm leave/return watcher.
+    state.authWatch.openedAt = (kind === "drive" && probeRem > 0 && probeRem < 3) ? Date.now() : 0;
+    state.authWatch.leftPage = false;
+    state.authWatch.submitting = false;
+    state.authWatch.autoPaused = false;
+  } else if (pending.message) {
+    state.authWatch.message = pending.message;
+  }
+
+  const titleText =
+    kind === "rclone"
+      ? "Google Drive 直连授权（浏览器点允许即自动完成）"
+      : kind === "oauth"
+        ? "Colab Google 账号登录授权"
+        : "Colab GPU 挂载云盘授权（每次新开 GPU 仅需点一次）";
+  const badgeText =
+    kind === "rclone" ? "云盘直连授权" : kind === "oauth" ? "Colab 账号登录" : "需挂载 Google 云盘";
+  const hintText =
+    kind === "rclone"
+      ? "浏览器点击“允许”后会自动回调并关闭本弹窗"
+      : kind === "oauth"
+        ? "复制 Google 页面显示的授权码粘贴到上方并提交"
+        : "完成允许并切回本页后，程序将自动检测并继续挂载";
+
+  $("authBannerTitle").textContent = titleText;
   $("authBannerMsg").textContent = pending.message || "";
+  $("authBannerLink").href = pending.url;
+  if ($("authBannerLinkQuick")) $("authBannerLinkQuick").href = pending.url;
+  if ($("authModalBadge")) $("authModalBadge").textContent = badgeText;
+  if ($("authModalTitle")) $("authModalTitle").textContent = titleText;
+  if ($("authModalMsg")) $("authModalMsg").textContent = pending.message || "";
+  if ($("authModalHint")) $("authModalHint").textContent = hintText;
+
   const input = $("authCodeInput");
   const submitBtn = $("btnSubmitAuth");
-  if (pending.kind === "rclone") {
-    $("authBannerTitle").textContent = "Google Drive 直连授权（浏览器点允许即自动完成）";
+  const submitQuick = $("btnSubmitAuthQuick");
+  if (kind === "rclone") {
     input.classList.add("hidden");
     submitBtn.classList.add("hidden");
-  } else if (pending.kind === "oauth") {
-    $("authBannerTitle").textContent = "Colab Google 账号登录授权";
+    if (submitQuick) submitQuick.classList.add("hidden");
+  } else if (kind === "oauth") {
     input.classList.remove("hidden");
-    input.value = "";
+    if (isNewPrompt) input.value = "";
     submitBtn.classList.remove("hidden");
     submitBtn.textContent = "2. 提交授权码";
+    if (submitQuick) submitQuick.classList.add("hidden");
   } else {
-    $("authBannerTitle").textContent = "Colab GPU 挂载云盘授权（每次新开 GPU 仅需点一次）";
     input.classList.add("hidden");
     submitBtn.classList.remove("hidden");
     submitBtn.textContent = "2. 我已在浏览器点允许，继续挂载";
+    if (submitQuick) {
+      submitQuick.classList.remove("hidden");
+      submitQuick.textContent = "我已允许，继续挂载";
+    }
   }
+
+  if (state.authWatch.minimized) {
+    if (modal) modal.classList.add("hidden");
+    if (banner) banner.classList.remove("hidden");
+  } else {
+    if (banner) banner.classList.add("hidden");
+    if (modal) modal.classList.remove("hidden");
+  }
+  syncAuthAutoUI();
+  renderJobCard();
 }
 
 function formatRemainingTime(sec) {
@@ -2340,26 +2584,80 @@ function bindEvents() {
     }
   };
 
-  $("btnSubmitAuth").onclick = async () => {
-    const val = $("authCodeInput").classList.contains("hidden") ? "" : $("authCodeInput").value;
-    try {
-      await api("/api/auth/submit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value: val }),
-      });
-      toast("已提交确认，等待挂载完成...");
-    } catch (err) {
-      toast(err.message, "err");
+  $("authBannerLink").onclick = () => markAuthLinkOpened();
+  if ($("authBannerLinkQuick")) $("authBannerLinkQuick").onclick = () => markAuthLinkOpened();
+
+  $("btnSubmitAuth").onclick = () => submitAuthConfirmation(false);
+  if ($("btnSubmitAuthQuick")) $("btnSubmitAuthQuick").onclick = () => submitAuthConfirmation(false);
+  $("authCodeInput").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitAuthConfirmation(false);
     }
   };
 
-  $("btnCancelAuth").onclick = async () => {
+  const buildAuthFallback = () => (
+    state.authWatch.url
+      ? {
+          kind: state.authWatch.kind,
+          url: state.authWatch.url,
+          prompt_id: state.authWatch.key,
+          message: state.authWatch.message,
+          auto_probe_remaining: state.authWatch.autoProbeRemaining,
+        }
+      : null
+  );
+  if ($("btnMinimizeAuth")) {
+    $("btnMinimizeAuth").onclick = () => {
+      state.authWatch.minimized = true;
+      renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+    };
+  }
+  const expandAuthModal = () => {
+    state.authWatch.minimized = false;
+    renderAuthBanner(state.status?.pending_auth || buildAuthFallback());
+  };
+  if ($("btnExpandAuthModal")) $("btnExpandAuthModal").onclick = expandAuthModal;
+  if ($("btnJobAuthResume")) $("btnJobAuthResume").onclick = expandAuthModal;
+
+  if ($("btnPauseAutoAuth")) {
+    $("btnPauseAutoAuth").onclick = () => {
+      clearAuthWatchTimers();
+      state.authWatch.autoPaused = true;
+      syncAuthAutoUI();
+    };
+  }
+  if ($("btnNowAutoAuth")) {
+    $("btnNowAutoAuth").onclick = () => submitAuthConfirmation(true);
+  }
+
+  const doCancelAuth = async () => {
+    clearAuthWatchTimers();
     await api("/api/auth/cancel", { method: "POST" }).catch(() => {});
     if (state.status) state.status.pending_auth = null;
     renderAuthBanner(null);
     updateGuideAndFocus();
   };
+  $("btnCancelAuth").onclick = doCancelAuth;
+  if ($("btnCancelAuthQuick")) $("btnCancelAuthQuick").onclick = doCancelAuth;
+
+  window.addEventListener("blur", () => {
+    if (state.authWatch.key && state.authWatch.openedAt > 0) {
+      state.authWatch.leftPage = true;
+    }
+  });
+  window.addEventListener("focus", () => {
+    handleAuthReturnToPage();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (state.authWatch.key && state.authWatch.openedAt > 0) {
+        state.authWatch.leftPage = true;
+      }
+    } else {
+      handleAuthReturnToPage();
+    }
+  });
 
   $("btnStartSession").onclick = async () => {
     try {

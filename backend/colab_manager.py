@@ -189,6 +189,8 @@ class ColabManager:
         self.pending_auth: Optional[dict[str, Any]] = None
         self.drive_mounted: bool = False
         self._mount_in_progress: bool = False
+        self._last_drive_auth_submit_auto: bool = False
+        self._auth_prompt_seq: int = 0
         self._status_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._status_cache_is_synthetic: bool = False
         self._last_failed_status: Optional[tuple[float, dict[str, Any]]] = None
@@ -1121,19 +1123,30 @@ class ColabManager:
             "reused_existing": bool(captured_url.get("reused_existing")),
         }
 
-    async def submit_auth_input(self, value: str = "") -> dict[str, Any]:
+    async def submit_auth_input(self, value: str = "", *, auto: bool = False) -> dict[str, Any]:
         proc = self._auth_proc
         if not proc or proc.returncode is not None or proc.stdin is None:
             self._set_pending_auth(None)
             return {"ok": False, "message": "当前没有等待中的交互式授权进程。"}
+        if auto and (
+            not self._mount_in_progress
+            or not self.pending_auth
+            or self.pending_auth.get("kind") != "drive"
+        ):
+            return {"ok": False, "message": "当前未处于等待 Google Drive 挂载授权状态。"}
         payload = (value.strip() + "\n").encode("utf-8")
+        self._last_drive_auth_submit_auto = bool(auto and self._mount_in_progress)
         try:
             proc.stdin.write(payload)
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
+            self._last_drive_auth_submit_auto = False
             self._set_pending_auth(None)
             return {"ok": False, "message": "授权进程已关闭，请重新点击授权。"}
-        self.hub.log("已提交授权确认，等待 Colab CLI 完成校验...", level="info")
+        if auto:
+            self.hub.log("检测到你已返回控制台，正在自动校验 Google Drive 授权并继续挂载...", level="info")
+        else:
+            self.hub.log("已提交授权确认，等待 Colab CLI 完成校验...", level="info")
         return {"ok": True}
 
     async def logout(self, cfg: AppConfig) -> str:
@@ -1306,11 +1319,13 @@ class ColabManager:
         *,
         job_id: Optional[str] = None,
         retry_on_timeout: bool = True,
+        auto_probe_retries: int = 3,
         timeout: float = 300.0,
+        _prompt_notice: Optional[str] = None,
     ) -> dict[str, Any]:
         """Mounts Google Drive on the active Colab session, supporting interactive first-time OAuth."""
         if self._mount_in_progress:
-            raise RuntimeError("当前已有 Google Drive 挂载流程正在等待浏览器授权，请先在顶部黄色横幅完成授权确认。")
+            raise RuntimeError("当前已有 Google Drive 挂载流程正在等待浏览器授权，请先在授权弹窗完成授权确认。")
         target_session = self._resolve_running_session_name(cfg)
         was_active = self.gpu_active
         prev_session = self.active_session_name
@@ -1318,6 +1333,7 @@ class ColabManager:
 
         try:
             self._mount_in_progress = True
+            self._last_drive_auth_submit_auto = False
             if not was_active:
                 self._mark_gpu_state(
                     True,
@@ -1342,6 +1358,7 @@ class ColabManager:
             self._active_proc = proc
             self._live_procs.add(proc)
             lines: list[str] = []
+            saw_auth_prompt = False
             propagated_after_prompt = False
             saw_mount_failed = False
             saw_transient_net_err = False
@@ -1355,11 +1372,19 @@ class ColabManager:
                         self.hub.log(text, job_id=job_id)
                     m = URL_RE.search(text)
                     if m:
+                        saw_auth_prompt = True
+                        prompt_msg = (
+                            _prompt_notice
+                            or "需要授权 Google Drive：请在浏览器中用与当前登录一致的 Google 账号点“允许”，切回本页后程序会自动检测并继续挂载。"
+                        )
+                        self._auth_prompt_seq += 1
                         self._set_pending_auth(
                             {
                                 "kind": "drive",
                                 "url": m.group(0),
-                                "message": "需要授权 Google Drive：请在浏览器中用与当前登录一致的 Google 账号点“允许”，然后点击下方【我已同意，继续挂载】。",
+                                "prompt_id": f"drive-{self._auth_prompt_seq}",
+                                "auto_probe_remaining": max(0, int(auto_probe_retries)),
+                                "message": prompt_msg,
                             }
                         )
                     if "Credentials propagated" in text:
@@ -1412,7 +1437,41 @@ class ColabManager:
                 self.hub.emit_event("status_refresh", {})
                 return {"ok": True, "mounted": True}
 
+            if (
+                saw_auth_prompt
+                and self._last_drive_auth_submit_auto
+                and not propagated_after_prompt
+                and auto_probe_retries > 0
+                and not saw_transient_net_err
+            ):
+                remaining = auto_probe_retries - 1
+                self._last_drive_auth_submit_auto = False
+                self.hub.log(
+                    f"自动检测尚未发现 Google Drive 授权生效（请确认已在浏览器点“允许”），"
+                    f"正在重新等待授权（剩余自动检测 {remaining} 次）...",
+                    level="warn",
+                    job_id=job_id,
+                )
+                await asyncio.sleep(1.0)
+                effective_cfg = (
+                    cfg
+                    if target_session == cfg.session_name
+                    else cfg.model_copy(update={"session_name": target_session})
+                )
+                return await self.mount_drive(
+                    effective_cfg,
+                    job_id=job_id,
+                    retry_on_timeout=retry_on_timeout,
+                    auto_probe_retries=remaining,
+                    timeout=timeout,
+                    _prompt_notice=(
+                        "尚未检测到 Google Drive 授权生效：请确认已在浏览器中完成登录并点击“允许”，"
+                        "切回本页后会自动继续，或直接点下方按钮手动继续挂载。"
+                    ),
+                )
+
             if retry_on_timeout and (propagated_after_prompt or saw_mount_failed or saw_transient_net_err):
+                self._last_drive_auth_submit_auto = False
                 if propagated_after_prompt or saw_mount_failed:
                     self.hub.log(
                         "首次授权凭据已生效（刚超过 Colab 2 分钟挂载超时），正在自动免弹窗重试挂载...",
@@ -1431,7 +1490,13 @@ class ColabManager:
                     if target_session == cfg.session_name
                     else cfg.model_copy(update={"session_name": target_session})
                 )
-                return await self.mount_drive(effective_cfg, job_id=job_id, retry_on_timeout=False)
+                return await self.mount_drive(
+                    effective_cfg,
+                    job_id=job_id,
+                    retry_on_timeout=False,
+                    auto_probe_retries=auto_probe_retries,
+                    timeout=timeout,
+                )
 
             raise RuntimeError(_summarize_mount_error(full_out, rc))
         except BaseException:
@@ -1444,6 +1509,7 @@ class ColabManager:
             raise
         finally:
             self._mount_in_progress = False
+            self._last_drive_auth_submit_auto = False
             if self._status_cache_is_synthetic:
                 self.invalidate_status_cache()
 

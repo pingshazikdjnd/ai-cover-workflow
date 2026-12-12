@@ -89,23 +89,18 @@
             <div class="guide-actions" id="guideActions"></div>
           </section>
 
-          <!-- Interactive OAuth / Drive Consent Card -->
-          <section class="auth-banner hidden" id="authBanner">
+          <!-- Minimized Sticky OAuth / Drive Consent Bar -->
+          <section class="auth-banner auth-banner-sticky hidden" id="authBanner">
             <div class="auth-banner-body">
               <div class="auth-title" id="authBannerTitle">需要浏览器授权</div>
               <p class="auth-msg" id="authBannerMsg"></p>
               <div class="auth-controls">
-                <a class="btn btn-primary btn-sm" id="authBannerLink" href="#" target="_blank" rel="noopener">
-                  1. 打开 Google 授权页并点“允许” ↗
+                <button type="button" class="btn btn-primary btn-sm" id="btnExpandAuthModal">展开授权窗口</button>
+                <a class="btn btn-secondary btn-sm" id="authBannerLinkQuick" href="#" target="_blank" rel="noopener">
+                  打开授权页 ↗
                 </a>
-                <input
-                  type="text"
-                  id="authCodeInput"
-                  class="input auth-input hidden"
-                  placeholder="把网页显示的授权码粘贴到这里..."
-                />
-                <button class="btn btn-success btn-sm" id="btnSubmitAuth">2. 我已允许，继续</button>
-                <button class="btn btn-ghost btn-sm" id="btnCancelAuth">取消</button>
+                <button type="button" class="btn btn-success btn-sm" id="btnSubmitAuthQuick">我已允许，继续</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnCancelAuthQuick">取消</button>
               </div>
             </div>
           </section>
@@ -546,6 +541,9 @@
             <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
           </div>
           <div class="job-card-detail" id="jobProgressDetail">点击左侧操作后，这里会直观显示当前进度、成功或失败结果。</div>
+          <div class="job-card-auth-row hidden" id="jobAuthActionRow">
+            <button type="button" class="btn btn-primary btn-xs" id="btnJobAuthResume">打开 Google 授权窗口</button>
+          </div>
         </div>
 
         <!-- Compact Recent Jobs History -->
@@ -559,6 +557,45 @@
         </div>
       </aside>
     </main>
+  </div>
+
+  <!-- Interactive OAuth / Drive Consent Modal -->
+  <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card auth-modal-card">
+      <div class="modal-head auth-modal-head">
+        <div class="auth-modal-head-copy">
+          <span class="auth-modal-badge" id="authModalBadge">需要浏览器授权</span>
+          <h3 id="authModalTitle">Colab GPU 挂载云盘授权</h3>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnMinimizeAuth" title="收起到页面顶部">收起</button>
+      </div>
+      <div class="modal-body">
+        <p class="auth-modal-msg" id="authModalMsg"></p>
+        <div class="auth-auto-box hidden" id="authAutoBox">
+          <div class="auth-auto-text" id="authAutoText"></div>
+          <div class="auth-auto-actions hidden" id="authAutoActions">
+            <button type="button" class="btn btn-ghost btn-xs" id="btnPauseAutoAuth">暂不自动</button>
+            <button type="button" class="btn btn-success btn-xs" id="btnNowAutoAuth">立即继续</button>
+          </div>
+        </div>
+        <div class="auth-modal-steps">
+          <a class="btn btn-primary" id="authBannerLink" href="#" target="_blank" rel="noopener">
+            1. 打开 Google 授权页并点“允许” ↗
+          </a>
+          <input
+            type="text"
+            id="authCodeInput"
+            class="input auth-input hidden"
+            placeholder="把网页显示的授权码粘贴到这里..."
+          />
+          <button type="button" class="btn btn-success" id="btnSubmitAuth">2. 我已在浏览器点允许，继续挂载</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted auth-modal-hint" id="authModalHint">完成允许并切回本页后，程序将自动检测并继续挂载</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCancelAuth">取消</button>
+      </div>
+    </div>
   </div>
 
   <!-- Settings Modal -->

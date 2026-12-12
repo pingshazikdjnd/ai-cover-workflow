@@ -633,6 +633,7 @@ UVR_MODEL_CHOICES = {
 
 class AuthSubmitRequest(BaseModel):
     value: str = ""
+    auto: bool = False
 
 
 class SessionStartRequest(BaseModel):
@@ -1108,6 +1109,8 @@ async def auth_login(force_relogin: bool = False) -> dict[str, Any]:
 
 @app.post("/api/auth/submit")
 async def auth_submit(req: AuthSubmitRequest) -> dict[str, Any]:
+    if _supports_kwarg(colab.submit_auth_input, "auto"):
+        return await colab.submit_auth_input(req.value, auto=req.auto)
     return await colab.submit_auth_input(req.value)
 
 
