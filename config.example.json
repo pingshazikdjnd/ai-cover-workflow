@@ -29,5 +29,11 @@
   "last_female_model": "",
   "last_male_model": "",
   "hf_model_repo": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main",
+  "hf_model_repos": [
+    {
+      "name": "默认示例仓库",
+      "url": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
+    }
+  ],
   "download_dir": ""
 }

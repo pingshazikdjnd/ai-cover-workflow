@@ -258,7 +258,7 @@
 
               <div class="empty-notice hidden" id="applioEmptyNotice">
                 <strong>云盘 <code>ApplioBackup/</code> 暂无 AI 翻唱模型</strong>
-                <span>项目不内置音色模型；首次使用请先勾选下方“从默认 Hugging Face 模型仓库下载模型”直拉到云盘，或展开上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
+                <span>项目不内置音色模型；首次使用请先勾选下方“从已保存的 Hugging Face 模型仓库下载模型”直拉到云盘，或展开上传本地 <code>.pth</code> / <code>.index</code> / <code>.zip</code> 模型。</span>
               </div>
 
               <!-- Visible Quick HF Repo Selector -->
@@ -266,18 +266,26 @@
                 <div class="hf-quick-head">
                   <label class="check-title hf-quick-toggle">
                     <input type="checkbox" id="chkHfQuickDownload" />
-                    <span>从默认 Hugging Face 模型仓库下载模型</span>
+                    <span>从已保存的 Hugging Face 模型仓库下载模型</span>
                   </label>
                   <div class="header-btns">
                     <span class="hf-quick-repo-badge" id="hfQuickRepoLabel">未配置默认仓库</span>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickOpenSettings">改仓库</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnHfQuickOpenSettings">管理仓库</button>
                   </div>
                 </div>
                 <p class="muted hf-quick-desc">
-                  勾选后会自动读取 <strong>⚙ 设置</strong> 中配置的默认 Hugging Face 仓库模型列表；在下方下拉框选中模型即可由 Colab 高速直拉到云盘 <code>ApplioBackup/</code> 并自动刷新到男/女声模型下拉框（不勾则直接使用云盘已有模型）。
+                  勾选后可在下方切换 <strong>⚙ 设置</strong> 中保存的 Hugging Face 模型仓库并读取模型列表，由 Colab 高速直拉到云盘 <code>ApplioBackup/</code>（切换仅对当前页面会话生效；不勾则直接使用云盘已有模型）。
                 </p>
 
                 <div class="hf-quick-body hidden" id="hfQuickBody">
+                  <div class="hf-quick-repo-row">
+                    <label class="field flex-1">
+                      <span>当前选择仓库（仅本次会话生效，默认项可在 ⚙ 设置指定）</span>
+                      <select id="hfQuickRepoSelect" class="input input-sm">
+                        <option value="">请先在 ⚙ 设置添加模型仓库...</option>
+                      </select>
+                    </label>
+                  </div>
                   <div class="hf-quick-controls">
                     <label class="field flex-1">
                       <span>选择仓库里的模型（自动配对同目录 <code>.index</code>）</span>
@@ -356,6 +364,8 @@
                       <div class="options-bar hf-import-actions">
                         <label class="checkbox-inline"><input type="checkbox" id="chkHfExtractZip" checked /> 自动解压 <code>.zip</code></label>
                         <label class="checkbox-inline"><input type="checkbox" id="chkHfOverwrite" /> 覆盖云盘同名文件</label>
+                        <label class="checkbox-inline"><input type="checkbox" id="chkHfSaveRepo" checked /> 同时保存到仓库列表</label>
+                        <span class="hf-repo-saved-badge hidden" id="hfRepoSavedBadge">已在列表中</span>
                         <span class="muted hidden" id="hfColabLoginHint">（需先在顶部登录 Colab 账号才可启动直拉）</span>
                         <button type="button" class="btn btn-primary btn-sm" id="btnImportHf" disabled>Colab 直拉到云盘</button>
                       </div>
@@ -669,10 +679,28 @@
           <label class="field"><span>4. 翻唱输出</span><input type="text" id="cfgOutDir" class="input" /></label>
           <label class="field"><span>Applio 模型目录</span><input type="text" id="cfgApplioDir" class="input" /></label>
         </div>
-        <label class="field">
-          <span>默认 Hugging Face 模型仓库地址</span>
-          <input type="text" id="cfgHfRepo" class="input" placeholder="https://huggingface.co/用户名/仓库名/tree/main" />
-        </label>
+        <div class="field">
+          <span>Hugging Face 模型仓库列表（支持多歌手保存与指定默认项）</span>
+          <div class="hf-repo-add-row">
+            <input
+              type="text"
+              id="cfgHfRepoNewName"
+              class="input input-sm hf-repo-name-input"
+              maxlength="64"
+              placeholder="备注名（可选，如：歌手A-女声）"
+            />
+            <input
+              type="text"
+              id="cfgHfRepoNewUrl"
+              class="input input-sm flex-1"
+              maxlength="512"
+              placeholder="https://huggingface.co/用户名/仓库名/tree/main"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnAddCfgHfRepo">添加</button>
+          </div>
+          <div class="hf-repo-list" id="cfgHfRepoList"></div>
+          <small class="muted">可点“设为默认”指定每次打开项目时步骤 4 的默认仓库；同仓库不同子目录（如 <code>.../tree/main/singerA</code>）可分别保存。</small>
+        </div>
 
         <details class="subtle-collapse">
           <summary>可选：自备 Google Drive OAuth Client ID（一般留空即可）</summary>

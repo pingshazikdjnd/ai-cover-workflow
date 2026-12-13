@@ -28,18 +28,20 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
 from backend.drive_manager import AUDIO_EXTS, DriveManager, validate_local_target_dir
 from backend.gpu_reaper import read_gpu_state, spawn_detached_gpu_reaper
-from backend.hf_manager import EPOCH_RE, inspect_hf_repo, parse_hf_url
+from backend.hf_manager import EPOCH_RE, inspect_hf_repo, normalize_hf_repo_identity, parse_hf_url
 from backend.config import (
     AppConfig,
     COLAB_SCRIPTS_DIR,
     DOWNLOADS_DIR,
     FRONTEND_DIR,
+    HFModelRepoItem,
+    MAX_HF_MODEL_REPOS,
     UPLOAD_TMP_DIR,
     consume_config_warning,
     load_config,
@@ -704,6 +706,7 @@ class HFImportRequest(BaseModel):
     extract_zips: bool = True
     overwrite: bool = False
     auto_stop: bool = False
+    save_to_repos: bool = False
 
 
 class PickFolderRequest(BaseModel):
@@ -854,6 +857,39 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
         new_cfg.download_dir = download_dir_raw
     else:
         new_cfg.download_dir = ""
+    if len(new_cfg.hf_model_repos) > MAX_HF_MODEL_REPOS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"保存的模型仓库数量不能超过 {MAX_HF_MODEL_REPOS} 条。",
+        )
+    seen_repo_ids: set[str] = set()
+    for idx, item in enumerate(new_cfg.hf_model_repos, start=1):
+        clean_url = (item.url or "").strip()
+        if not clean_url:
+            raise HTTPException(status_code=400, detail=f"第 {idx} 条模型仓库地址不能为空。")
+        try:
+            parse_hf_url(clean_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"第 {idx} 条模型仓库地址无效：{exc}")
+        norm_id = normalize_hf_repo_identity(clean_url)
+        if norm_id in seen_repo_ids:
+            raise HTTPException(status_code=400, detail=f"存在重复的模型仓库地址：{clean_url}")
+        seen_repo_ids.add(norm_id)
+        item.url = clean_url
+    if not new_cfg.hf_model_repos:
+        new_cfg.hf_model_repo = ""
+    else:
+        cur_default = (new_cfg.hf_model_repo or "").strip()
+        cur_norm = normalize_hf_repo_identity(cur_default) if cur_default else ""
+        matched_repo = next(
+            (
+                it
+                for it in new_cfg.hf_model_repos
+                if it.url == cur_default or (cur_norm and normalize_hf_repo_identity(it.url) == cur_norm)
+            ),
+            None,
+        )
+        new_cfg.hf_model_repo = matched_repo.url if matched_repo else new_cfg.hf_model_repos[0].url
     old_cfg = load_config()
     new_cfg.rclone_client_id = (new_cfg.rclone_client_id or "").strip()
     incoming_secret = (new_cfg.rclone_client_secret or "").strip()
@@ -2074,8 +2110,33 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="请至少选择一个要下载的 .pth / .index / .zip 文件")
 
         cfg = load_config()
-        cfg.hf_model_repo = req.repo_url.strip()
-        save_config(cfg)
+        clean_repo_url = req.repo_url.strip()
+        repo_saved = False
+        if req.save_to_repos and clean_repo_url:
+            try:
+                new_item = HFModelRepoItem(name="", url=clean_repo_url)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"模型仓库地址格式无效：{exc}")
+            norm_target = normalize_hf_repo_identity(new_item.url)
+            matched_existing = next(
+                (it for it in cfg.hf_model_repos if normalize_hf_repo_identity(it.url) == norm_target),
+                None,
+            )
+            if matched_existing is None:
+                if len(cfg.hf_model_repos) < MAX_HF_MODEL_REPOS:
+                    cfg.hf_model_repos.append(new_item)
+                    if not (cfg.hf_model_repo or "").strip():
+                        cfg.hf_model_repo = new_item.url
+                    save_config(cfg)
+                    repo_saved = True
+                else:
+                    hub.log(
+                        f"已保存的模型仓库列表已达上限 ({MAX_HF_MODEL_REPOS} 条)，未自动追加：{new_item.url}",
+                        level="warn",
+                    )
+            elif not (cfg.hf_model_repo or "").strip():
+                cfg.hf_model_repo = matched_existing.url
+                save_config(cfg)
         revision = (req.revision or ref.revision or "main").strip()
         backup_dir = cfg.folders.applio_backup_dir.strip("/")
 
@@ -2118,7 +2179,13 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
             f"Colab 拉取 HF 模型到 {backup_dir}/{clean_folder}",
             _work,
         )
-    return {"ok": True, "job": summary}
+    return {
+        "ok": True,
+        "job": summary,
+        "hf_model_repo": cfg.hf_model_repo,
+        "hf_model_repos": [item.model_dump() for item in cfg.hf_model_repos],
+        "repo_saved": repo_saved,
+    }
 
 
 @app.post("/api/applio/run")

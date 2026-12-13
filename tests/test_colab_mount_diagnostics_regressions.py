@@ -846,7 +846,7 @@ vm.runInContext(testableSrc, ctx);
         assert "JS_AUTH_FLOW_OK" in run.stdout
 
 
-def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow() -> None:
+def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow(tmp_path: Path) -> None:
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
     js_path = ROOT / "frontend" / "app.js"
@@ -855,10 +855,16 @@ def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow() -> None:
     for token in (
         'id="hfQuickCard"',
         'id="chkHfQuickDownload"',
+        'id="hfQuickRepoSelect"',
         'id="hfQuickModelSelect"',
         'id="btnHfQuickImport"',
         'id="btnHfQuickRefresh"',
         'id="hfQuickRepoLabel"',
+        'id="chkHfSaveRepo"',
+        'id="cfgHfRepoList"',
+        'id="cfgHfRepoNewName"',
+        'id="cfgHfRepoNewUrl"',
+        'id="btnAddCfgHfRepo"',
     ):
         assert token in html
     assert ".hf-quick-card" in css
@@ -880,15 +886,35 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8");
 const fetches = [];
+
+function removeIds(node) {
+  if (!node) return;
+  if (node.id && els.get(node.id) === node) els.delete(node.id);
+  for (const c of node.children || []) removeIds(c);
+}
 
 function makeEl(id = "") {
   const classes = new Set();
   const listeners = {};
+  let _id = id;
+  let _innerHTML = "";
   const el = {
-    id,
-    innerHTML: "",
+    get id() { return _id; },
+    set id(v) {
+      if (_id && els.get(_id) === el) els.delete(_id);
+      _id = String(v || "");
+      if (_id) els.set(_id, el);
+    },
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) {
+      _innerHTML = String(v ?? "");
+      if (!_innerHTML) {
+        for (const c of el.children) removeIds(c);
+        el.children = [];
+      }
+    },
     textContent: "",
     value: "",
     href: "",
@@ -897,6 +923,11 @@ function makeEl(id = "") {
     checked: false,
     open: false,
     children: [],
+    className: "",
+    type: "",
+    placeholder: "",
+    maxLength: 0,
+    onclick: null,
     dataset: {},
     style: { setProperty() {} },
     classList: {
@@ -963,7 +994,23 @@ const inspectRespB = {
     { path: "alt.index", name: "alt.index", folder: "", ext: ".index", size_mb: 8.0, is_training_weight: false },
   ],
 };
+const inspectRespC = {
+  repo_id: "third/repoC",
+  revision: "main",
+  input_url: "https://huggingface.co/third/repoC/tree/main",
+  canonical_url: "https://huggingface.co/third/repoC/tree/main",
+  suggested_folder_name: "repoC",
+  folders: [],
+  recommended_pth: "c_voice.pth",
+  recommended_index: "c_voice.index",
+  recommended_files: ["c_voice.pth", "c_voice.index"],
+  files: [
+    { path: "c_voice.pth", name: "c_voice.pth", folder: "", ext: ".pth", size_mb: 35.0, is_training_weight: false },
+    { path: "c_voice.index", name: "c_voice.index", folder: "", ext: ".index", size_mb: 7.0, is_training_weight: false },
+  ],
+};
 let pendingInspectResolver = null;
+let pendingImportResolver = null;
 
 const ctx = {
   console,
@@ -977,7 +1024,9 @@ const ctx = {
   Promise,
   Headers,
   AbortController,
+  structuredClone: typeof structuredClone === "function" ? structuredClone : (v) => JSON.parse(JSON.stringify(v)),
   encodeURIComponent,
+  decodeURIComponent,
   crypto: { randomUUID: () => "hf-tab-1" },
   window: { addEventListener() {}, location: { reload() {} } },
   document: {
@@ -996,7 +1045,7 @@ const ctx = {
   EventSource: function () { return { onmessage: null, onerror: null }; },
   fetch: async (url, opts = {}) => {
     const body = opts.body ? JSON.parse(opts.body) : null;
-    fetches.push({ url, body });
+    fetches.push({ url, method: opts.method || "GET", body });
     if (url === "/api/hf/inspect") {
       if (pendingInspectResolver) {
         const fn = pendingInspectResolver;
@@ -1006,7 +1055,53 @@ const ctx = {
       if (body && body.repo_url && body.repo_url.includes("other/repoB")) {
         return { ok: true, status: 200, json: async () => inspectRespB };
       }
+      if (body && body.repo_url && body.repo_url.includes("third/repoC")) {
+        return { ok: true, status: 200, json: async () => inspectRespC };
+      }
       return { ok: true, status: 200, json: async () => inspectResp };
+    }
+    if (url === "/api/applio/import-hf") {
+      if (pendingImportResolver) {
+        const fn = pendingImportResolver;
+        pendingImportResolver = null;
+        return fn(body);
+      }
+      const curCfg = ctx.__state.config || {};
+      const existingRepos = Array.isArray(curCfg.hf_model_repos)
+        ? curCfg.hf_model_repos.map((x) => ({ ...x }))
+        : (curCfg.hf_model_repo ? [{ name: "", url: curCfg.hf_model_repo }] : []);
+      let defaultRepo = (curCfg.hf_model_repo || "").trim();
+      let repoSaved = false;
+      if (body && body.save_to_repos && body.repo_url) {
+        const normIn = ctx.normalizeHfRepoIdentity(body.repo_url);
+        const dup = existingRepos.some((it) => ctx.normalizeHfRepoIdentity(it.url) === normIn);
+        if (!dup) {
+          existingRepos.push({ name: "", url: body.repo_url });
+          if (!defaultRepo) defaultRepo = body.repo_url;
+          repoSaved = true;
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          hf_model_repo: defaultRepo,
+          hf_model_repos: existingRepos,
+          repo_saved: repoSaved,
+        }),
+      };
+    }
+    if (url === "/api/config" && opts.method === "PUT") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          config: body,
+          has_rclone_client_secret: false,
+          reauth_required: false,
+        }),
+      };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   },
@@ -1019,7 +1114,9 @@ vm.runInContext(testableSrc, ctx);
   ctx.__state.status = { logged_in: true, pending_auth: null };
   getEl("btnInspectHf").textContent = "解析仓库模型";
   getEl("hfQuickBody").classList.add("hidden");
+  getEl("settingsModal").classList.add("hidden");
   getEl("chkHfExtractZip").checked = true;
+  getEl("chkHfSaveRepo").checked = true;
   ctx.bindEvents();
 
   // 0. Checking quick checkbox BEFORE initial config loads triggers inspection once config arrives
@@ -1076,12 +1173,13 @@ vm.runInContext(testableSrc, ctx);
     ["singerB/voiceB.index", "singerB/voiceB.pth"]
   );
 
-  // 3. Clicking quick download button triggers /api/applio/import-hf with paired files
+  // 3. Clicking quick download button triggers /api/applio/import-hf with paired files (and save_to_repos=false)
   await getEl("btnHfQuickImport").onclick();
   assert.strictEqual(fetches.length, 2);
   assert.strictEqual(fetches[1].url, "/api/applio/import-hf");
   assert.strictEqual(fetches[1].body.repo_url, "https://huggingface.co/demo/models/tree/main");
   assert.strictEqual(fetches[1].body.folder_name, "singerB");
+  assert.strictEqual(fetches[1].body.save_to_repos, false);
   assert.deepStrictEqual(fetches[1].body.files.slice().sort(), ["singerB/voiceB.index", "singerB/voiceB.pth"]);
 
   // 4. Typing repo B into advanced field does NOT hijack quick card refresh; quick card stays bound to configured repo A
@@ -1104,7 +1202,7 @@ vm.runInContext(testableSrc, ctx);
   pendingInspectResolver = () => new Promise((res) => { resolveStale = res; });
   const inFlightA = ctx.inspectHfRepo("https://huggingface.co/demo/models/tree/main");
   assert.strictEqual(getEl("btnInspectHf").textContent, "解析中...");
-  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "" };
+  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "", hf_model_repos: [] };
   ctx.syncConfigToUI(false);
   assert.strictEqual(ctx.__state.hfInspectLoading, false);
   assert.strictEqual(getEl("btnInspectHf").textContent, "解析仓库模型");
@@ -1150,7 +1248,12 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(matchedShorter.path, "s/voiceA_v2.index");
 
   // 9. [P1-1] & [P1-4] Quick refresh preserves advanced custom URL, shows true target while loading, and resists advanced input interruption
-  ctx.__state.config = { ...ctx.__state.config, hf_model_repo: "https://huggingface.co/demo/models/tree/main" };
+  ctx.__state.config = {
+    ...ctx.__state.config,
+    hf_model_repo: "https://huggingface.co/demo/models/tree/main",
+    hf_model_repos: [{ name: "", url: "https://huggingface.co/demo/models/tree/main" }],
+  };
+  ctx.__state.selectedHfQuickRepo = "https://huggingface.co/demo/models/tree/main";
   ctx.__state.lastConfigHfRepo = "https://huggingface.co/demo/models/tree/main";
   ctx.__state.hfInspect = null;
   getEl("chkHfQuickDownload").checked = true;
@@ -1170,7 +1273,7 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(ctx.__state.hfInspect && ctx.__state.hfInspect.repo_id, "demo/models");
   assert.strictEqual(getEl("hfRepoUrl").value, "https://huggingface.co/other/repoB/tree/main");
 
-  // Advanced inspect displays actual target repoB in status while loading, and importing repoB syncs quick card UI
+  // Advanced inspect displays actual target repoB in status while loading; importing with chkHfSaveRepo=true appends repoB to list WITHOUT overwriting default demo/models
   let resolveAdv;
   pendingInspectResolver = () => new Promise((res) => { resolveAdv = res; });
   const advReq = getEl("btnInspectHf").onclick();
@@ -1178,10 +1281,16 @@ vm.runInContext(testableSrc, ctx);
   resolveAdv({ ok: true, status: 200, json: async () => inspectRespB });
   await advReq;
   assert.strictEqual(getEl("btnHfQuickImport").disabled, true);
+  assert.strictEqual(getEl("hfRepoSavedBadge").classList.contains("hidden"), true);
+  const fetchCountBeforeImportB = fetches.length;
   await getEl("btnImportHf").onclick();
-  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "other/repoB");
-  assert.strictEqual(getEl("hfQuickModelSelect").value, "alt.pth");
-  assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
+  assert.strictEqual(fetches[fetchCountBeforeImportB].url, "/api/applio/import-hf");
+  assert.strictEqual(fetches[fetchCountBeforeImportB].body.save_to_repos, true);
+  assert.strictEqual(ctx.__state.config.hf_model_repo, "https://huggingface.co/demo/models/tree/main");
+  assert.strictEqual(ctx.__state.config.hf_model_repos.length, 2);
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "demo/models");
+  assert.strictEqual(getEl("hfQuickRepoSelect").children.length, 2);
+  assert.strictEqual(getEl("hfRepoSavedBadge").classList.contains("hidden"), false);
 
   // 10. [P2-1] Subpath / single-file links under default repo must NOT falsely match default repo, and hf-mirror short name works
   assert.strictEqual(ctx.formatHfRepoShort("https://hf-mirror.com/demo/models/tree/main"), "demo/models");
@@ -1260,12 +1369,227 @@ vm.runInContext(testableSrc, ctx);
   );
   assert.strictEqual(matchedCleanOverReverse.path, "added_IVF256_singerB_40k.index");
 
+  // 14. Step 4 quick repo dropdown switching hits cache, cancels stale in-flight requests, and #btnHfQuickRefresh bypasses cache
+  ctx.__state.config = {
+    ...ctx.__state.config,
+    hf_model_repo: "https://huggingface.co/demo/models/tree/main",
+    hf_model_repos: [
+      { name: "默认歌手", url: "https://huggingface.co/demo/models/tree/main" },
+      { name: "歌手B", url: "https://huggingface.co/other/repoB/tree/main" },
+      { name: "歌手C", url: "https://huggingface.co/third/repoC/tree/main" },
+    ],
+  };
+  ctx.syncConfigToUI(false);
+  getEl("chkHfQuickDownload").checked = true;
+  const fetchesBeforeSwitch = fetches.length;
+  // Switch to cached other/repoB -> 0 network fetches!
+  getEl("hfQuickRepoSelect").value = "https://huggingface.co/other/repoB/tree/main";
+  getEl("hfQuickRepoSelect").dispatch("change");
+  assert.strictEqual(fetches.length, fetchesBeforeSwitch);
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "歌手B · other/repoB");
+  assert.strictEqual(getEl("hfQuickModelSelect").value, "alt.pth");
+  assert.strictEqual(getEl("btnHfQuickImport").disabled, false);
+
+  // Switch to uncached third/repoC (starts async inspect), then immediately switch back to cached other/repoB -> cancels repoC
+  let resolveRepoC;
+  pendingInspectResolver = () => new Promise((res) => { resolveRepoC = res; });
+  getEl("hfQuickRepoSelect").value = "https://huggingface.co/third/repoC/tree/main";
+  getEl("hfQuickRepoSelect").dispatch("change");
+  assert.strictEqual(ctx.__state.hfInspectLoading, true);
+  assert.strictEqual(fetches.length, fetchesBeforeSwitch + 1);
+  // Switching back to cached repoB resolves synchronously from cache and bumps seq to invalidate repoC
+  getEl("hfQuickRepoSelect").value = "https://huggingface.co/other/repoB/tree/main";
+  getEl("hfQuickRepoSelect").dispatch("change");
+  assert.strictEqual(ctx.__state.hfInspectLoading, false);
+  assert.strictEqual(ctx.__state.hfInspect.repo_id, "other/repoB");
+  resolveRepoC({ ok: true, status: 200, json: async () => inspectRespC });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(ctx.__state.hfInspect.repo_id, "other/repoB");
+  assert.strictEqual(fetches.length, fetchesBeforeSwitch + 1);
+
+  // Explicit #btnHfQuickRefresh passes force=true and fetches fresh data despite cache
+  await getEl("btnHfQuickRefresh").onclick();
+  assert.strictEqual(fetches.length, fetchesBeforeSwitch + 2);
+  assert.strictEqual(fetches[fetches.length - 1].url, "/api/hf/inspect");
+  assert.strictEqual(fetches[fetches.length - 1].body.repo_url, "https://huggingface.co/other/repoB/tree/main");
+
+  // 15. Settings Modal draft flow: subpath entries allowed, duplicates blocked, cancel discards, save commits pending input & handles deleting active quick repo
+  getEl("btnOpenSettings").onclick();
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), false);
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, 3);
+
+  // Add subpath singerA
+  getEl("cfgHfRepoNewName").value = "子目录A";
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/demo/models/tree/main/singerA";
+  getEl("btnAddCfgHfRepo").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, 4);
+
+  // Duplicate mirror URL must be rejected in draft
+  getEl("cfgHfRepoNewUrl").value = "https://hf-mirror.com/demo/models/tree/main/singerA/";
+  getEl("btnAddCfgHfRepo").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, 4);
+
+  // Cancel discards draft changes
+  getEl("btnCancelSettings").onclick();
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), true);
+  assert.strictEqual(ctx.__state.config.hf_model_repos.length, 3);
+
+  // Re-open, add singerA + leave singerB pending in input, save auto-adds singerB and sets new default
+  getEl("btnOpenSettings").onclick();
+  getEl("cfgHfRepoNewName").value = "子目录A";
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/demo/models/tree/main/singerA";
+  getEl("btnAddCfgHfRepo").onclick();
+  ctx.__state.settingsHfDefaultUrl = "https://huggingface.co/demo/models/tree/main/singerA";
+  getEl("cfgHfRepoNewName").value = "子目录B";
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/demo/models/tree/main/singerB";
+  await getEl("btnSaveSettings").onclick();
+  const putCall = fetches.filter((f) => f.url === "/api/config" && f.method === "PUT").pop();
+  assert.ok(putCall);
+  assert.strictEqual(putCall.url, "/api/config");
+  assert.strictEqual(putCall.method, "PUT");
+  assert.strictEqual(putCall.body.hf_model_repos.length, 5);
+  assert.strictEqual(putCall.body.hf_model_repo, "https://huggingface.co/demo/models/tree/main/singerA");
+  assert.strictEqual(ctx.__state.config.hf_model_repos.length, 5);
+
+  // Switch quick dropdown to singerB, then delete singerB in Settings -> quick selection falls back to default (singerA)
+  getEl("hfQuickRepoSelect").value = "https://huggingface.co/demo/models/tree/main/singerB";
+  getEl("hfQuickRepoSelect").dispatch("change");
+  assert.strictEqual(ctx.getSelectedHfQuickRepo(), "https://huggingface.co/demo/models/tree/main/singerB");
+  getEl("btnOpenSettings").onclick();
+  ctx.__state.settingsHfReposDraft = ctx.__state.settingsHfReposDraft.filter((it) => !it.url.endsWith("/singerB"));
+  await getEl("btnSaveSettings").onclick();
+  assert.strictEqual(ctx.getSelectedHfQuickRepo(), "https://huggingface.co/demo/models/tree/main/singerA");
+  assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "子目录A · demo/models/singerA");
+
+  // 16. Frontend normalizeHfRepoIdentity decodes percent-encoding, preserves branch/subpath case, and keeps lowercase main/master root collapse
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/Owner/Repo/tree/main/singer%41"),
+    "owner/repo/tree/main/singerA"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://hf-mirror.com/owner/repo/tree/main/%E6%AD%8C%E6%89%8BA"),
+    "owner/repo/tree/main/歌手A"
+  );
+  assert.notStrictEqual(
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/main/SingerA"),
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/main/singera")
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/Release-V2/SubDir"),
+    "owner/repo/tree/Release-V2/SubDir"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/master"),
+    "owner/repo"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/Main"),
+    "owner/repo/tree/Main"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/main/%E0%A4%A"),
+    "owner/repo/tree/main/%E0%A4%A"
+  );
+
+  // 17. importHfModels snapshots state.hfInspect before await so mid-flight repo switches cannot poison cache for usedUrl
+  ctx.__state.status = { logged_in: true, pending_auth: null };
+  ctx.__state.hfInspectCache.clear();
+  ctx.__state.hfInspect = inspectResp;
+  ctx.__state.hfSelectedFiles = new Set(["singerA/voiceA.pth"]);
+  getEl("hfTargetFolder").value = "singerA";
+  let resolveSlowImport;
+  pendingImportResolver = () => new Promise((res) => { resolveSlowImport = res; });
+  const slowImportPromise = ctx.importHfModels(false);
+  // Switch active inspect to repoB while import-hf is in flight
+  ctx.__state.hfInspect = inspectRespB;
+  resolveSlowImport({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      hf_model_repo: ctx.__state.config.hf_model_repo,
+      hf_model_repos: ctx.__state.config.hf_model_repos,
+      repo_saved: false,
+    }),
+  });
+  await slowImportPromise;
+  assert.strictEqual(ctx.__state.hfInspectCache.get("demo/models").repo_id, "demo/models");
+
+  // 18. importHfModels while settingsModal is open preserves draft, top inputs, and active inline edit while appending repo_saved=true
+  getEl("btnOpenSettings").onclick();
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), false);
+  getEl("cfgHfRepoNewName").value = "正在输入的名字";
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/draft/pending";
+  // Click "编辑" on row 0 (not default, or whichever row has 编辑 button)
+  const findRowAction = (rowIdx, btnText) => {
+    const row = getEl("cfgHfRepoList").children[rowIdx];
+    const acts = row.children[1];
+    return acts.children.find((b) => b.textContent === btnText);
+  };
+  findRowAction(0, "编辑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  getEl("cfgHfEditName_0").value = "未保存的行内备注";
+
+  ctx.__state.hfInspect = inspectRespC;
+  ctx.__state.hfSelectedFiles = new Set(["c_voice.pth"]);
+  getEl("hfTargetFolder").value = "repoC";
+  getEl("chkHfSaveRepo").checked = true;
+  await ctx.importHfModels(false);
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), false);
+  assert.strictEqual(getEl("cfgHfRepoNewName").value, "正在输入的名字");
+  assert.strictEqual(getEl("cfgHfRepoNewUrl").value, "https://huggingface.co/draft/pending");
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  assert.strictEqual(getEl("cfgHfEditName_0").value, "未保存的行内备注");
+  assert.ok(ctx.__state.settingsHfReposDraft.some((it) => it.url === "https://huggingface.co/third/repoC/tree/main"));
+
+  // 19. Inline edit commits before list ops / addHfRepoToDraft; invalid edit blocks op and preserves input; cancel discards
+  getEl("cfgHfEditUrl_0").value = "invalid url without slash";
+  const countDuringBadEdit = ctx.__state.settingsHfReposDraft.length;
+  const defDuringBadEdit = ctx.__state.settingsHfDefaultUrl;
+  findRowAction(1, "编辑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  assert.strictEqual(getEl("cfgHfEditUrl_0").value, "invalid url without slash");
+  findRowAction(1, "↑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  findRowAction(1, "删除").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, countDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  const nonDefIdx = ctx.__state.settingsHfReposDraft.findIndex(
+    (it, i) => i > 0 && it.url !== ctx.__state.settingsHfDefaultUrl
+  );
+  assert.ok(nonDefIdx > 0);
+  findRowAction(nonDefIdx, "设为默认").onclick();
+  assert.strictEqual(ctx.__state.settingsHfDefaultUrl, defDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  getEl("btnAddCfgHfRepo").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, countDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+
+  // Cancel discards invalid edit
+  const cancelEditBtn = getEl("cfgHfRepoList").children[0].children[0].children[1].children.find(
+    (b) => b.textContent === "取消"
+  );
+  cancelEditBtn.onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, -1);
+
+  // Valid inline edit on row 0 is committed automatically before moving row 1 up
+  findRowAction(0, "编辑").onclick();
+  getEl("cfgHfEditName_0").value = "已提交编辑";
+  const row1OrigUrl = ctx.__state.settingsHfReposDraft[1].url;
+  findRowAction(1, "↑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, -1);
+  assert.strictEqual(ctx.__state.settingsHfReposDraft[0].url, row1OrigUrl);
+  assert.strictEqual(ctx.__state.settingsHfReposDraft[1].name, "已提交编辑");
+
   console.log("JS_HF_QUICK_FLOW_OK");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
-    run = subprocess.run([node_bin, "-e", harness, str(js_path)], capture_output=True, text=True, check=False)
+    harness_path = tmp_path / "hf_quick_flow_harness.js"
+    harness_path.write_text(harness, encoding="utf-8")
+    run = subprocess.run([node_bin, str(harness_path), str(js_path)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, f"Node HF quick flow test failed:\n{run.stdout}\n{run.stderr}"
     assert "JS_HF_QUICK_FLOW_OK" in run.stdout

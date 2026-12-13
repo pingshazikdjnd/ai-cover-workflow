@@ -32,7 +32,12 @@ const state = {
   hfInspectTargetUrl: "",
   hfInspectSource: "",
   hfInspectSeq: 0,
+  hfInspectCache: new Map(),
+  selectedHfQuickRepo: "",
   lastConfigHfRepo: "",
+  settingsHfReposDraft: [],
+  settingsHfDefaultUrl: "",
+  settingsHfEditIdx: -1,
   autoOpenedEmptyImport: false,
   autoOpenedEmptyUpload: false,
   outputs: [],
@@ -423,7 +428,7 @@ function updateGuideAndFocus() {
     title.textContent = "尚未安装 rclone（Google Drive 0 GPU 直连组件）";
     desc.textContent = "点击右侧即可自动从官网下载 rclone.exe 到项目 bin/ 目录；如需代理请先点“先配代理”填写本地 HTTP 代理。";
     addGuideBtn("一键下载官方 rclone", "btn-primary", installRcloneTool);
-    addGuideBtn("⚙ 先配代理", "btn-secondary", () => $("settingsModal").classList.remove("hidden"));
+    addGuideBtn("⚙ 先配代理", "btn-secondary", () => openSettingsModal("cfgProxy"));
     return;
   }
 
@@ -439,7 +444,7 @@ function updateGuideAndFocus() {
       badge.textContent = "连接异常";
       title.textContent = "Google 云盘直连失败（请检查代理或网络）";
       desc.textContent = st.gdrive.error;
-      addGuideBtn("⚙ 检查代理", "btn-primary", () => $("settingsModal").classList.remove("hidden"));
+      addGuideBtn("⚙ 检查代理", "btn-primary", () => openSettingsModal("cfgProxy"));
       addGuideBtn("重试连接", "btn-secondary", () => refreshStatus(true));
       addGuideBtn("重新授权", "btn-ghost", () => $("btnDriveAuth").click());
       return;
@@ -463,7 +468,7 @@ function updateGuideAndFocus() {
     badge.textContent = "连接异常";
     title.textContent = "Colab 连接失败（请检查代理或网络）";
     desc.textContent = st.error;
-    addGuideBtn("⚙ 检查代理", "btn-primary", () => $("settingsModal").classList.remove("hidden"));
+    addGuideBtn("⚙ 检查代理", "btn-primary", () => openSettingsModal("cfgProxy"));
     addGuideBtn("重试连接", "btn-secondary", () => refreshStatus(true));
     addGuideBtn("重新登录", "btn-ghost", () => $("btnLogin").click());
     return;
@@ -1657,11 +1662,26 @@ function getVisibleHfFiles() {
   return files.filter((f) => f.folder === state.hfFolderFilter);
 }
 
-function formatHfRepoShort(rawUrl) {
+function formatHfRepoShort(rawUrl, emptyLabel = "未配置默认仓库") {
   const clean = String(rawUrl || "").trim();
-  if (!clean) return "未配置默认仓库";
-  const m = clean.match(/(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?([^/?#]+\/[^/?#]+)/i);
-  if (m) return m[1];
+  if (!clean) return emptyLabel;
+  let stripped = clean.split(/[?#]/, 1)[0].trim().replace(/\/+$/, "");
+  stripped = stripped.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?/i, "");
+  stripped = stripped.replace(/^\/+|\/+$/g, "");
+  const m = stripped.match(/^([^/]+\/[^/]+)(?:\/(?:tree|blob|resolve)\/([^/]+)(?:\/(.*))?)?$/i);
+  if (m) {
+    const repo = m[1];
+    const rev = m[2] || "";
+    const sub = (m[3] || "").replace(/^\/+|\/+$/g, "");
+    let label = repo;
+    if (rev && !/^(?:main|master)$/i.test(rev)) {
+      label += `@${rev}`;
+    }
+    if (sub) {
+      label += `/${sub}`;
+    }
+    return label.length > 48 ? `${label.slice(0, 45)}...` : label;
+  }
   return clean.length > 42 ? `${clean.slice(0, 39)}...` : clean;
 }
 
@@ -1762,36 +1782,149 @@ function getConfiguredHfRepo() {
   return (state.config?.hf_model_repo || "").trim();
 }
 
+function getSavedHfRepos() {
+  const cfg = state.config;
+  if (!cfg) return [];
+  if (Array.isArray(cfg.hf_model_repos)) {
+    return cfg.hf_model_repos
+      .filter((it) => it && typeof it.url === "string" && it.url.trim())
+      .map((it) => ({
+        name: typeof it.name === "string" ? it.name.trim() : "",
+        url: it.url.trim(),
+      }));
+  }
+  const legacy = (cfg.hf_model_repo || "").trim();
+  return legacy ? [{ name: "", url: legacy }] : [];
+}
+
+function getSelectedHfQuickRepo() {
+  const saved = getSavedHfRepos();
+  if (state.selectedHfQuickRepo) {
+    const normSel = normalizeHfRepoIdentity(state.selectedHfQuickRepo);
+    const matched = saved.find(
+      (it) => it.url === state.selectedHfQuickRepo || (normSel && normalizeHfRepoIdentity(it.url) === normSel)
+    );
+    if (matched) return matched.url;
+    if (!Array.isArray(state.config?.hf_model_repos) && getConfiguredHfRepo()) {
+      return getConfiguredHfRepo();
+    }
+  }
+  return getConfiguredHfRepo() || (saved[0]?.url || "");
+}
+
+function safeDecodeUriComponent(val) {
+  const s = String(val || "");
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    return s;
+  }
+}
+
 function normalizeHfRepoIdentity(rawUrl) {
-  let s = String(rawUrl || "").trim().split("?", 1)[0].split("#", 1)[0].replace(/\/+$/, "");
+  let s = String(rawUrl || "").trim().split(/[?#]/, 1)[0].trim().replace(/\/+$/, "");
   if (!s) return "";
   s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?/i, "");
   s = s.replace(/^\/+|\/+$/g, "");
-  s = s.replace(/\/tree\/(?:main|master)$/i, "");
-  return s.toLowerCase();
+  const m = s.match(
+    /^([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(tree|blob|resolve)\/([^/]+)(?:\/(.*))?)?$/i
+  );
+  if (!m) return s.toLowerCase();
+  const repoId = m[1].toLowerCase();
+  const kind = (m[2] || "").toLowerCase();
+  if (!kind) return repoId;
+  const revision = safeDecodeUriComponent(m[3] || "");
+  const subpath = safeDecodeUriComponent(String(m[4] || "").replace(/^\/+|\/+$/g, "")).replace(/^\/+|\/+$/g, "");
+  if (kind === "tree" && !subpath && (revision === "main" || revision === "master")) {
+    return repoId;
+  }
+  return subpath ? `${repoId}/${kind}/${revision}/${subpath}` : `${repoId}/${kind}/${revision}`;
 }
 
-function hfInspectMatchesDefaultRepo() {
-  const defaultRepo = getConfiguredHfRepo();
-  if (!defaultRepo || !state.hfInspect) return false;
+function isValidHfRepoUrlFormat(rawUrl) {
+  let cleaned = String(rawUrl || "").trim().split(/[?#]/, 1)[0].trim().replace(/\/+$/, "");
+  if (!cleaned) return false;
+  cleaned = cleaned.replace(
+    /^(https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com))\/models\//i,
+    "$1/"
+  );
+  const m = cleaned.match(
+    /^(?:https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/)?([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(tree|blob|resolve)\/([^/]+)(?:\/(.*))?)?$/
+  );
+  if (!m) return false;
+  const owner = m[1].split("/", 1)[0];
+  return !["datasets", "spaces", "docs", "models"].includes(owner);
+}
+
+function formatHfRepoOptionLabel(item) {
+  if (!item || !item.url) return "— 未配置仓库 —";
+  const shortUrl = formatHfRepoShort(item.url);
+  const name = (item.name || "").trim();
+  return name ? `${name} · ${shortUrl}` : shortUrl;
+}
+
+function hfInspectMatchesUrl(targetUrl) {
+  const target = String(targetUrl || "").trim();
+  if (!target || !state.hfInspect) return false;
   const inUrl = (state.hfInspect.input_url || "").trim();
   const canonUrl = (state.hfInspect.canonical_url || "").trim();
-  if (inUrl && inUrl === defaultRepo) return true;
-  const normDefault = normalizeHfRepoIdentity(defaultRepo);
-  if (!normDefault) return false;
+  if (inUrl && inUrl === target) return true;
+  const normTarget = normalizeHfRepoIdentity(target);
+  if (!normTarget) return false;
   const normIn = normalizeHfRepoIdentity(inUrl);
   const normCanon = normalizeHfRepoIdentity(canonUrl);
   const normRepoId = normalizeHfRepoIdentity(state.hfInspect.repo_id || "");
   const inHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normIn);
   const canonHasExplicitRefOrSubpath = /\/(?:tree|blob|resolve)\//i.test(normCanon);
-  if (normIn && normDefault === normIn) {
-    return inHasExplicitRefOrSubpath || !canonHasExplicitRefOrSubpath || normDefault === normCanon;
+  if (normIn && normTarget === normIn) {
+    return inHasExplicitRefOrSubpath || !canonHasExplicitRefOrSubpath || normTarget === normCanon;
   }
   if (inHasExplicitRefOrSubpath || canonHasExplicitRefOrSubpath) return false;
   return (
-    (!!normCanon && normDefault === normCanon)
-    || (!!normRepoId && normDefault === normRepoId)
+    (!!normCanon && normTarget === normCanon)
+    || (!!normRepoId && normTarget === normRepoId)
   );
+}
+
+function hfInspectMatchesDefaultRepo() {
+  return hfInspectMatchesUrl(getConfiguredHfRepo());
+}
+
+function hfInspectMatchesQuickRepo() {
+  return hfInspectMatchesUrl(getSelectedHfQuickRepo());
+}
+
+function syncHfSaveRepoHint() {
+  const badge = $("hfRepoSavedBadge");
+  if (!badge) return;
+  const curUrl = (state.hfInspect?.input_url || state.hfInspect?.canonical_url || "").trim();
+  if (!curUrl) {
+    badge.classList.add("hidden");
+    return;
+  }
+  const normCur = normalizeHfRepoIdentity(curUrl);
+  const exists = getSavedHfRepos().some(
+    (it) => it.url === curUrl || (normCur && normalizeHfRepoIdentity(it.url) === normCur)
+  );
+  badge.classList.toggle("hidden", !exists);
+}
+
+function renderHfQuickRepoSelect() {
+  const sel = $("hfQuickRepoSelect");
+  if (!sel) return;
+  const saved = getSavedHfRepos();
+  if (!saved.length) {
+    populateSelect(sel, [{ value: "", label: "暂无已保存仓库（请点右上角【管理仓库】添加）" }], "");
+    sel.disabled = true;
+    return;
+  }
+  const selectedUrl = getSelectedHfQuickRepo();
+  const opts = saved.map((it) => ({
+    value: it.url,
+    label: formatHfRepoOptionLabel(it),
+  }));
+  populateSelect(sel, opts, selectedUrl);
+  sel.disabled = false;
 }
 
 function resetHfInspectBtnUI() {
@@ -1812,15 +1945,20 @@ function invalidateHfInspect() {
   state.hfInspect = null;
   state.hfSelectedFiles.clear();
   if ($("hfInspectBox")) $("hfInspectBox").classList.add("hidden");
+  syncHfSaveRepoHint();
   resetHfInspectBtnUI();
 }
 
 function syncHfQuickRepoLabel() {
   const badge = $("hfQuickRepoLabel");
   if (!badge) return;
-  const repoUrl = getConfiguredHfRepo();
-  badge.textContent = formatHfRepoShort(repoUrl);
-  badge.title = repoUrl || "在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址";
+  const repoUrl = getSelectedHfQuickRepo();
+  const normRepo = normalizeHfRepoIdentity(repoUrl);
+  const matched = getSavedHfRepos().find(
+    (it) => it.url === repoUrl || (normRepo && normalizeHfRepoIdentity(it.url) === normRepo)
+  );
+  badge.textContent = matched ? formatHfRepoOptionLabel(matched) : formatHfRepoShort(repoUrl);
+  badge.title = repoUrl || "请点击右上角【管理仓库】添加 Hugging Face 模型仓库";
 }
 
 function syncHfQuickUI() {
@@ -1828,11 +1966,12 @@ function syncHfQuickUI() {
   const body = $("hfQuickBody");
   const sel = $("hfQuickModelSelect");
   const statusEl = $("hfQuickStatus");
+  renderHfQuickRepoSelect();
   syncHfQuickRepoLabel();
   if (body && chk) body.classList.toggle("hidden", !chk.checked);
   if (!sel || !statusEl) return;
 
-  const repoUrl = getConfiguredHfRepo();
+  const repoUrl = getSelectedHfQuickRepo();
   if (state.hfInspectLoading) {
     const loadingTarget = state.hfInspectTargetUrl || repoUrl || $("hfRepoUrl")?.value || "";
     populateSelect(sel, [{ value: "", label: "正在读取 Hugging Face 仓库模型..." }], "");
@@ -1841,15 +1980,15 @@ function syncHfQuickUI() {
     return;
   }
 
-  const data = hfInspectMatchesDefaultRepo() ? state.hfInspect : null;
+  const data = hfInspectMatchesQuickRepo() ? state.hfInspect : null;
   if (!data) {
     sel.disabled = true;
     if (!repoUrl) {
-      populateSelect(sel, [{ value: "", label: "请先在 ⚙ 设置填写默认 Hugging Face 仓库地址" }], "");
-      statusEl.textContent = "尚未配置默认仓库地址，点右上角【改仓库】或在下方展开手动粘贴。";
+      populateSelect(sel, [{ value: "", label: "请先在 ⚙ 设置添加 Hugging Face 模型仓库" }], "");
+      statusEl.textContent = "尚未保存模型仓库，点右上角【管理仓库】添加或在下方展开手动粘贴。";
     } else {
       populateSelect(sel, [{ value: "", label: "点【刷新仓库】加载模型列表" }], "");
-      statusEl.textContent = `默认仓库：${formatHfRepoShort(repoUrl)}（点击【刷新仓库】解析模型列表）`;
+      statusEl.textContent = `当前仓库：${formatHfRepoShort(repoUrl)}（点击【刷新仓库】解析模型列表）`;
     }
     return;
   }
@@ -1911,7 +2050,7 @@ function updateHfImportBtnState() {
     btn.disabled = blocked;
   }
   if (quickBtn) {
-    const quickReady = hfInspectMatchesDefaultRepo();
+    const quickReady = hfInspectMatchesQuickRepo();
     quickBtn.textContent = (quickReady && count > 0) ? `下载所选模型到云盘 (${count})` : "下载所选模型到云盘";
     quickBtn.disabled = blocked || state.hfInspectLoading || !quickReady;
   }
@@ -2028,13 +2167,55 @@ function renderHfFileList() {
   updateHfImportBtnState();
 }
 
-async function inspectHfRepo(explicitRepoUrl = "", source = "") {
+function applyHfInspectData(data, toastMsg = "") {
+  state.hfInspect = data;
+  state.hfFolderFilter = "";
+  state.hfSelectedFiles = new Set(data.recommended_files || []);
+  if ($("hfInspectBox")) $("hfInspectBox").classList.remove("hidden");
+  const recMain = (data.files || []).find((f) => f.path === data.recommended_pth);
+  if ($("hfTargetFolder")) {
+    $("hfTargetFolder").value = recMain ? suggestFolderForHfFile(recMain, data) : (data.suggested_folder_name || "");
+  }
+
+  const pthCnt = (data.files || []).filter((f) => f.ext === ".pth" && !f.is_training_weight).length;
+  const idxCnt = (data.files || []).filter((f) => f.ext === ".index").length;
+  const zipCnt = (data.files || []).filter((f) => f.ext === ".zip").length;
+  const parts = [`仓库：${data.repo_id} (${data.revision})`];
+  if (pthCnt) parts.push(`${pthCnt} 个 .pth`);
+  if (idxCnt) parts.push(`${idxCnt} 个 .index`);
+  if (zipCnt) parts.push(`${zipCnt} 个 .zip`);
+  if ($("hfInspectSummary")) $("hfInspectSummary").textContent = parts.join(" · ");
+
+  const folderWrap = $("hfFolderFilterWrap");
+  const folderSel = $("hfFolderFilter");
+  if (folderWrap && folderSel) {
+    if (data.folders && data.folders.length > 0) {
+      folderWrap.classList.remove("hidden");
+      populateSelect(
+        folderSel,
+        [{ value: "", label: `全部目录 (${data.files.length} 个文件)` }].concat(
+          data.folders.map((dir) => ({ value: dir, label: dir }))
+        ),
+        ""
+      );
+    } else {
+      folderWrap.classList.add("hidden");
+    }
+  }
+
+  state.hfInspectLoading = false;
+  syncHfSaveRepoHint();
+  renderHfFileList();
+  if (toastMsg) toast(toastMsg);
+}
+
+async function inspectHfRepo(explicitRepoUrl = "", source = "", force = false, useCache = false) {
   const override = typeof explicitRepoUrl === "string" ? explicitRepoUrl.trim() : "";
   const inspectSource = source || (override ? "quick" : "advanced");
-  const repoUrl = override || ($("hfRepoUrl")?.value || getConfiguredHfRepo()).trim();
+  const repoUrl = override || ($("hfRepoUrl")?.value || getSelectedHfQuickRepo()).trim();
   if (!repoUrl) {
     syncHfQuickUI();
-    return toast("请先在 ⚙ 设置填写默认 Hugging Face 仓库地址，或展开下方粘贴链接", "err");
+    return toast("请先在 ⚙ 设置添加 Hugging Face 模型仓库，或展开下方粘贴链接", "err");
   }
   if ($("hfRepoUrl")) {
     const curAdvanced = $("hfRepoUrl").value.trim();
@@ -2042,6 +2223,17 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "") {
       $("hfRepoUrl").value = repoUrl;
     }
   }
+  const cacheKey = normalizeHfRepoIdentity(repoUrl);
+  if (useCache && !force && cacheKey && state.hfInspectCache.has(cacheKey)) {
+    state.hfInspectSeq += 1;
+    state.hfInspectLoading = false;
+    state.hfInspectTargetUrl = "";
+    state.hfInspectSource = "";
+    resetHfInspectBtnUI();
+    applyHfInspectData(state.hfInspectCache.get(cacheKey));
+    return state.hfInspect;
+  }
+
   const btn = $("btnInspectHf");
   const quickRefreshBtn = $("btnHfQuickRefresh");
   if (btn && btn.dataset && !btn.dataset.idleText) {
@@ -2065,40 +2257,11 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "") {
       body: JSON.stringify({ repo_url: repoUrl }),
     });
     if (reqSeq !== state.hfInspectSeq) return;
-    state.hfInspect = data;
-    state.hfFolderFilter = "";
-    state.hfSelectedFiles = new Set(data.recommended_files || []);
-    $("hfInspectBox").classList.remove("hidden");
-    const recMain = (data.files || []).find((f) => f.path === data.recommended_pth);
-    $("hfTargetFolder").value = recMain ? suggestFolderForHfFile(recMain, data) : (data.suggested_folder_name || "");
-
-    const pthCnt = data.files.filter((f) => f.ext === ".pth" && !f.is_training_weight).length;
-    const idxCnt = data.files.filter((f) => f.ext === ".index").length;
-    const zipCnt = data.files.filter((f) => f.ext === ".zip").length;
-    const parts = [`仓库：${data.repo_id} (${data.revision})`];
-    if (pthCnt) parts.push(`${pthCnt} 个 .pth`);
-    if (idxCnt) parts.push(`${idxCnt} 个 .index`);
-    if (zipCnt) parts.push(`${zipCnt} 个 .zip`);
-    $("hfInspectSummary").textContent = parts.join(" · ");
-
-    const folderWrap = $("hfFolderFilterWrap");
-    const folderSel = $("hfFolderFilter");
-    if (data.folders && data.folders.length > 0) {
-      folderWrap.classList.remove("hidden");
-      populateSelect(
-        folderSel,
-        [{ value: "", label: `全部目录 (${data.files.length} 个文件)` }].concat(
-          data.folders.map((dir) => ({ value: dir, label: dir }))
-        ),
-        ""
-      );
-    } else {
-      folderWrap.classList.add("hidden");
-    }
-
-    state.hfInspectLoading = false;
-    renderHfFileList();
-    toast(`解析完成，已为你预选推荐模型（共 ${state.hfSelectedFiles.size} 个文件）`);
+    if (cacheKey) state.hfInspectCache.set(cacheKey, data);
+    const inNorm = normalizeHfRepoIdentity(data?.input_url || "");
+    if (inNorm && inNorm !== cacheKey) state.hfInspectCache.set(inNorm, data);
+    applyHfInspectData(data, `解析完成，已为你预选推荐模型（共 ${(data.recommended_files || []).length} 个文件）`);
+    return data;
   } catch (err) {
     if (reqSeq !== state.hfInspectSeq) return;
     state.hfInspectLoading = false;
@@ -2117,10 +2280,10 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "") {
   }
 }
 
-async function importHfModels(requireDefaultRepo = false) {
+async function importHfModels(requireQuickRepo = false) {
   if (state.inFlightAction) return;
-  if (requireDefaultRepo === true && !hfInspectMatchesDefaultRepo()) {
-    return toast("请先点击【刷新仓库】加载默认 Hugging Face 仓库模型", "err");
+  if (requireQuickRepo === true && !hfInspectMatchesQuickRepo()) {
+    return toast("请先点击【刷新仓库】加载当前选中的 Hugging Face 仓库模型", "err");
   }
   if (!state.hfInspect) return toast("请先点击【解析仓库模型】", "err");
   if (!state.status?.logged_in) return toast("请先点击顶部或设置中的【登录 Colab 账号】", "err");
@@ -2129,31 +2292,83 @@ async function importHfModels(requireDefaultRepo = false) {
   const files = Array.from(state.hfSelectedFiles);
   if (!files.length) return toast("请至少选择一个要下载的 .pth / .index / .zip 文件", "err");
 
-  const usedUrl = (state.hfInspect.input_url || state.hfInspect.canonical_url || "").trim();
+  const inspectSnapshot = state.hfInspect;
+  const usedUrl = (inspectSnapshot.input_url || inspectSnapshot.canonical_url || "").trim();
+  const saveToRepos = requireQuickRepo === true ? false : Boolean($("chkHfSaveRepo")?.checked);
   state.inFlightAction = true;
   resetProgressCtx("hf_import", 1, 1);
   try {
-    await api("/api/applio/import-hf", {
+    const res = await api("/api/applio/import-hf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         repo_url: usedUrl,
         folder_name: folderName,
         files,
-        revision: state.hfInspect.revision || "main",
+        revision: inspectSnapshot.revision || "main",
         extract_zips: $("chkHfExtractZip").checked,
         overwrite: $("chkHfOverwrite").checked,
         auto_stop: false,
+        save_to_repos: saveToRepos,
       }),
     });
-    if (state.config) state.config.hf_model_repo = usedUrl;
-    state.lastConfigHfRepo = usedUrl;
-    if ($("cfgHfRepo")) $("cfgHfRepo").value = usedUrl;
+    const usedNorm = normalizeHfRepoIdentity(usedUrl);
+    if (usedNorm && inspectSnapshot) {
+      state.hfInspectCache.set(usedNorm, inspectSnapshot);
+    }
+    if (state.config) {
+      if (typeof res?.hf_model_repo === "string") {
+        state.config.hf_model_repo = res.hf_model_repo;
+        state.lastConfigHfRepo = res.hf_model_repo.trim();
+      }
+      if (Array.isArray(res?.hf_model_repos)) {
+        state.config.hf_model_repos = res.hf_model_repos;
+        if (!state.selectedHfQuickRepo && state.config.hf_model_repo) {
+          state.selectedHfQuickRepo = state.config.hf_model_repo;
+        }
+        const settingsModalEl = $("settingsModal");
+        const isModalClosed = !settingsModalEl || settingsModalEl.classList.contains("hidden");
+        if (isModalClosed) {
+          initSettingsHfReposDraft();
+        } else if (res?.repo_saved) {
+          const savedItem = res.hf_model_repos.find(
+            (it) => it?.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it?.url) === usedNorm)
+          ) || { name: "", url: usedUrl };
+          const alreadyInDraft = state.settingsHfReposDraft.some(
+            (it) => it.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it.url) === usedNorm)
+          );
+          if (!alreadyInDraft) {
+            const editIdx = state.settingsHfEditIdx;
+            const pendingEdit = editIdx !== -1
+              ? {
+                  name: $(`cfgHfEditName_${editIdx}`)?.value ?? "",
+                  url: $(`cfgHfEditUrl_${editIdx}`)?.value ?? "",
+                }
+              : null;
+            state.settingsHfReposDraft.push({
+              name: savedItem.name || "",
+              url: savedItem.url || usedUrl,
+            });
+            if (!state.settingsHfDefaultUrl) {
+              state.settingsHfDefaultUrl = state.config.hf_model_repo || savedItem.url || usedUrl;
+            }
+            renderSettingsHfReposList();
+            if (pendingEdit && editIdx !== -1) {
+              if ($(`cfgHfEditName_${editIdx}`)) $(`cfgHfEditName_${editIdx}`).value = pendingEdit.name;
+              if ($(`cfgHfEditUrl_${editIdx}`)) $(`cfgHfEditUrl_${editIdx}`).value = pendingEdit.url;
+            }
+          }
+        }
+      }
+    }
     if ($("hfRepoUrl")) $("hfRepoUrl").value = usedUrl;
+    renderHfQuickRepoSelect();
     syncHfQuickRepoLabel();
     syncHfQuickUI();
+    syncHfSaveRepoHint();
     updateHfImportBtnState();
-    toast(`已启动 Colab 从 Hugging Face 拉取 ${files.length} 个文件到 ApplioBackup/${folderName}/`);
+    const savedSuffix = res?.repo_saved ? "（新仓库已保存到列表）" : "";
+    toast(`已启动 Colab 从 Hugging Face 拉取 ${files.length} 个文件到 ApplioBackup/${folderName}/${savedSuffix}`);
   } catch (err) {
     toast(err.message, "err");
   } finally {
@@ -2541,8 +2756,34 @@ function syncConfigToUI(isInitial = false) {
   $("cfgApplioDir").value = cfg.folders.applio_backup_dir;
   const prevCfgRepo = state.lastConfigHfRepo || "";
   const nextCfgRepo = (cfg.hf_model_repo || "").trim();
+  const savedRepos = getSavedHfRepos();
+  const fallbackQuick = nextCfgRepo || (savedRepos[0]?.url || "");
+  const prevQuickRepo = (state.selectedHfQuickRepo || "").trim();
+  let nextQuickRepo = prevQuickRepo;
+  if (isInitial || !prevQuickRepo) {
+    nextQuickRepo = fallbackQuick;
+  } else {
+    const prevNorm = normalizeHfRepoIdentity(prevQuickRepo);
+    const matchedSaved = savedRepos.find(
+      (it) => it.url === prevQuickRepo || (prevNorm && normalizeHfRepoIdentity(it.url) === prevNorm)
+    );
+    if (!matchedSaved) {
+      nextQuickRepo = fallbackQuick;
+    } else if (
+      prevCfgRepo !== nextCfgRepo
+      && prevCfgRepo
+      && normalizeHfRepoIdentity(prevCfgRepo) === prevNorm
+    ) {
+      nextQuickRepo = fallbackQuick;
+    } else {
+      nextQuickRepo = matchedSaved.url;
+    }
+  }
   state.lastConfigHfRepo = nextCfgRepo;
-  $("cfgHfRepo").value = nextCfgRepo;
+  state.selectedHfQuickRepo = nextQuickRepo;
+  if (!$("settingsModal") || $("settingsModal").classList.contains("hidden")) {
+    initSettingsHfReposDraft();
+  }
   if ($("hfRepoUrl")) {
     const curInput = $("hfRepoUrl").value.trim();
     if ((!curInput || curInput === prevCfgRepo) && nextCfgRepo) {
@@ -2551,21 +2792,306 @@ function syncConfigToUI(isInitial = false) {
       $("hfRepoUrl").value = "";
     }
   }
-  if (!isInitial && prevCfgRepo !== nextCfgRepo) {
+  const quickChanged = !isInitial && (
+    normalizeHfRepoIdentity(prevQuickRepo) !== normalizeHfRepoIdentity(nextQuickRepo)
+    || (prevCfgRepo !== nextCfgRepo && !nextQuickRepo)
+  );
+  if (quickChanged) {
     invalidateHfInspect();
-    if ($("chkHfQuickDownload")?.checked && nextCfgRepo) {
-      inspectHfRepo(nextCfgRepo);
+    if ($("chkHfQuickDownload")?.checked && nextQuickRepo) {
+      inspectHfRepo(nextQuickRepo, "quick", false, true);
     }
-  } else if (isInitial && $("chkHfQuickDownload")?.checked && nextCfgRepo && !state.hfInspect && !state.hfInspectLoading) {
-    inspectHfRepo(nextCfgRepo);
+  } else if (isInitial && $("chkHfQuickDownload")?.checked && nextQuickRepo && !state.hfInspect && !state.hfInspectLoading) {
+    inspectHfRepo(nextQuickRepo, "quick", false, true);
   }
   if (cfg.last_batch && !state.activeBatch) state.activeBatch = cfg.last_batch;
   syncDriveFolderHints();
   syncHfQuickUI();
+  syncHfSaveRepoHint();
   updateHfImportBtnState();
   $("cfgClientId").value = cfg.rclone_client_id || "";
   $("cfgClientSecret").value = "";
   $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
+}
+
+function isDraftRepoDefault(url) {
+  const cleanUrl = String(url || "").trim();
+  const defUrl = String(state.settingsHfDefaultUrl || "").trim();
+  if (!cleanUrl || !defUrl) return false;
+  if (cleanUrl === defUrl) return true;
+  const n1 = normalizeHfRepoIdentity(cleanUrl);
+  const n2 = normalizeHfRepoIdentity(defUrl);
+  return !!n1 && n1 === n2;
+}
+
+function initSettingsHfReposDraft() {
+  state.settingsHfReposDraft = getSavedHfRepos().map((it) => ({
+    name: it.name || "",
+    url: it.url || "",
+  }));
+  const cfgDefault = getConfiguredHfRepo();
+  if (state.settingsHfReposDraft.length === 0) {
+    state.settingsHfDefaultUrl = "";
+  } else {
+    const matched = state.settingsHfReposDraft.find((it) => {
+      if (it.url === cfgDefault) return true;
+      const n1 = normalizeHfRepoIdentity(it.url);
+      const n2 = normalizeHfRepoIdentity(cfgDefault);
+      return !!n1 && n1 === n2;
+    });
+    state.settingsHfDefaultUrl = matched ? matched.url : state.settingsHfReposDraft[0].url;
+  }
+  state.settingsHfEditIdx = -1;
+  if ($("cfgHfRepoNewName")) $("cfgHfRepoNewName").value = "";
+  if ($("cfgHfRepoNewUrl")) $("cfgHfRepoNewUrl").value = "";
+  renderSettingsHfReposList();
+}
+
+function validateSettingsHfRepoFields(rawName, rawUrl, ignoreIdx = -1) {
+  const name = String(rawName || "").trim();
+  const url = String(rawUrl || "").trim();
+  if (/[\r\n]/.test(name) || name.length > 64) {
+    toast("仓库备注名不能包含换行，且长度不能超过 64 个字符", "err");
+    return null;
+  }
+  if (!url) {
+    toast("请填写 Hugging Face 模型仓库地址", "err");
+    return null;
+  }
+  if (/[\r\n]/.test(url) || url.length > 512) {
+    toast("仓库地址不能包含换行，且长度不能超过 512 个字符", "err");
+    return null;
+  }
+  if (!isValidHfRepoUrlFormat(url)) {
+    toast("无法识别的 Hugging Face 仓库地址，请填写如 https://huggingface.co/用户名/仓库名", "err");
+    return null;
+  }
+  const normUrl = normalizeHfRepoIdentity(url);
+  const dupIdx = state.settingsHfReposDraft.findIndex(
+    (it, i) => i !== ignoreIdx && normalizeHfRepoIdentity(it.url) === normUrl
+  );
+  if (dupIdx !== -1) {
+    toast("该 Hugging Face 仓库地址已在列表中（同仓库不同子目录可分别保存）", "err");
+    return null;
+  }
+  return { name, url };
+}
+
+function addHfRepoToDraft(rawName, rawUrl) {
+  if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return false;
+  if (state.settingsHfReposDraft.length >= 50) {
+    toast("保存的模型仓库数量不能超过 50 个", "err");
+    return false;
+  }
+  const validated = validateSettingsHfRepoFields(rawName, rawUrl, -1);
+  if (!validated) return false;
+  state.settingsHfReposDraft.push(validated);
+  if (state.settingsHfReposDraft.length === 1 || !state.settingsHfDefaultUrl) {
+    state.settingsHfDefaultUrl = validated.url;
+  }
+  state.settingsHfEditIdx = -1;
+  if ($("cfgHfRepoNewName")) $("cfgHfRepoNewName").value = "";
+  if ($("cfgHfRepoNewUrl")) $("cfgHfRepoNewUrl").value = "";
+  renderSettingsHfReposList();
+  return true;
+}
+
+function commitActiveSettingsHfEdit() {
+  const idx = state.settingsHfEditIdx;
+  if (idx < 0 || idx >= state.settingsHfReposDraft.length) return true;
+  const nameEl = $(`cfgHfEditName_${idx}`);
+  const urlEl = $(`cfgHfEditUrl_${idx}`);
+  if (!urlEl) {
+    state.settingsHfEditIdx = -1;
+    return true;
+  }
+  const validated = validateSettingsHfRepoFields(nameEl ? nameEl.value : "", urlEl.value, idx);
+  if (!validated) return false;
+  const wasDefault = isDraftRepoDefault(state.settingsHfReposDraft[idx].url);
+  state.settingsHfReposDraft[idx] = validated;
+  if (wasDefault) state.settingsHfDefaultUrl = validated.url;
+  state.settingsHfEditIdx = -1;
+  renderSettingsHfReposList();
+  return true;
+}
+
+function renderSettingsHfReposList() {
+  const list = $("cfgHfRepoList");
+  if (!list) return;
+  list.innerHTML = "";
+  const items = state.settingsHfReposDraft || [];
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "hf-repo-empty";
+    empty.textContent = "暂无已保存仓库，可在上方输入仓库地址并点“添加”。";
+    list.appendChild(empty);
+    return;
+  }
+
+  items.forEach((item, idx) => {
+    const row = document.createElement("div");
+    const isDef = isDraftRepoDefault(item.url);
+    row.className = isDef ? "hf-repo-item is-default" : "hf-repo-item";
+
+    if (state.settingsHfEditIdx === idx) {
+      const editWrap = document.createElement("div");
+      editWrap.className = "hf-repo-edit-grid";
+      const inputs = document.createElement("div");
+      inputs.className = "hf-repo-edit-inputs";
+
+      const nameIn = document.createElement("input");
+      nameIn.type = "text";
+      nameIn.id = `cfgHfEditName_${idx}`;
+      nameIn.className = "input input-sm hf-repo-name-input";
+      nameIn.maxLength = 64;
+      nameIn.placeholder = "备注名（可选）";
+      nameIn.value = item.name || "";
+
+      const urlIn = document.createElement("input");
+      urlIn.type = "text";
+      urlIn.id = `cfgHfEditUrl_${idx}`;
+      urlIn.className = "input input-sm flex-1";
+      urlIn.maxLength = 512;
+      urlIn.placeholder = "https://huggingface.co/用户名/仓库名/tree/main";
+      urlIn.value = item.url || "";
+
+      inputs.appendChild(nameIn);
+      inputs.appendChild(urlIn);
+
+      const editActs = document.createElement("div");
+      editActs.className = "hf-repo-item-actions";
+      const btnSaveEdit = document.createElement("button");
+      btnSaveEdit.type = "button";
+      btnSaveEdit.className = "btn btn-primary btn-xs";
+      btnSaveEdit.textContent = "确定";
+      btnSaveEdit.onclick = () => commitActiveSettingsHfEdit();
+
+      const btnCancelEdit = document.createElement("button");
+      btnCancelEdit.type = "button";
+      btnCancelEdit.className = "btn btn-ghost btn-xs";
+      btnCancelEdit.textContent = "取消";
+      btnCancelEdit.onclick = () => {
+        state.settingsHfEditIdx = -1;
+        renderSettingsHfReposList();
+      };
+      editActs.appendChild(btnSaveEdit);
+      editActs.appendChild(btnCancelEdit);
+
+      editWrap.appendChild(inputs);
+      editWrap.appendChild(editActs);
+      row.appendChild(editWrap);
+      list.appendChild(row);
+      return;
+    }
+
+    const info = document.createElement("div");
+    info.className = "hf-repo-item-info";
+    const title = document.createElement("div");
+    title.className = "hf-repo-item-title";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "hf-repo-item-name";
+    nameSpan.textContent = item.name ? item.name : formatHfRepoShort(item.url);
+    nameSpan.title = item.url;
+    title.appendChild(nameSpan);
+    if (isDef) {
+      const defTag = document.createElement("span");
+      defTag.className = "hf-repo-default-tag";
+      defTag.textContent = "默认";
+      title.appendChild(defTag);
+    }
+    const urlSpan = document.createElement("div");
+    urlSpan.className = "hf-repo-item-url";
+    urlSpan.textContent = item.url;
+    urlSpan.title = item.url;
+
+    info.appendChild(title);
+    info.appendChild(urlSpan);
+
+    const actions = document.createElement("div");
+    actions.className = "hf-repo-item-actions";
+    if (!isDef) {
+      const btnDef = document.createElement("button");
+      btnDef.type = "button";
+      btnDef.className = "btn btn-secondary btn-xs";
+      btnDef.textContent = "设为默认";
+      btnDef.onclick = () => {
+        if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+        state.settingsHfDefaultUrl = state.settingsHfReposDraft[idx]?.url || item.url;
+        renderSettingsHfReposList();
+      };
+      actions.appendChild(btnDef);
+    }
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "btn btn-ghost btn-xs";
+    btnEdit.textContent = "编辑";
+    btnEdit.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+      state.settingsHfEditIdx = idx;
+      renderSettingsHfReposList();
+    };
+    actions.appendChild(btnEdit);
+
+    const btnUp = document.createElement("button");
+    btnUp.type = "button";
+    btnUp.className = "btn btn-ghost btn-xs";
+    btnUp.textContent = "↑";
+    btnUp.title = "上移";
+    btnUp.disabled = idx === 0;
+    btnUp.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+      if (idx <= 0) return;
+      const copy = state.settingsHfReposDraft;
+      [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+      renderSettingsHfReposList();
+    };
+    actions.appendChild(btnUp);
+
+    const btnDown = document.createElement("button");
+    btnDown.type = "button";
+    btnDown.className = "btn btn-ghost btn-xs";
+    btnDown.textContent = "↓";
+    btnDown.title = "下移";
+    btnDown.disabled = idx === items.length - 1;
+    btnDown.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+      if (idx >= state.settingsHfReposDraft.length - 1) return;
+      const copy = state.settingsHfReposDraft;
+      [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
+      renderSettingsHfReposList();
+    };
+    actions.appendChild(btnDown);
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-danger btn-xs";
+    btnDel.textContent = "删除";
+    btnDel.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+      const removed = state.settingsHfReposDraft.splice(idx, 1)[0];
+      if (removed && isDraftRepoDefault(removed.url)) {
+        state.settingsHfDefaultUrl = state.settingsHfReposDraft[0]?.url || "";
+      }
+      renderSettingsHfReposList();
+    };
+    actions.appendChild(btnDel);
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    list.appendChild(row);
+  });
+}
+
+function openSettingsModal(focusId = "") {
+  initSettingsHfReposDraft();
+  if ($("settingsModal")) $("settingsModal").classList.remove("hidden");
+  if (focusId && $(focusId)) $(focusId).focus();
+}
+
+function closeSettingsModal() {
+  if ($("settingsModal")) $("settingsModal").classList.add("hidden");
+  initSettingsHfReposDraft();
 }
 
 function applyPresetToGroup(group, presetName) {
@@ -2914,27 +3440,48 @@ function bindEvents() {
   $("btnRunUvr").onclick = runUvr;
   $("btnSaveGrouping").onclick = saveGenderGrouping;
   $("btnLoadApplioModels").onclick = () => loadApplioModels(false, true);
-  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "", "advanced");
+  $("btnInspectHf").onclick = () => inspectHfRepo($("hfRepoUrl")?.value || "", "advanced", true, false);
   if ($("chkHfQuickDownload")) {
     $("chkHfQuickDownload").addEventListener("change", (e) => {
       const checked = !!e.target.checked;
       syncHfQuickUI();
       if (!checked) return;
       if (!state.config) return;
-      const defaultRepo = getConfiguredHfRepo();
-      if (!defaultRepo) {
-        toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
+      const targetRepo = getSelectedHfQuickRepo();
+      if (!targetRepo) {
+        toast("请先点击右上角【管理仓库】添加 Hugging Face 模型仓库", "err");
         return;
       }
-      if (!hfInspectMatchesDefaultRepo()) {
-        inspectHfRepo(defaultRepo);
+      if (!hfInspectMatchesQuickRepo()) {
+        inspectHfRepo(targetRepo, "quick", false, true);
       }
+    });
+  }
+  if ($("hfQuickRepoSelect")) {
+    $("hfQuickRepoSelect").addEventListener("change", (e) => {
+      const nextRepo = (e.target.value || "").trim();
+      state.selectedHfQuickRepo = nextRepo;
+      syncHfQuickRepoLabel();
+      if ($("chkHfQuickDownload")?.checked && nextRepo) {
+        if (state.hfInspectLoading || !hfInspectMatchesQuickRepo()) {
+          inspectHfRepo(nextRepo, "quick", false, true);
+          return;
+        }
+      } else if (
+        state.hfInspectLoading
+        && state.hfInspectSource === "quick"
+        && normalizeHfRepoIdentity(state.hfInspectTargetUrl) !== normalizeHfRepoIdentity(nextRepo)
+      ) {
+        invalidateHfInspect();
+      }
+      syncHfQuickUI();
+      updateHfImportBtnState();
     });
   }
   if ($("hfQuickModelSelect")) {
     $("hfQuickModelSelect").addEventListener("change", (e) => {
       const val = e.target.value;
-      if (val === "__custom__" || !hfInspectMatchesDefaultRepo()) return;
+      if (val === "__custom__" || !hfInspectMatchesQuickRepo()) return;
       const allFiles = state.hfInspect.files || [];
       for (const f of allFiles) {
         if (f.ext === ".pth" || f.ext === ".zip" || f.ext === ".index") {
@@ -2962,20 +3509,17 @@ function bindEvents() {
   }
   if ($("btnHfQuickRefresh")) {
     $("btnHfQuickRefresh").onclick = () => {
-      const defaultRepo = getConfiguredHfRepo();
-      if (!defaultRepo) {
+      const targetRepo = getSelectedHfQuickRepo();
+      if (!targetRepo) {
         syncHfQuickUI();
-        return toast("请先在右上角 ⚙ 设置填写默认 Hugging Face 模型仓库地址", "err");
+        return toast("请先点击右上角【管理仓库】添加 Hugging Face 模型仓库", "err");
       }
-      return inspectHfRepo(defaultRepo);
+      return inspectHfRepo(targetRepo, "quick", true, false);
     };
   }
   if ($("btnHfQuickImport")) $("btnHfQuickImport").onclick = () => importHfModels(true);
   if ($("btnHfQuickOpenSettings")) {
-    $("btnHfQuickOpenSettings").onclick = () => {
-      $("settingsModal").classList.remove("hidden");
-      if ($("cfgHfRepo")) $("cfgHfRepo").focus();
-    };
+    $("btnHfQuickOpenSettings").onclick = () => openSettingsModal("cfgHfRepoNewUrl");
   }
   if ($("btnHfQuickMore")) {
     $("btnHfQuickMore").onclick = () => {
@@ -2997,7 +3541,10 @@ function bindEvents() {
       || (
         state.hfInspectSource !== "advanced"
         && state.hfInspectTargetUrl
-        && normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getConfiguredHfRepo())
+        && (
+          normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getSelectedHfQuickRepo())
+          || normalizeHfRepoIdentity(state.hfInspectTargetUrl) === normalizeHfRepoIdentity(getConfiguredHfRepo())
+        )
         && cur !== state.hfInspectTargetUrl
       )
     );
@@ -3011,7 +3558,7 @@ function bindEvents() {
   $("hfRepoUrl").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      inspectHfRepo();
+      inspectHfRepo($("hfRepoUrl")?.value || "", "advanced", true, false);
     }
   });
   $("hfFolderFilter").addEventListener("change", (e) => {
@@ -3114,7 +3661,28 @@ function bindEvents() {
     });
   });
 
-  const closeModal = () => $("settingsModal").classList.add("hidden");
+  const closeModal = () => closeSettingsModal();
+  if ($("btnAddCfgHfRepo")) {
+    $("btnAddCfgHfRepo").onclick = () => {
+      addHfRepoToDraft(
+        $("cfgHfRepoNewName")?.value || "",
+        $("cfgHfRepoNewUrl")?.value || ""
+      );
+    };
+  }
+  for (const inputId of ["cfgHfRepoNewName", "cfgHfRepoNewUrl"]) {
+    if ($(inputId)) {
+      $(inputId).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addHfRepoToDraft(
+            $("cfgHfRepoNewName")?.value || "",
+            $("cfgHfRepoNewUrl")?.value || ""
+          );
+        }
+      });
+    }
+  }
   $("btnToggleTheme").onclick = () => {
     const root = document.documentElement;
     const cur = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -3123,7 +3691,7 @@ function bindEvents() {
     try { localStorage.setItem("ai-cover-theme", next); } catch (_) {}
     toast(next === "dark" ? "已切换至暗色录音室主题" : "已切换至清爽浅色主题");
   };
-  $("btnOpenSettings").onclick = () => $("settingsModal").classList.remove("hidden");
+  $("btnOpenSettings").onclick = () => openSettingsModal();
   $("btnCloseSettings").onclick = closeModal;
   $("btnCancelSettings").onclick = closeModal;
   $("settingsModal").addEventListener("click", (e) => {
@@ -3145,6 +3713,12 @@ function bindEvents() {
   };
   $("btnSaveSettings").onclick = async () => {
     if (!state.config) return toast("配置尚未加载完成，请稍候", "err");
+    if (!commitActiveSettingsHfEdit()) return;
+    const pendingUrl = ($("cfgHfRepoNewUrl")?.value || "").trim();
+    if (pendingUrl) {
+      const added = addHfRepoToDraft($("cfgHfRepoNewName")?.value || "", pendingUrl);
+      if (!added) return;
+    }
     const cfg = structuredClone(state.config);
     cfg.proxy_url = $("cfgProxy").value.trim();
     cfg.gpu_type = $("cfgGpu").value;
@@ -3155,7 +3729,19 @@ function bindEvents() {
     cfg.folders.dereverb_dir = $("cfgDerevDir").value.trim();
     cfg.folders.output_dir = $("cfgOutDir").value.trim();
     cfg.folders.applio_backup_dir = $("cfgApplioDir").value.trim();
-    cfg.hf_model_repo = $("cfgHfRepo").value.trim();
+    cfg.hf_model_repos = state.settingsHfReposDraft.map((it) => ({
+      name: (it.name || "").trim(),
+      url: (it.url || "").trim(),
+    }));
+    if (!cfg.hf_model_repos.length) {
+      cfg.hf_model_repo = "";
+    } else {
+      const defNorm = normalizeHfRepoIdentity(state.settingsHfDefaultUrl);
+      const matchedDef = cfg.hf_model_repos.find(
+        (it) => it.url === state.settingsHfDefaultUrl || (defNorm && normalizeHfRepoIdentity(it.url) === defNorm)
+      );
+      cfg.hf_model_repo = matchedDef ? matchedDef.url : cfg.hf_model_repos[0].url;
+    }
     const emptyFolder = Object.entries(cfg.folders).find(([, v]) => !String(v || "").replace(/^\/+|\/+$/g, "").trim());
     if (emptyFolder) {
       return toast("Google Drive 各阶段目录名不能为空，请填写完整后再保存。", "err");
