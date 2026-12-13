@@ -32,6 +32,27 @@ class ParsedHFRef:
     api_host: str = "huggingface.co"
 
 
+def normalize_hf_repo_identity(raw_url: str) -> str:
+    """Normalizes an HF model repo URL/shorthand into a deduplication key.
+
+    Strips query/hash/trailing slashes, host prefixes (huggingface.co / hf-mirror.com),
+    optional `/models/` prefix, and default-branch suffixes (`/tree/main` or `/tree/master`),
+    while preserving non-default branches and subpaths.
+    """
+    cleaned = re.split(r"[?#]", str(raw_url or "").strip(), maxsplit=1)[0].strip().rstrip("/")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"^https?://(?:www\.)?(?:huggingface\.co|hf-mirror\.com)/(?:models/)?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = cleaned.strip("/")
+    cleaned = re.sub(r"/tree/(?:main|master)$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.lower()
+
+
 def parse_hf_url(raw_url: str) -> ParsedHFRef:
     """Parses Hugging Face repo/tree/blob/resolve URLs or `owner/repo` shorthand."""
     cleaned = (raw_url or "").strip().split("?", 1)[0].split("#", 1)[0].strip().rstrip("/")

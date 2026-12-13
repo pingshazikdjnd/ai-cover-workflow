@@ -12,6 +12,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+DEFAULT_HF_MODEL_REPO = "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
+MAX_HF_MODEL_REPOS = 50
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
@@ -59,6 +61,35 @@ class UVRModelsConfig(BaseModel):
     output_format: Literal["WAV", "FLAC", "MP3"] = "WAV"
 
 
+class HFModelRepoItem(BaseModel):
+    name: str = ""
+    url: str
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("仓库备注名必须是字符串")
+        if "\r" in v or "\n" in v:
+            raise ValueError("仓库备注名不能包含换行符 (\\r 或 \\n)")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("仓库备注名长度不能超过 64 个字符")
+        return cleaned
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("仓库地址必须是字符串")
+        if "\r" in v or "\n" in v:
+            raise ValueError("仓库地址不能包含换行符 (\\r 或 \\n)")
+        cleaned = v.strip()
+        if len(cleaned) > 512:
+            raise ValueError("仓库地址长度不能超过 512 个字符")
+        return cleaned
+
+
 class AppConfig(BaseModel):
     proxy_url: str = ""
     rclone_remote: str = "gdrive"
@@ -76,8 +107,44 @@ class AppConfig(BaseModel):
     last_batch: str = ""
     last_female_model: str = ""
     last_male_model: str = ""
-    hf_model_repo: str = "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
+    hf_model_repo: str = DEFAULT_HF_MODEL_REPO
+    hf_model_repos: list[HFModelRepoItem] = Field(default_factory=list)
     download_dir: str = str(DOWNLOADS_DIR)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_hf_model_repos(cls, data):
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "hf_model_repos" not in out:
+            raw_default = out.get("hf_model_repo", DEFAULT_HF_MODEL_REPO)
+            default_url = raw_default.strip() if isinstance(raw_default, str) else ""
+            if isinstance(raw_default, str):
+                out["hf_model_repo"] = default_url
+            out["hf_model_repos"] = [{"name": "", "url": default_url}] if default_url else []
+        return out
+
+    @model_validator(mode="after")
+    def _sync_hf_model_repo_default(self) -> "AppConfig":
+        from backend.hf_manager import normalize_hf_repo_identity
+
+        valid_items = [item for item in self.hf_model_repos if (item.url or "").strip()]
+        if not valid_items:
+            self.hf_model_repo = ""
+            return self
+        cur_url = (self.hf_model_repo or "").strip()
+        cur_norm = normalize_hf_repo_identity(cur_url) if cur_url else ""
+        matched = next(
+            (
+                item
+                for item in valid_items
+                if item.url == cur_url or (cur_norm and normalize_hf_repo_identity(item.url) == cur_norm)
+            ),
+            None,
+        )
+        self.hf_model_repo = matched.url if matched else valid_items[0].url
+        return self
 
     @field_validator("session_name", "rclone_remote")
     @classmethod
@@ -115,6 +182,19 @@ def load_config() -> AppConfig:
         if CONFIG_PATH.exists():
             try:
                 raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and "hf_model_repos" in raw:
+                    raw_repos = raw["hf_model_repos"]
+                    raw = dict(raw)
+                    if isinstance(raw_repos, list):
+                        cleaned_repos = []
+                        for entry in raw_repos:
+                            try:
+                                cleaned_repos.append(HFModelRepoItem.model_validate(entry).model_dump())
+                            except Exception:
+                                continue
+                        raw["hf_model_repos"] = cleaned_repos
+                    else:
+                        raw.pop("hf_model_repos", None)
                 return AppConfig.model_validate(raw)
             except Exception as exc:
                 bak_path = CONFIG_PATH.with_name("config.json.bak")
