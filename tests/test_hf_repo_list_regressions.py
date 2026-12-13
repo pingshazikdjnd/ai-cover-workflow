@@ -83,12 +83,25 @@ def test_normalize_hf_repo_identity_semantics() -> None:
         assert normalize_hf_repo_identity(url) == expected
 
     sub_a = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/main/singerA/")
+    sub_a_enc = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/main/singer%41")
+    sub_a_upper = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/main/SingerA")
+    sub_a_lower = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/main/singera")
+    sub_cn_enc = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/main/%E6%AD%8C%E6%89%8BA")
+    sub_cn_raw = normalize_hf_repo_identity("https://hf-mirror.com/owner/repo/tree/main/歌手A")
     sub_b = normalize_hf_repo_identity("https://hf-mirror.com/owner/repo/tree/main/singerB")
-    sub_v2 = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/v2/singerA")
-    assert sub_a == "owner/repo/tree/main/singera"
-    assert sub_b == "owner/repo/tree/main/singerb"
-    assert sub_v2 == "owner/repo/tree/v2/singera"
-    assert len({expected, sub_a, sub_b, sub_v2}) == 4
+    sub_v2 = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/Release-V2/singerA")
+    root_cap_main = normalize_hf_repo_identity("https://huggingface.co/owner/repo/tree/Main")
+    assert sub_a == "owner/repo/tree/main/singerA"
+    assert sub_a_enc == "owner/repo/tree/main/singerA"
+    assert sub_a_upper == "owner/repo/tree/main/SingerA"
+    assert sub_a_lower == "owner/repo/tree/main/singera"
+    assert sub_a_upper != sub_a_lower
+    assert sub_cn_enc == "owner/repo/tree/main/歌手A"
+    assert sub_cn_enc == sub_cn_raw
+    assert sub_b == "owner/repo/tree/main/singerB"
+    assert sub_v2 == "owner/repo/tree/Release-V2/singerA"
+    assert root_cap_main == "owner/repo/tree/Main"
+    assert len({expected, sub_a, sub_a_upper, sub_a_lower, sub_cn_raw, sub_b, sub_v2, root_cap_main}) == 8
 
 
 def test_legacy_config_migration_and_explicit_empty_list(
@@ -164,6 +177,37 @@ def test_legacy_config_migration_and_explicit_empty_list(
         {"name": "合法歌手", "url": "https://huggingface.co/good/repo"}
     ]
     assert tolerant.hf_model_repo == "https://huggingface.co/good/repo"
+
+    # 6. Legacy config with overlong or newline hf_model_repo drops only that repo, preserving other config fields
+    for bad_legacy_url in (
+        "https://huggingface.co/owner/repo/" + ("x" * 520),
+        "https://huggingface.co/owner/repo?note=a\nb",
+    ):
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "proxy_url": "http://127.0.0.1:7897",
+                    "rclone_client_id": "keep-cid",
+                    "folders": {
+                        "drive_root": "/content/drive/MyDrive",
+                        "music_dir": "custom_music",
+                        "vocal_sep_dir": "v",
+                        "deharmony_dir": "h",
+                        "dereverb_dir": "d",
+                        "output_dir": "o",
+                        "applio_backup_dir": "b",
+                    },
+                    "hf_model_repo": bad_legacy_url,
+                }
+            ),
+            encoding="utf-8",
+        )
+        degraded = cfg_mod.load_config()
+        assert degraded.hf_model_repo == ""
+        assert degraded.hf_model_repos == []
+        assert degraded.proxy_url == "http://127.0.0.1:7897"
+        assert degraded.rclone_client_id == "keep-cid"
+        assert degraded.folders.music_dir == "custom_music"
 
 
 def test_put_config_hf_repo_list_validation_and_no_cache_side_effects(
@@ -354,3 +398,19 @@ def test_import_hf_save_to_repos_respects_default_and_deduplicates(
         assert d4["hf_model_repo"] == url_c
         assert d4["hf_model_repos"] == [{"name": "", "url": url_c}]
         _wait_for_job(hub, d4["job"]["id"])
+
+        # 5. Newline inside query with save_to_repos=True returns HTTP 400 cleanly without launching job
+        jobs_before_bad = len(hub.jobs)
+        r5 = client.post(
+            "/api/applio/import-hf",
+            json={
+                "repo_url": "https://huggingface.co/owner/repo?note=a\nb",
+                "folder_name": "bad_dir",
+                "files": ["voice.pth"],
+                "save_to_repos": True,
+            },
+            headers=HDRS,
+        )
+        assert r5.status_code == 400
+        assert len(hub.jobs) == jobs_before_bad
+        assert [it.url for it in cfg_mod.load_config().hf_model_repos] == [url_c]

@@ -182,19 +182,28 @@ def load_config() -> AppConfig:
         if CONFIG_PATH.exists():
             try:
                 raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and "hf_model_repos" in raw:
-                    raw_repos = raw["hf_model_repos"]
+                if isinstance(raw, dict):
                     raw = dict(raw)
-                    if isinstance(raw_repos, list):
-                        cleaned_repos = []
-                        for entry in raw_repos:
+                    if "hf_model_repos" in raw:
+                        raw_repos = raw["hf_model_repos"]
+                        if isinstance(raw_repos, list):
+                            cleaned_repos = []
+                            for entry in raw_repos:
+                                try:
+                                    cleaned_repos.append(HFModelRepoItem.model_validate(entry).model_dump())
+                                except Exception:
+                                    continue
+                            raw["hf_model_repos"] = cleaned_repos
+                        else:
+                            raw.pop("hf_model_repos", None)
+                    if "hf_model_repos" not in raw:
+                        raw_default = raw.get("hf_model_repo")
+                        if isinstance(raw_default, str) and raw_default.strip():
                             try:
-                                cleaned_repos.append(HFModelRepoItem.model_validate(entry).model_dump())
+                                HFModelRepoItem.model_validate({"name": "", "url": raw_default})
                             except Exception:
-                                continue
-                        raw["hf_model_repos"] = cleaned_repos
-                    else:
-                        raw.pop("hf_model_repos", None)
+                                raw["hf_model_repo"] = ""
+                                raw["hf_model_repos"] = []
                 return AppConfig.model_validate(raw)
             except Exception as exc:
                 bak_path = CONFIG_PATH.with_name("config.json.bak")

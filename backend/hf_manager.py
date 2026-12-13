@@ -36,8 +36,10 @@ def normalize_hf_repo_identity(raw_url: str) -> str:
     """Normalizes an HF model repo URL/shorthand into a deduplication key.
 
     Strips query/hash/trailing slashes, host prefixes (huggingface.co / hf-mirror.com),
-    optional `/models/` prefix, and default-branch suffixes (`/tree/main` or `/tree/master`),
-    while preserving non-default branches and subpaths.
+    optional `/models/` prefix, and lowercase default-branch suffixes (`/tree/main` or
+    `/tree/master`) when no subpath is present. Owner/repo and ref kind (`tree`/`blob`/
+    `resolve`) are lowercased; revision and subpath are percent-decoded while preserving
+    their original case.
     """
     cleaned = re.split(r"[?#]", str(raw_url or "").strip(), maxsplit=1)[0].strip().rstrip("/")
     if not cleaned:
@@ -47,10 +49,25 @@ def normalize_hf_repo_identity(raw_url: str) -> str:
         "",
         cleaned,
         flags=re.IGNORECASE,
+    ).strip("/")
+    m = re.match(
+        r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?:/(tree|blob|resolve)/([^/]+)(?:/(.*))?)?$",
+        cleaned,
+        flags=re.IGNORECASE,
     )
-    cleaned = cleaned.strip("/")
-    cleaned = re.sub(r"/tree/(?:main|master)$", "", cleaned, flags=re.IGNORECASE)
-    return cleaned.lower()
+    if not m:
+        return cleaned.lower()
+    repo_id = m.group(1).lower()
+    kind = (m.group(2) or "").lower()
+    if not kind:
+        return repo_id
+    revision = urllib.parse.unquote(m.group(3) or "")
+    subpath = urllib.parse.unquote((m.group(4) or "").strip("/")).strip("/")
+    if kind == "tree" and not subpath and revision in ("main", "master"):
+        return repo_id
+    if subpath:
+        return f"{repo_id}/{kind}/{revision}/{subpath}"
+    return f"{repo_id}/{kind}/{revision}"
 
 
 def parse_hf_url(raw_url: str) -> ParsedHFRef:

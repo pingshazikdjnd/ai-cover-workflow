@@ -28,7 +28,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
@@ -2113,23 +2113,25 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
         clean_repo_url = req.repo_url.strip()
         repo_saved = False
         if req.save_to_repos and clean_repo_url:
-            if len(clean_repo_url) > 512:
-                raise HTTPException(status_code=400, detail="模型仓库地址长度不能超过 512 个字符")
-            norm_target = normalize_hf_repo_identity(clean_repo_url)
+            try:
+                new_item = HFModelRepoItem(name="", url=clean_repo_url)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"模型仓库地址格式无效：{exc}")
+            norm_target = normalize_hf_repo_identity(new_item.url)
             matched_existing = next(
                 (it for it in cfg.hf_model_repos if normalize_hf_repo_identity(it.url) == norm_target),
                 None,
             )
             if matched_existing is None:
                 if len(cfg.hf_model_repos) < MAX_HF_MODEL_REPOS:
-                    cfg.hf_model_repos.append(HFModelRepoItem(name="", url=clean_repo_url))
+                    cfg.hf_model_repos.append(new_item)
                     if not (cfg.hf_model_repo or "").strip():
-                        cfg.hf_model_repo = clean_repo_url
+                        cfg.hf_model_repo = new_item.url
                     save_config(cfg)
                     repo_saved = True
                 else:
                     hub.log(
-                        f"已保存的模型仓库列表已达上限 ({MAX_HF_MODEL_REPOS} 条)，未自动追加：{clean_repo_url}",
+                        f"已保存的模型仓库列表已达上限 ({MAX_HF_MODEL_REPOS} 条)，未自动追加：{new_item.url}",
                         level="warn",
                     )
             elif not (cfg.hf_model_repo or "").strip():

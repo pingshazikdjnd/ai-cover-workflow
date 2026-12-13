@@ -1812,13 +1812,33 @@ function getSelectedHfQuickRepo() {
   return getConfiguredHfRepo() || (saved[0]?.url || "");
 }
 
+function safeDecodeUriComponent(val) {
+  const s = String(val || "");
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    return s;
+  }
+}
+
 function normalizeHfRepoIdentity(rawUrl) {
   let s = String(rawUrl || "").trim().split(/[?#]/, 1)[0].trim().replace(/\/+$/, "");
   if (!s) return "";
   s = s.replace(/^https?:\/\/(?:www\.)?(?:huggingface\.co|hf-mirror\.com)\/(?:models\/)?/i, "");
   s = s.replace(/^\/+|\/+$/g, "");
-  s = s.replace(/\/tree\/(?:main|master)$/i, "");
-  return s.toLowerCase();
+  const m = s.match(
+    /^([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)(?:\/(tree|blob|resolve)\/([^/]+)(?:\/(.*))?)?$/i
+  );
+  if (!m) return s.toLowerCase();
+  const repoId = m[1].toLowerCase();
+  const kind = (m[2] || "").toLowerCase();
+  if (!kind) return repoId;
+  const revision = safeDecodeUriComponent(m[3] || "");
+  const subpath = safeDecodeUriComponent(String(m[4] || "").replace(/^\/+|\/+$/g, "")).replace(/^\/+|\/+$/g, "");
+  if (kind === "tree" && !subpath && (revision === "main" || revision === "master")) {
+    return repoId;
+  }
+  return subpath ? `${repoId}/${kind}/${revision}/${subpath}` : `${repoId}/${kind}/${revision}`;
 }
 
 function isValidHfRepoUrlFormat(rawUrl) {
@@ -2272,7 +2292,8 @@ async function importHfModels(requireQuickRepo = false) {
   const files = Array.from(state.hfSelectedFiles);
   if (!files.length) return toast("请至少选择一个要下载的 .pth / .index / .zip 文件", "err");
 
-  const usedUrl = (state.hfInspect.input_url || state.hfInspect.canonical_url || "").trim();
+  const inspectSnapshot = state.hfInspect;
+  const usedUrl = (inspectSnapshot.input_url || inspectSnapshot.canonical_url || "").trim();
   const saveToRepos = requireQuickRepo === true ? false : Boolean($("chkHfSaveRepo")?.checked);
   state.inFlightAction = true;
   resetProgressCtx("hf_import", 1, 1);
@@ -2284,7 +2305,7 @@ async function importHfModels(requireQuickRepo = false) {
         repo_url: usedUrl,
         folder_name: folderName,
         files,
-        revision: state.hfInspect.revision || "main",
+        revision: inspectSnapshot.revision || "main",
         extract_zips: $("chkHfExtractZip").checked,
         overwrite: $("chkHfOverwrite").checked,
         auto_stop: false,
@@ -2292,8 +2313,8 @@ async function importHfModels(requireQuickRepo = false) {
       }),
     });
     const usedNorm = normalizeHfRepoIdentity(usedUrl);
-    if (usedNorm && state.hfInspect) {
-      state.hfInspectCache.set(usedNorm, state.hfInspect);
+    if (usedNorm && inspectSnapshot) {
+      state.hfInspectCache.set(usedNorm, inspectSnapshot);
     }
     if (state.config) {
       if (typeof res?.hf_model_repo === "string") {
@@ -2305,7 +2326,39 @@ async function importHfModels(requireQuickRepo = false) {
         if (!state.selectedHfQuickRepo && state.config.hf_model_repo) {
           state.selectedHfQuickRepo = state.config.hf_model_repo;
         }
-        initSettingsHfReposDraft();
+        const settingsModalEl = $("settingsModal");
+        const isModalClosed = !settingsModalEl || settingsModalEl.classList.contains("hidden");
+        if (isModalClosed) {
+          initSettingsHfReposDraft();
+        } else if (res?.repo_saved) {
+          const savedItem = res.hf_model_repos.find(
+            (it) => it?.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it?.url) === usedNorm)
+          ) || { name: "", url: usedUrl };
+          const alreadyInDraft = state.settingsHfReposDraft.some(
+            (it) => it.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it.url) === usedNorm)
+          );
+          if (!alreadyInDraft) {
+            const editIdx = state.settingsHfEditIdx;
+            const pendingEdit = editIdx !== -1
+              ? {
+                  name: $(`cfgHfEditName_${editIdx}`)?.value ?? "",
+                  url: $(`cfgHfEditUrl_${editIdx}`)?.value ?? "",
+                }
+              : null;
+            state.settingsHfReposDraft.push({
+              name: savedItem.name || "",
+              url: savedItem.url || usedUrl,
+            });
+            if (!state.settingsHfDefaultUrl) {
+              state.settingsHfDefaultUrl = state.config.hf_model_repo || savedItem.url || usedUrl;
+            }
+            renderSettingsHfReposList();
+            if (pendingEdit && editIdx !== -1) {
+              if ($(`cfgHfEditName_${editIdx}`)) $(`cfgHfEditName_${editIdx}`).value = pendingEdit.name;
+              if ($(`cfgHfEditUrl_${editIdx}`)) $(`cfgHfEditUrl_${editIdx}`).value = pendingEdit.url;
+            }
+          }
+        }
       }
     }
     if ($("hfRepoUrl")) $("hfRepoUrl").value = usedUrl;
@@ -2825,6 +2878,7 @@ function validateSettingsHfRepoFields(rawName, rawUrl, ignoreIdx = -1) {
 }
 
 function addHfRepoToDraft(rawName, rawUrl) {
+  if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return false;
   if (state.settingsHfReposDraft.length >= 50) {
     toast("保存的模型仓库数量不能超过 50 个", "err");
     return false;
@@ -2961,7 +3015,8 @@ function renderSettingsHfReposList() {
       btnDef.className = "btn btn-secondary btn-xs";
       btnDef.textContent = "设为默认";
       btnDef.onclick = () => {
-        state.settingsHfDefaultUrl = item.url;
+        if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+        state.settingsHfDefaultUrl = state.settingsHfReposDraft[idx]?.url || item.url;
         renderSettingsHfReposList();
       };
       actions.appendChild(btnDef);
@@ -2972,6 +3027,7 @@ function renderSettingsHfReposList() {
     btnEdit.className = "btn btn-ghost btn-xs";
     btnEdit.textContent = "编辑";
     btnEdit.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
       state.settingsHfEditIdx = idx;
       renderSettingsHfReposList();
     };
@@ -2984,6 +3040,7 @@ function renderSettingsHfReposList() {
     btnUp.title = "上移";
     btnUp.disabled = idx === 0;
     btnUp.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
       if (idx <= 0) return;
       const copy = state.settingsHfReposDraft;
       [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
@@ -2998,7 +3055,8 @@ function renderSettingsHfReposList() {
     btnDown.title = "下移";
     btnDown.disabled = idx === items.length - 1;
     btnDown.onclick = () => {
-      if (idx >= items.length - 1) return;
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+      if (idx >= state.settingsHfReposDraft.length - 1) return;
       const copy = state.settingsHfReposDraft;
       [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
       renderSettingsHfReposList();
@@ -3010,12 +3068,11 @@ function renderSettingsHfReposList() {
     btnDel.className = "btn btn-danger btn-xs";
     btnDel.textContent = "删除";
     btnDel.onclick = () => {
+      if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
       const removed = state.settingsHfReposDraft.splice(idx, 1)[0];
       if (removed && isDraftRepoDefault(removed.url)) {
         state.settingsHfDefaultUrl = state.settingsHfReposDraft[0]?.url || "";
       }
-      if (state.settingsHfEditIdx === idx) state.settingsHfEditIdx = -1;
-      else if (state.settingsHfEditIdx > idx) state.settingsHfEditIdx -= 1;
       renderSettingsHfReposList();
     };
     actions.appendChild(btnDel);

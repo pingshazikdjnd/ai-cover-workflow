@@ -846,7 +846,7 @@ vm.runInContext(testableSrc, ctx);
         assert "JS_AUTH_FLOW_OK" in run.stdout
 
 
-def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow() -> None:
+def test_frontend_step4_hf_quick_checkbox_and_dropdown_flow(tmp_path: Path) -> None:
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     css = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
     js_path = ROOT / "frontend" / "app.js"
@@ -886,19 +886,34 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf8");
+const src = fs.readFileSync(process.argv[2], "utf8");
 const fetches = [];
+
+function removeIds(node) {
+  if (!node) return;
+  if (node.id && els.get(node.id) === node) els.delete(node.id);
+  for (const c of node.children || []) removeIds(c);
+}
 
 function makeEl(id = "") {
   const classes = new Set();
   const listeners = {};
+  let _id = id;
   let _innerHTML = "";
   const el = {
-    id,
+    get id() { return _id; },
+    set id(v) {
+      if (_id && els.get(_id) === el) els.delete(_id);
+      _id = String(v || "");
+      if (_id) els.set(_id, el);
+    },
     get innerHTML() { return _innerHTML; },
     set innerHTML(v) {
       _innerHTML = String(v ?? "");
-      if (!_innerHTML) el.children = [];
+      if (!_innerHTML) {
+        for (const c of el.children) removeIds(c);
+        el.children = [];
+      }
     },
     textContent: "",
     value: "",
@@ -995,6 +1010,7 @@ const inspectRespC = {
   ],
 };
 let pendingInspectResolver = null;
+let pendingImportResolver = null;
 
 const ctx = {
   console,
@@ -1010,6 +1026,7 @@ const ctx = {
   AbortController,
   structuredClone: typeof structuredClone === "function" ? structuredClone : (v) => JSON.parse(JSON.stringify(v)),
   encodeURIComponent,
+  decodeURIComponent,
   crypto: { randomUUID: () => "hf-tab-1" },
   window: { addEventListener() {}, location: { reload() {} } },
   document: {
@@ -1044,6 +1061,11 @@ const ctx = {
       return { ok: true, status: 200, json: async () => inspectResp };
     }
     if (url === "/api/applio/import-hf") {
+      if (pendingImportResolver) {
+        const fn = pendingImportResolver;
+        pendingImportResolver = null;
+        return fn(body);
+      }
       const curCfg = ctx.__state.config || {};
       const existingRepos = Array.isArray(curCfg.hf_model_repos)
         ? curCfg.hf_model_repos.map((x) => ({ ...x }))
@@ -1440,12 +1462,134 @@ vm.runInContext(testableSrc, ctx);
   assert.strictEqual(ctx.getSelectedHfQuickRepo(), "https://huggingface.co/demo/models/tree/main/singerA");
   assert.strictEqual(getEl("hfQuickRepoLabel").textContent, "子目录A · demo/models/singerA");
 
+  // 16. Frontend normalizeHfRepoIdentity decodes percent-encoding, preserves branch/subpath case, and keeps lowercase main/master root collapse
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/Owner/Repo/tree/main/singer%41"),
+    "owner/repo/tree/main/singerA"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://hf-mirror.com/owner/repo/tree/main/%E6%AD%8C%E6%89%8BA"),
+    "owner/repo/tree/main/歌手A"
+  );
+  assert.notStrictEqual(
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/main/SingerA"),
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/main/singera")
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("owner/repo/tree/Release-V2/SubDir"),
+    "owner/repo/tree/Release-V2/SubDir"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/master"),
+    "owner/repo"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/Main"),
+    "owner/repo/tree/Main"
+  );
+  assert.strictEqual(
+    ctx.normalizeHfRepoIdentity("https://huggingface.co/owner/repo/tree/main/%E0%A4%A"),
+    "owner/repo/tree/main/%E0%A4%A"
+  );
+
+  // 17. importHfModels snapshots state.hfInspect before await so mid-flight repo switches cannot poison cache for usedUrl
+  ctx.__state.status = { logged_in: true, pending_auth: null };
+  ctx.__state.hfInspectCache.clear();
+  ctx.__state.hfInspect = inspectResp;
+  ctx.__state.hfSelectedFiles = new Set(["singerA/voiceA.pth"]);
+  getEl("hfTargetFolder").value = "singerA";
+  let resolveSlowImport;
+  pendingImportResolver = () => new Promise((res) => { resolveSlowImport = res; });
+  const slowImportPromise = ctx.importHfModels(false);
+  // Switch active inspect to repoB while import-hf is in flight
+  ctx.__state.hfInspect = inspectRespB;
+  resolveSlowImport({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      hf_model_repo: ctx.__state.config.hf_model_repo,
+      hf_model_repos: ctx.__state.config.hf_model_repos,
+      repo_saved: false,
+    }),
+  });
+  await slowImportPromise;
+  assert.strictEqual(ctx.__state.hfInspectCache.get("demo/models").repo_id, "demo/models");
+
+  // 18. importHfModels while settingsModal is open preserves draft, top inputs, and active inline edit while appending repo_saved=true
+  getEl("btnOpenSettings").onclick();
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), false);
+  getEl("cfgHfRepoNewName").value = "正在输入的名字";
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/draft/pending";
+  // Click "编辑" on row 0 (not default, or whichever row has 编辑 button)
+  const findRowAction = (rowIdx, btnText) => {
+    const row = getEl("cfgHfRepoList").children[rowIdx];
+    const acts = row.children[1];
+    return acts.children.find((b) => b.textContent === btnText);
+  };
+  findRowAction(0, "编辑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  getEl("cfgHfEditName_0").value = "未保存的行内备注";
+
+  ctx.__state.hfInspect = inspectRespC;
+  ctx.__state.hfSelectedFiles = new Set(["c_voice.pth"]);
+  getEl("hfTargetFolder").value = "repoC";
+  getEl("chkHfSaveRepo").checked = true;
+  await ctx.importHfModels(false);
+  assert.strictEqual(getEl("settingsModal").classList.contains("hidden"), false);
+  assert.strictEqual(getEl("cfgHfRepoNewName").value, "正在输入的名字");
+  assert.strictEqual(getEl("cfgHfRepoNewUrl").value, "https://huggingface.co/draft/pending");
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  assert.strictEqual(getEl("cfgHfEditName_0").value, "未保存的行内备注");
+  assert.ok(ctx.__state.settingsHfReposDraft.some((it) => it.url === "https://huggingface.co/third/repoC/tree/main"));
+
+  // 19. Inline edit commits before list ops / addHfRepoToDraft; invalid edit blocks op and preserves input; cancel discards
+  getEl("cfgHfEditUrl_0").value = "invalid url without slash";
+  const countDuringBadEdit = ctx.__state.settingsHfReposDraft.length;
+  const defDuringBadEdit = ctx.__state.settingsHfDefaultUrl;
+  findRowAction(1, "编辑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  assert.strictEqual(getEl("cfgHfEditUrl_0").value, "invalid url without slash");
+  findRowAction(1, "↑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  findRowAction(1, "删除").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, countDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  const nonDefIdx = ctx.__state.settingsHfReposDraft.findIndex(
+    (it, i) => i > 0 && it.url !== ctx.__state.settingsHfDefaultUrl
+  );
+  assert.ok(nonDefIdx > 0);
+  findRowAction(nonDefIdx, "设为默认").onclick();
+  assert.strictEqual(ctx.__state.settingsHfDefaultUrl, defDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+  getEl("btnAddCfgHfRepo").onclick();
+  assert.strictEqual(ctx.__state.settingsHfReposDraft.length, countDuringBadEdit);
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, 0);
+
+  // Cancel discards invalid edit
+  const cancelEditBtn = getEl("cfgHfRepoList").children[0].children[0].children[1].children.find(
+    (b) => b.textContent === "取消"
+  );
+  cancelEditBtn.onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, -1);
+
+  // Valid inline edit on row 0 is committed automatically before moving row 1 up
+  findRowAction(0, "编辑").onclick();
+  getEl("cfgHfEditName_0").value = "已提交编辑";
+  const row1OrigUrl = ctx.__state.settingsHfReposDraft[1].url;
+  findRowAction(1, "↑").onclick();
+  assert.strictEqual(ctx.__state.settingsHfEditIdx, -1);
+  assert.strictEqual(ctx.__state.settingsHfReposDraft[0].url, row1OrigUrl);
+  assert.strictEqual(ctx.__state.settingsHfReposDraft[1].name, "已提交编辑");
+
   console.log("JS_HF_QUICK_FLOW_OK");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
-    run = subprocess.run([node_bin, "-e", harness, str(js_path)], capture_output=True, text=True, check=False)
+    harness_path = tmp_path / "hf_quick_flow_harness.js"
+    harness_path.write_text(harness, encoding="utf-8")
+    run = subprocess.run([node_bin, str(harness_path), str(js_path)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, f"Node HF quick flow test failed:\n{run.stdout}\n{run.stderr}"
     assert "JS_HF_QUICK_FLOW_OK" in run.stdout
