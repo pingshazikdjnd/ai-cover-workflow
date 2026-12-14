@@ -149,11 +149,48 @@
                     <p class="muted">先将歌曲传到 Google Drive 的 <code>music/&lt;批次名&gt;/</code>，再点选下方批次。</p>
                   </div>
                 </div>
-                <button class="btn btn-secondary btn-sm" id="btnRefreshBatches">刷新列表</button>
+                <div class="header-btns">
+                  <button class="btn btn-ghost btn-sm" id="btnOpenDriveMusic" type="button">打开云盘 music/ ↗</button>
+                  <button class="btn btn-secondary btn-sm" id="btnRefreshBatches" type="button">刷新列表</button>
+                </div>
               </div>
 
               <div class="batch-grid" id="batchGrid">
                 <div class="empty-box">正在直连 Google Drive 读取 <code>music/</code> 批次列表（0 GPU）...</div>
+              </div>
+
+              <div class="drive-alert-banner hidden" id="looseMusicBanner">
+                <div class="drive-alert-copy">
+                  <strong id="looseMusicSummary">检测到 music/ 根目录有未建批次的散落原曲</strong>
+                  <span class="muted">未放入批次子文件夹将无法被扫描；点击右侧可纯云端 0 流量归入批次（不覆盖同名文件）。</span>
+                </div>
+                <div class="drive-alert-actions">
+                  <input type="text" id="looseArchiveBatchName" class="input input-sm" placeholder="目标批次名（默认当天日期）" />
+                  <button type="button" class="btn btn-primary btn-xs" id="btnArchiveLooseMusic">一键归入新批次</button>
+                </div>
+              </div>
+
+              <div class="drive-alert-banner drive-alert-info hidden" id="nestedMusicNotice">
+                <div class="drive-alert-copy">
+                  <strong id="nestedMusicSummary">当前批次根目录暂无音频</strong>
+                  <span class="muted" id="nestedMusicDetail"></span>
+                </div>
+                <div class="drive-alert-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnOpenNestedBatchDrive">打开该批次云盘目录 ↗</button>
+                </div>
+              </div>
+
+              <div class="drive-return-hint hidden" id="externalUploadReturnHint">
+                <span id="externalUploadReturnMsg">已在 Google Drive 打开目录，拖完歌曲后切回本页会自动刷新，或点击右侧手动刷新。</span>
+                <div class="header-btns">
+                  <button type="button" class="btn btn-primary btn-xs" id="btnExternalUploadRefreshNow">我已传完，立即刷新</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnDismissExternalHint" aria-label="关闭提示">✕</button>
+                </div>
+              </div>
+
+              <div class="drive-external-row">
+                <input type="text" id="newDriveBatchName" class="input input-sm flex-1" placeholder="新建云盘批次名（如：2026-新歌批次），一键建好目录并跳去传歌" />
+                <button type="button" class="btn btn-secondary btn-sm" id="btnCreateDriveBatchUpload">新建批次并去云盘上传 ↗</button>
               </div>
 
               <details class="subtle-collapse" id="uploadSongsDetails">
@@ -164,6 +201,16 @@
                   <input type="file" id="uploadFilesInput" class="input file-input" multiple accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.mp4,.mkv" />
                   <button class="btn btn-secondary btn-sm" id="btnUploadSongs">直传到云盘</button>
                 </div>
+              </details>
+
+              <details class="subtle-collapse" id="importDriveFolderDetails">
+                <summary>粘贴 Google Drive 文件夹链接云端秒导入（0 本地流量 · 仅复制，不移动原文件）</summary>
+                <div class="upload-inline drive-import-inline">
+                  <input type="text" id="importDriveFolderUrl" class="input input-sm" placeholder="https://drive.google.com/drive/folders/..." />
+                  <input type="text" id="importDriveBatchName" class="input input-sm" placeholder="目标批次名（如：2026-分享歌单）" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnImportDriveFolder">云端复制导入</button>
+                </div>
+                <small class="muted">云端复制，不消耗本地流量，不会移动原目录文件（仅复制该文件夹顶层音频文件）。</small>
               </details>
             </section>
 
@@ -232,7 +279,7 @@
 
               <div class="drive-listen-note">
                 <span>🎧 如需试听干音确认男/女声，请直接在 Google Drive 网页版对应目录（<code id="dryListenPath">De-reverb/&lt;批次名&gt;/</code>）在线播放，本控制台不再下载试听缓存到本地。</span>
-                <a class="btn btn-ghost btn-xs" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
+                <a class="btn btn-ghost btn-xs" id="btnOpenDryDrive" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
               </div>
 
               <div class="dry-list" id="dryVocalList">
@@ -545,7 +592,7 @@
                 </div>
                 <div class="drive-listen-note">
                   <span>🎧 如需在线试听成品效果，请直接前往 Google Drive 网页版对应目录播放，或点右上角【高速直下到本地】后本地试听。</span>
-                  <a class="btn btn-ghost btn-xs" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
+                  <a class="btn btn-ghost btn-xs" id="btnOpenOutputDrive" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">打开 Google Drive ↗</a>
                 </div>
                 <div class="output-list" id="outputList">
                   <div class="muted">暂无成品（完成后可直接去 Google Drive 的 <code>推理后音频</code> 下载，也可点右上角高速直下到本地）。</div>
@@ -702,11 +749,26 @@
           <small class="muted">可点“设为默认”指定每次打开项目时步骤 4 的默认仓库；同仓库不同子目录（如 <code>.../tree/main/singerA</code>）可分别保存。</small>
         </div>
 
-        <details class="subtle-collapse">
+        <details class="subtle-collapse" id="cfgOAuthDetails">
           <summary>可选：自备 Google Drive OAuth Client ID（一般留空即可）</summary>
-          <div class="two-col" style="margin-top:10px;">
-            <label class="field"><span>Client ID</span><input type="text" id="cfgClientId" class="input input-sm" placeholder="可选" /></label>
-            <label class="field"><span>Client Secret</span><input type="password" id="cfgClientSecret" class="input input-sm" placeholder="可选" /></label>
+          <div class="oauth-settings-box">
+            <div class="oauth-status-row">
+              <div class="oauth-status-left">
+                <span class="oauth-badge oauth-badge-shared" id="rcloneOAuthStatusBadge">默认公共通道</span>
+                <button type="button" class="btn btn-primary btn-xs hidden" id="btnReauthFromSettings">立即重新授权</button>
+              </div>
+              <a class="oauth-help-link" id="lnkCustomDriveOAuthHelp" href="https://github.com/pingshazikdjnd/ai-cover-workflow#custom-drive-oauth" target="_blank" rel="noopener">如何获取？查看主页教程 ↗</a>
+            </div>
+            <div class="oauth-import-row">
+              <input type="file" id="cfgOAuthJsonFile" class="hidden" accept=".json,application/json" />
+              <button type="button" class="btn btn-secondary btn-xs" id="btnImportOAuthJson">导入 Google OAuth JSON</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnClearOAuthCreds">清空恢复默认</button>
+            </div>
+            <div class="oauth-json-msg hidden" id="cfgOAuthJsonMsg"></div>
+            <div class="two-col">
+              <label class="field"><span>Client ID</span><input type="text" id="cfgClientId" class="input input-sm" placeholder="可选" /></label>
+              <label class="field"><span>Client Secret</span><input type="password" id="cfgClientSecret" class="input input-sm" placeholder="可选" /></label>
+            </div>
           </div>
         </details>
       </div>
