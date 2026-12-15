@@ -1134,17 +1134,22 @@ def test_put_config_quota_invalidation_for_proxy_gpu_and_unrelated(
         assert r3.status_code == 200 and len(seen_proxies) == 2
         assert seen_proxies[-1] == "http://127.0.0.1:8899"
 
-        # Change unrelated field (download_dir / music_dir) -> keeps quota cache intact
+        # Change unrelated field (download_dir / music_dir) -> keeps quota cache & epoch intact
+        epoch_before_unrelated = colab._quota_epoch
         cur_cfg["folders"]["music_dir"] = "music-v2"
         p2 = client.put("/api/config", json=cur_cfg, headers=HDRS)
         assert p2.status_code == 200
+        assert colab._quota_epoch == epoch_before_unrelated
         r4 = client.get("/api/colab/quota")
         assert r4.status_code == 200 and len(seen_proxies) == 2
 
-        # Change gpu_type -> invalidates quota cache
+        # Change gpu_type -> invalidates quota cache and bumps _quota_epoch BEFORE next GET
+        epoch_before_gpu_change = colab._quota_epoch
         cur_cfg["gpu_type"] = "L4"
         p3 = client.put("/api/config", json=cur_cfg, headers=HDRS)
         assert p3.status_code == 200
+        assert colab._quota_epoch > epoch_before_gpu_change
+        assert colab._quota_cache is None
         r5 = client.get("/api/colab/quota")
         assert r5.status_code == 200 and len(seen_proxies) == 3
         assert r5.json()["target_gpu"] == "L4"
@@ -1257,9 +1262,19 @@ def test_probe_setup_error_clears_python_cache_and_falls_back_while_not_logged_i
     cfg = cfg_mod.load_config().model_copy(update={"proxy_url": ""})
     monkeypatch.setattr(colab, "is_installed", lambda: True)
 
-    # Case A: python exists, imports fail with ModuleNotFoundError -> probe_setup_error -> fallback to `colab usage`
+    # Case A: python exists, google imports succeed, colab_cli import fails -> probe_setup_error -> fallback to `colab usage`
     stub_missing = tmp_path / "stub_missing_site"
-    stub_missing.mkdir(parents=True)
+    (stub_missing / "google" / "auth" / "transport").mkdir(parents=True)
+    (stub_missing / "google" / "oauth2").mkdir(parents=True)
+    (stub_missing / "google" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_missing / "google" / "auth" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_missing / "google" / "auth" / "transport" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_missing / "google" / "auth" / "transport" / "requests.py").write_text(
+        "class AuthorizedSession: pass\nclass Request: pass\n",
+        encoding="utf-8",
+    )
+    (stub_missing / "google" / "oauth2" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_missing / "google" / "oauth2" / "credentials.py").write_text("class Credentials: pass\n", encoding="utf-8")
     (stub_missing / "colab_cli.py").write_text("raise ModuleNotFoundError('No module named colab_cli')\n", encoding="utf-8")
 
     monkeypatch.setenv("PYTHONPATH", str(stub_missing))
@@ -1512,5 +1527,300 @@ def test_stop_all_orphan_timeout_clears_caches_emits_refresh_and_returns_504(
         assert colab.drive_mounted is False
         assert colab.orphan_detected is True
         assert [x["endpoint"] for x in colab.orphan_endpoints] == ["m-s-orphan-1"]
+        assert "status_refresh" in events
+
+
+def test_running_unverified_gpu_never_borrows_target_gpu_rate(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg_a100 = cfg_mod.load_config().model_copy(update={"gpu_type": "A100"})
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    async def running_zero_rate_a100_eligible(_cfg):
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 1,
+            "eligibleGpus": ["T4", "A100"],
+            "ineligibleGpus": [],
+            "freeCcuQuotaInfo": {"remainingTokens": "11800"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", running_zero_rate_a100_eligible)
+
+    # Synthetic / drive-mount running state (active_hw is unverified) + target_gpu=A100 (eligible)
+    colab.gpu_active = True
+    colab.orphan_endpoints = []
+    colab._status_cache_is_synthetic = True
+    colab._status_cache = (
+        time.time(),
+        {"logged_in": True, "session_active": True, "session_hardware": "T4"},
+    )
+    q_running = asyncio.run(colab.get_quota_info(cfg_a100, force=True))
+    assert q_running["available"] is True
+    assert q_running["tier"] == "free"
+    assert q_running["target_gpu_eligible"] is True
+    assert q_running["estimate_mode"] == "none"
+    assert q_running["estimated_hours"] is None
+
+    # Standby (not running) still uses target_gpu default/observed rate
+    colab.gpu_active = False
+    colab._status_cache_is_synthetic = False
+    colab._status_cache = (time.time(), {"logged_in": True, "session_active": False, "session_hardware": ""})
+
+    async def standby_a100_eligible(_cfg):
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 0,
+            "eligibleGpus": ["T4", "A100"],
+            "ineligibleGpus": [],
+            "freeCcuQuotaInfo": {"remainingTokens": "11800"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", standby_a100_eligible)
+    q_standby = asyncio.run(colab.get_quota_info(cfg_a100, force=True))
+    assert q_standby["estimate_mode"] == "default_rate"
+    assert q_standby["estimate_rate_used"] == pytest.approx(11.8)
+    assert q_standby["estimated_hours"] == pytest.approx(1.0)
+
+
+def test_quota_respects_ttl_while_status_probe_lock_held(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    class _TimeoutLock:
+        def locked(self) -> bool:
+            return True
+
+        async def acquire(self) -> bool:
+            raise asyncio.TimeoutError()
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(colab, "_status_probe_lock", _TimeoutLock())
+
+    fetch_calls = {"n": 0}
+
+    async def never_called(_cfg):
+        fetch_calls["n"] += 1
+        return {}
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", never_called)
+
+    # Expired cache (> 60s) must NOT be served while _status_probe_lock is held; timeout yields retryable busy
+    colab._quota_cache = (
+        time.time() - 120.0,
+        {"available": True, "tier": "free", "target_gpu": "T4", "effective_cu": 4.0},
+    )
+    colab._last_failed_quota = None
+    q_expired = asyncio.run(colab.get_quota_info(cfg, force=False))
+    assert q_expired["available"] is False
+    assert q_expired["reason"] == "busy"
+    assert colab._last_failed_quota is None
+    assert fetch_calls["n"] == 0
+
+    # Fresh cache (< 60s) hits immediately without acquiring _status_probe_lock
+    colab._quota_cache = (
+        time.time() - 5.0,
+        {"available": True, "tier": "free", "target_gpu": "T4", "effective_cu": 4.0},
+    )
+    q_fresh = asyncio.run(colab.get_quota_info(cfg, force=False))
+    assert q_fresh["available"] is True
+    assert q_fresh["effective_cu"] == 4.0
+    assert fetch_calls["n"] == 0
+
+
+def test_forced_not_logged_in_retires_stale_success_quota_cache(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    async def signed_in_probe(_cfg):
+        return {
+            "currentBalance": 12.0,
+            "consumptionRateHourly": 0.0,
+            "assignmentsCount": 0,
+            "eligibleGpus": ["T4"],
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", signed_in_probe)
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r1 = client.get("/api/colab/quota?force=true")
+        assert r1.status_code == 200 and r1.json()["available"] is True
+
+        async def logged_out_probe(_cfg):
+            raise cm_mod._ColabNotLoggedInError("尚未登录 Colab 账号")
+
+        monkeypatch.setattr(colab, "_fetch_raw_ccu_info", logged_out_probe)
+        r2 = client.get("/api/colab/quota?force=true")
+        assert r2.status_code == 200
+        assert r2.json()["available"] is False
+        assert r2.json()["reason"] == "not_logged_in"
+        assert colab._quota_cache is None
+
+        # Immediate non-force GET must return not_logged_in, NOT old cached success
+        r3 = client.get("/api/colab/quota")
+        assert r3.status_code == 200
+        assert r3.json()["available"] is False
+        assert r3.json()["reason"] == "not_logged_in"
+
+
+def test_parse_nonneg_float_overflow_and_build_payload_failure_cached_without_rate_pollution(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    assert cm_mod._parse_nonneg_float(10**310, default=0.0) == 0.0
+    assert cm_mod._parse_nonneg_float("1e500", default=1.5) == 1.5
+
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    colab.gpu_active = True
+    colab.orphan_endpoints = []
+    colab._status_cache_is_synthetic = False
+    colab._status_cache = (
+        time.time(),
+        {"logged_in": True, "session_active": True, "session_hardware": "T4"},
+    )
+
+    async def sample_raw(_cfg):
+        return {
+            "currentBalance": 10**310,
+            "consumptionRateHourly": 1.6,
+            "assignmentsCount": 1,
+            "eligibleGpus": ["T4"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4000"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", sample_raw)
+
+    # First ensure malformed currentBalance 10**310 normalizes cleanly without OverflowError
+    q_ok = asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert q_ok["available"] is True
+    assert q_ok["balance_cu"] == 0.0
+
+    # Now verify _build_quota_payload exception enters _last_failed_quota and keeps _quota_cache None & rates clean
+    colab.invalidate_quota_cache()
+    colab._observed_gpu_rates.clear()
+
+    def broken_build(_raw, _cfg):
+        raise ValueError("malformed quota payload Bearer secret_tok")
+
+    monkeypatch.setattr(colab, "_build_quota_payload", broken_build)
+    q_err = asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert q_err["available"] is False
+    assert q_err["reason"] == "probe_failed"
+    assert "secret_tok" not in str(q_err.get("error") or "")
+    assert colab._quota_cache is None
+    assert colab._last_failed_quota is not None
+    assert "T4" not in colab._observed_gpu_rates
+
+
+def test_account_status_sync_invalidates_quota_on_switch_or_external_logout(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    state = {"email": "UserA@Example.com", "logged_in": True}
+
+    async def fake_run(_cfg, args, **_kw):
+        if args == ["whoami"]:
+            if state["logged_in"]:
+                return 0, f"Email: {state['email']}\nExpires in: 1 hour\n"
+            return 1, "Please login at https://accounts.google.com"
+        if args == ["sessions"]:
+            return 0, ""
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_run)
+
+    # Account A signed in + quota cached
+    asyncio.run(colab.get_account_status(cfg, force=True, fast=False))
+    colab._quota_cache = (time.time(), {"available": True, "tier": "free", "target_gpu": "T4"})
+    epoch_a = colab._quota_epoch
+
+    # Same account refresh (including case difference) keeps quota cache & epoch intact
+    state["email"] = "usera@example.com"
+    asyncio.run(colab.get_account_status(cfg, force=True, fast=False))
+    assert colab._quota_cache is not None
+    assert colab._quota_epoch == epoch_a
+
+    # Switch to Account B -> invalidates quota cache and bumps epoch
+    state["email"] = "userb@example.com"
+    asyncio.run(colab.get_account_status(cfg, force=True, fast=False))
+    assert colab._quota_cache is None
+    assert colab._quota_epoch > epoch_a
+
+    # Populate quota under Account B, then external logout -> invalidates quota cache & clears email
+    colab._quota_cache = (time.time(), {"available": True, "tier": "free", "target_gpu": "T4"})
+    epoch_b = colab._quota_epoch
+    state["logged_in"] = False
+    asyncio.run(colab.get_account_status(cfg, force=True, fast=False))
+    assert colab._quota_cache is None
+    assert colab._quota_epoch > epoch_b
+    assert colab._quota_account_email == ""
+
+
+def test_stop_all_orphan_spawn_error_and_timeout_clean_up_all_remaining(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
+
+    colab.drive_mounted = True
+    colab.orphan_endpoints = [
+        {"endpoint": "m-s-orphan-1", "hardware": "T4"},
+        {"endpoint": "m-s-orphan-2", "hardware": "L4"},
+        {"endpoint": "m-s-orphan-3", "hardware": "T4"},
+    ]
+    colab._status_cache = (time.time(), {"logged_in": True, "session_active": True, "session_hardware": "T4"})
+    colab._quota_cache = (time.time(), {"available": True, "tier": "free", "target_gpu": "T4"})
+
+    events: list[str] = []
+    orig_emit = hub.emit_event
+    monkeypatch.setattr(hub, "emit_event", lambda name, data: (events.append(name), orig_emit(name, data)))
+
+    stopped_eps: list[str] = []
+
+    async def fake_stop_run(_cfg, args, **_kw):
+        if args == ["stop", "--all"]:
+            return 0, "Stopped managed sessions"
+        if args == ["sessions"]:
+            return 0, (
+                "[?] m-s-orphan-1 | Hardware: T4\n"
+                "[?] m-s-orphan-2 | Hardware: L4\n"
+                "[?] m-s-orphan-3 | Hardware: T4"
+            )
+        if args[:2] == ["stop", "-s"]:
+            ep = args[2]
+            stopped_eps.append(ep)
+            if ep == "m-s-orphan-1":
+                raise TimeoutError("orphan-1 stop timed out")
+            if ep == "m-s-orphan-2":
+                raise FileNotFoundError("colab executable missing")
+            return 0, f"Stopped {ep}"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_stop_run)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/session/stop?stop_all=true", headers=HDRS)
+        assert r.status_code == 504
+        assert stopped_eps == ["m-s-orphan-1", "m-s-orphan-2", "m-s-orphan-3"]
+        assert colab._quota_cache is None
+        assert colab._status_cache is None
+        assert colab.drive_mounted is False
+        assert colab.orphan_detected is True
+        assert [x["endpoint"] for x in colab.orphan_endpoints] == ["m-s-orphan-1", "m-s-orphan-2"]
         assert "status_refresh" in events
 

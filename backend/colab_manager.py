@@ -239,7 +239,7 @@ def _parse_nonneg_float(val: Any, default: float = 0.0) -> float:
         return default
     try:
         num = float(str(val).strip()) if isinstance(val, str) else float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(num) or num < 0:
         return default
@@ -344,6 +344,7 @@ class ColabManager:
         self._quota_epoch: int = 0
         self._quota_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._last_failed_quota: Optional[tuple[float, dict[str, Any]]] = None
+        self._quota_account_email: str = ""
         self._colab_python_cache: Optional[str] = None
         self._observed_gpu_rates: dict[str, float] = {}
 
@@ -427,6 +428,18 @@ class ColabManager:
         self._quota_epoch += 1
         self._quota_cache = None
         self._last_failed_quota = None
+
+    def _sync_quota_account_identity(self, *, logged_in: bool, email: Optional[str]) -> None:
+        if not logged_in:
+            if self._quota_account_email or self._quota_cache is not None:
+                self.invalidate_quota_cache()
+            self._quota_account_email = ""
+            return
+        norm_email = (email or "").strip().lower()
+        if norm_email:
+            if self._quota_account_email and self._quota_account_email != norm_email:
+                self.invalidate_quota_cache()
+            self._quota_account_email = norm_email
 
     def is_installed(self) -> bool:
         if shutil.which("colab"):
@@ -1007,6 +1020,7 @@ class ColabManager:
                         self._status_cache_is_synthetic = True
                         self._last_failed_status = None
                         self._last_sessions_warn = None
+                        self._sync_quota_account_identity(logged_in=True, email=email)
                     return res
 
                 if not logged_in:
@@ -1064,6 +1078,7 @@ class ColabManager:
                     if not stale:
                         self._last_failed_status = None
                         self._last_sessions_warn = (time.time(), warn_res)
+                        self._sync_quota_account_identity(logged_in=True, email=email)
                     return warn_res
 
                 rc_s, sessions_text = sessions_res
@@ -1171,11 +1186,13 @@ class ColabManager:
                     res["warning"] = warning
                     self._last_failed_status = None
                     self._last_sessions_warn = (time.time(), res)
+                    self._sync_quota_account_identity(logged_in=logged_in, email=email)
                 else:
                     self._status_cache = (time.time(), res)
                     self._status_cache_is_synthetic = False
                     self._last_failed_status = None
                     self._last_sessions_warn = None
+                    self._sync_quota_account_identity(logged_in=logged_in, email=email)
                 return res
 
     @staticmethod
@@ -1499,12 +1516,23 @@ class ColabManager:
         else:
             effective_cu = None
 
-        active_hw = self._resolve_active_gpu_hardware()
-        if assignments_count == 1 and consumption_rate >= 0.3 and active_hw:
-            self._record_observed_gpu_rate(active_hw, consumption_rate)
+        now = time.time()
+        cached_session_active = False
+        cached_session_hw = ""
+        if self._status_cache and (now - self._status_cache[0]) < 60.0:
+            cached_payload = self._status_cache[1]
+            cached_session_active = bool(cached_payload.get("session_active"))
+            cached_session_hw = str(cached_payload.get("session_hardware") or "").strip().upper()
 
+        active_hw = self._resolve_active_gpu_hardware()
+        is_known_cpu_session = cached_session_active and cached_session_hw == "CPU"
         active_hw_usable = bool(active_hw and (active_hw not in ineligible_gpus))
-        has_running_session = (consumption_rate > 0) or active_hw_usable
+        has_unverified_running_gpu = (
+            (not active_hw_usable)
+            and (not is_known_cpu_session)
+            and (assignments_count > 0 or self.gpu_active or cached_session_active)
+        )
+        has_running_session = (consumption_rate > 0) or active_hw_usable or has_unverified_running_gpu
 
         estimated_hours: Optional[float] = None
         estimate_mode = "none"
@@ -1524,7 +1552,12 @@ class ColabManager:
                 estimate_rate_used = consumption_rate
                 estimated_hours = round(effective_cu / consumption_rate, 4)
             else:
-                rate_gpu = active_hw if active_hw_usable else (target_gpu if target_gpu != "CPU" else "")
+                if active_hw_usable:
+                    rate_gpu = active_hw
+                elif (not has_unverified_running_gpu) and target_gpu != "CPU":
+                    rate_gpu = target_gpu
+                else:
+                    rate_gpu = ""
                 if rate_gpu:
                     obs_rate = self._get_observed_gpu_rate(rate_gpu)
                     if obs_rate is not None and obs_rate > 0:
@@ -1552,7 +1585,7 @@ class ColabManager:
         else:
             tier = "unknown"
 
-        return {
+        payload = {
             "available": True,
             "tier": tier,
             "balance_cu": round(balance_cu, 4),
@@ -1571,6 +1604,9 @@ class ColabManager:
             "estimate_rate_used": estimate_rate_used,
             "updated_at": time.time(),
         }
+        if assignments_count == 1 and consumption_rate >= 0.3 and active_hw:
+            self._record_observed_gpu_rate(active_hw, consumption_rate)
+        return payload
 
     async def get_quota_info(self, cfg: AppConfig, *, force: bool = False) -> dict[str, Any]:
         target_gpu = (cfg.gpu_type or "T4").strip().upper() or "T4"
@@ -1592,9 +1628,6 @@ class ColabManager:
             cached = self._get_cached_quota_non_force(target_gpu)
             if cached is not None:
                 return cached
-            if self._status_probe_lock.locked() and self._quota_cache is not None:
-                if self._quota_cache[1].get("target_gpu") == target_gpu:
-                    return self._copy_quota_payload(self._quota_cache[1])
 
         epoch = self._quota_epoch
         async with self._quota_probe_lock:
@@ -1609,9 +1642,6 @@ class ColabManager:
                 cached = self._get_cached_quota_non_force(target_gpu)
                 if cached is not None:
                     return cached
-                if self._status_probe_lock.locked() and self._quota_cache is not None:
-                    if self._quota_cache[1].get("target_gpu") == target_gpu:
-                        return self._copy_quota_payload(self._quota_cache[1])
 
             if self._is_known_logged_out():
                 return self._unavailable_quota_payload(
@@ -1625,8 +1655,15 @@ class ColabManager:
                     try:
                         await asyncio.wait_for(self._status_probe_lock.acquire(), timeout=8.0)
                     except asyncio.TimeoutError:
-                        if not force and self._quota_cache is not None and self._quota_cache[1].get("target_gpu") == target_gpu:
-                            return self._copy_quota_payload(self._quota_cache[1])
+                        if not force:
+                            cached = self._get_cached_quota_non_force(target_gpu)
+                            if cached is not None:
+                                return cached
+                            return self._unavailable_quota_payload(
+                                target_gpu=target_gpu,
+                                reason="busy",
+                                error="正在检测 Colab 状态，请稍后重试",
+                            )
                     else:
                         self._status_probe_lock.release()
                 if epoch != self._quota_epoch:
@@ -1650,6 +1687,7 @@ class ColabManager:
                     reason="not_logged_in",
                     error=str(exc),
                 )
+                self._quota_cache = None
                 self._last_failed_quota = (time.time(), err_res)
                 return self._copy_quota_payload(err_res)
             except Exception as exc:
@@ -1683,7 +1721,22 @@ class ColabManager:
                 self._last_failed_quota = (time.time(), err_res)
                 return self._copy_quota_payload(err_res)
 
-            payload = self._build_quota_payload(raw, cfg)
+            try:
+                payload = self._build_quota_payload(raw, cfg)
+            except Exception as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
+                err_res = self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="probe_failed",
+                    error=str(exc) or type(exc).__name__,
+                )
+                self._last_failed_quota = (time.time(), err_res)
+                return self._copy_quota_payload(err_res)
             self._quota_cache = (time.time(), payload)
             self._last_failed_quota = None
             return self._copy_quota_payload(payload)
@@ -1849,11 +1902,13 @@ class ColabManager:
 
             self.invalidate_status_cache()
             self.invalidate_quota_cache()
+            self._quota_account_email = ""
             if not self._mount_in_progress and (self.pending_auth or {}).get("kind") != "drive":
                 self._set_pending_auth(None)
             rc, out = await self._run_simple(cfg, ["logout"], timeout=20.0, stream_logs=True)
             self.invalidate_status_cache()
             self.invalidate_quota_cache()
+            self._quota_account_email = ""
             if rc != 0:
                 self.hub.emit_event("status_refresh", {})
                 tail = (out or "").strip()[-200:]
@@ -1978,6 +2033,10 @@ class ColabManager:
                 saw_orphan_timeout = True
                 remaining_orphans.append(item)
                 orphan_errs.append(f"{ep} (timeout): {exc}")
+                continue
+            except Exception as exc:
+                remaining_orphans.append(item)
+                orphan_errs.append(f"{ep}: {exc}")
                 continue
             if _is_stopped_ok(ep_rc, ep_out):
                 if (ep_out or "").strip():
