@@ -19,7 +19,10 @@ const state = {
   hasUnsavedGrouping: false,
   savingGrouping: false,
   inFlightAction: false,
+  openingDriveFolder: false,
   batches: [],
+  looseMusicFiles: [],
+  pendingExternalDriveRefresh: { armed: false, leftPage: false, targetBatch: "" },
   dryVocals: [],
   genderAssignments: {},
   prevGroupCounts: { female: null, male: null },
@@ -38,6 +41,7 @@ const state = {
   settingsHfReposDraft: [],
   settingsHfDefaultUrl: "",
   settingsHfEditIdx: -1,
+  oauthJsonReadSeq: 0,
   autoOpenedEmptyImport: false,
   autoOpenedEmptyUpload: false,
   outputs: [],
@@ -566,16 +570,29 @@ function updateGuideAndFocus() {
   if (actualDryTotal === 0) {
     const emptyBatch = !batch.summary_only && musicCount === 0 && (batch.vocal_count || 0) === 0 && (batch.deharmony_count || 0) === 0;
     if (emptyBatch) {
+      const hasSubdirs = Array.isArray(batch.music_subdirs) && batch.music_subdirs.length > 0;
+      const hasArchives = Array.isArray(batch.music_archives) && batch.music_archives.length > 0;
       badge.textContent = "空批次";
-      title.textContent = `批次「${batch.name}」还没有原曲文件`;
-      desc.textContent = "请先在第 1 步展开上传框传歌到该批次，或手动上传到 Google Drive 后点刷新。";
       $("cardBatch").classList.add("card-focus");
       $("circle1").classList.add("active");
-      addGuideBtn("上传歌曲到此批次", "btn-primary", () => {
-        $("uploadSongsDetails").open = true;
-        $("uploadBatchName").value = batch.name;
-        $("cardBatch").scrollIntoView({ behavior: "smooth", block: "start" });
-      });
+      if (hasSubdirs || hasArchives) {
+        const subHint = hasSubdirs ? `子文件夹（${batch.music_subdirs.slice(0, 2).join("、")}等）` : "";
+        const arcHint = hasArchives ? `压缩包（${batch.music_archives.slice(0, 2).join("、")}等）` : "";
+        const det = [subHint, arcHint].filter(Boolean).join("和");
+        title.textContent = `批次「${batch.name}」根目录暂无音频（检测到${det}）`;
+        desc.textContent = "当前工作流仅扫描批次根目录 music/<批次名>/ 下的音频文件，不会递归扫描子目录或自动解压；请整理到批次根目录后刷新。";
+        addGuideBtn("打开该批次云盘目录 ↗", "btn-primary", () => {
+          openDriveFolderInNewTab({ kind: "music_batch", batch_name: batch.name, create_if_missing: false }, batch.name);
+        });
+      } else {
+        title.textContent = `批次「${batch.name}」还没有原曲文件`;
+        desc.textContent = "请先在第 1 步展开上传框传歌到该批次，或手动上传到 Google Drive 后点刷新。";
+        addGuideBtn("上传歌曲到此批次", "btn-primary", () => {
+          $("uploadSongsDetails").open = true;
+          $("uploadBatchName").value = batch.name;
+          $("cardBatch").scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
       return;
     }
     badge.textContent = "第 2 步";
@@ -792,6 +809,62 @@ function scheduleAutoDriveSubmit() {
     }
   }, 1000);
   syncAuthAutoUI();
+}
+
+function handleExternalDriveLeave() {
+  const ext = state.pendingExternalDriveRefresh;
+  if (!ext || !ext.armed) return;
+  ext.leftPage = true;
+}
+
+async function _runExternalDriveRefresh(ext) {
+  const targetBatch = ext?.targetBatch || "";
+  const prevActive = state.activeBatch;
+  const startSelectSeq = state.selectSeq;
+  const startWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
+  const prevPending = state.pendingExternalDriveRefresh;
+  if (ext) {
+    ext.armed = false;
+    ext.leftPage = false;
+    ext.targetBatch = "";
+  }
+  if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.add("hidden");
+  const refreshPromise = refreshBatches(false, { skipActiveDetail: true });
+  const myRefreshSeq = state.refreshBatchesSeq;
+  await refreshPromise;
+  const curWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
+  if (state.refreshBatchesSeq !== myRefreshSeq || curWorkspace !== startWorkspace) {
+    return;
+  }
+  const clearedMissingPrevActive = Boolean(prevActive && state.activeBatch === "");
+  if (state.selectSeq !== startSelectSeq && !clearedMissingPrevActive) {
+    return;
+  }
+  if (state.hasUnsavedGrouping) {
+    if (ext && !ext.armed && state.pendingExternalDriveRefresh === prevPending) {
+      ext.armed = true;
+      ext.leftPage = false;
+      ext.targetBatch = targetBatch;
+      if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.remove("hidden");
+    }
+    return;
+  }
+  if (targetBatch && state.batches.some((b) => b.name === targetBatch)) {
+    await onSelectBatch(targetBatch, true, true);
+  } else if (state.activeBatch && getBatchObj()) {
+    await onSelectBatch(state.activeBatch, true, true);
+  }
+}
+
+async function handleExternalDriveReturn() {
+  const ext = state.pendingExternalDriveRefresh;
+  if (!ext || !ext.armed || !ext.leftPage) return;
+  const running = !!(state.activeJob && state.activeJob.status === "running");
+  const driveOk = state.status?.gdrive?.installed !== false && !!state.status?.gdrive?.connected;
+  if (!driveOk || running || state.savingGrouping || state.hasUnsavedGrouping || state.authWatch.key || state.status?.pending_auth) {
+    return;
+  }
+  await _runExternalDriveRefresh(ext);
 }
 
 function handleAuthReturnToPage() {
@@ -1042,13 +1115,19 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
       st = await refreshStatus(true);
     }
   }
+  const isStaleUploadWorkspace = job.kind === "upload" && job.result?.last_batch_updated === false;
+  if (job.kind === "upload" && !isStaleUploadWorkspace && job.result?.batch_name && state.config) {
+    state.config.last_batch = job.result.batch_name;
+  }
   if (st?.gdrive?.connected) {
     const nextBatch = (job.kind === "upload" && job.result?.batch_name)
       ? job.result.batch_name
       : state.activeBatch;
-    if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
+    if ((job.kind === "upload" && !isStaleUploadWorkspace) || job.kind === "uvr" || job.kind === "applio") {
       await refreshBatches(true);
-      if (nextBatch) await onSelectBatch(nextBatch, true, true);
+      if (nextBatch && state.batches.some((b) => b.name === nextBatch)) {
+        await onSelectBatch(nextBatch, true, true);
+      }
     }
     if (job.kind === "hf_import" || job.kind === "upload_model") {
       const importedFolder = job.result?.folder_name || "";
@@ -1205,6 +1284,9 @@ function renderStatus(status, activeJob, recentJobs = null) {
     state.batchDetailTarget = "";
     state.loadingBatchDetail = false;
     state.batches = [];
+    state.looseMusicFiles = [];
+    state.pendingExternalDriveRefresh = { armed: false, leftPage: false, targetBatch: "" };
+    if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.add("hidden");
     state.activeBatch = "";
     state.selectSeq += 1;
     state.refreshBatchesSeq += 1;
@@ -1238,18 +1320,27 @@ function renderStatus(status, activeJob, recentJobs = null) {
   $("btnStartSession").disabled = running || !status?.logged_in || !!status?.pending_auth;
   $("btnStopSession").disabled = running || !colabInstalled || (!status?.session_active && !hasUnmanagedOrphan);
   $("btnUploadSongs").disabled = !driveReady;
+  if ($("btnOpenDriveMusic")) $("btnOpenDriveMusic").disabled = !driveReady;
+  if ($("btnCreateDriveBatchUpload")) $("btnCreateDriveBatchUpload").disabled = !driveReady;
+  if ($("btnArchiveLooseMusic")) $("btnArchiveLooseMusic").disabled = state.savingGrouping || !driveReady;
+  if ($("btnImportDriveFolder")) $("btnImportDriveFolder").disabled = !driveReady;
   $("btnUploadModel").disabled = !driveReady;
   $("btnRunUvr").disabled = state.savingGrouping || !(computeReady && state.activeBatch && !isKnownEmptyBatch);
   $("btnSaveGrouping").disabled = state.savingGrouping || !(driveReady && state.activeBatch && state.dryVocals.length > 0);
   $("btnRunApplio").disabled = state.savingGrouping || !(computeReady && state.activeBatch);
   $("btnDownloadOutputs").disabled = !(driveReady && state.activeBatch && state.outputs.length > 0);
+  syncRcloneOAuthUI();
   updateHfImportBtnState();
   updateEmptyDriveAndModelHints();
+  renderLooseMusicBanner();
+  renderNestedMusicNotice();
 
   updateGuideAndFocus();
 
   if (shouldWorkspaceReload) {
     renderBatches();
+    renderLooseMusicBanner();
+    renderNestedMusicNotice();
     renderDryVocals(true);
     renderOutputs(true);
     renderApplioModels();
@@ -1287,6 +1378,181 @@ async function refreshStatus(force = false) {
   } catch (err) {
     toast(err.message, "err");
     return null;
+  }
+}
+
+function renderLooseMusicBanner() {
+  const banner = $("looseMusicBanner");
+  if (!banner) return;
+  const driveOk = state.status?.gdrive?.installed !== false && !!state.status?.gdrive?.connected;
+  const files = Array.isArray(state.looseMusicFiles) ? state.looseMusicFiles : [];
+  if (!driveOk || !files.length) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const musicDir = (state.config?.folders?.music_dir || "music").replace(/^\/+|\/+$/g, "") || "music";
+  const preview = files.slice(0, 3).map((f) => f.name).filter(Boolean).join("、");
+  const suffix = files.length > 3 ? ` 等 ${files.length} 首` : "";
+  if ($("looseMusicSummary")) {
+    $("looseMusicSummary").textContent = `检测到 ${musicDir}/ 根目录有 ${files.length} 首未建批次的散落原曲（${preview}${suffix}）`;
+  }
+  const input = $("looseArchiveBatchName");
+  if (input && !input.value) {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    input.value = `${y}-${m}-${day}`;
+  }
+  banner.classList.remove("hidden");
+}
+
+function renderNestedMusicNotice() {
+  const box = $("nestedMusicNotice");
+  if (!box) return;
+  const b = getBatchObj();
+  const subdirs = Array.isArray(b?.music_subdirs) ? b.music_subdirs : [];
+  const archives = Array.isArray(b?.music_archives) ? b.music_archives : [];
+  const hasNested = Boolean(
+    b
+    && !b.summary_only
+    && !state.loadingBatchDetail
+    && (b.music_count || 0) === 0
+    && (subdirs.length > 0 || archives.length > 0)
+  );
+  if (!hasNested) {
+    box.classList.add("hidden");
+    return;
+  }
+  const parts = [];
+  if (subdirs.length) {
+    parts.push(`子文件夹：${subdirs.slice(0, 3).join("、")}${subdirs.length > 3 ? ` 等 ${subdirs.length} 个` : ""}`);
+  }
+  if (archives.length) {
+    parts.push(`压缩包：${archives.slice(0, 3).join("、")}${archives.length > 3 ? ` 等 ${archives.length} 个` : ""}`);
+  }
+  const musicDir = (state.config?.folders?.music_dir || "music").replace(/^\/+|\/+$/g, "") || "music";
+  if ($("nestedMusicSummary")) {
+    $("nestedMusicSummary").textContent = `批次「${b.name}」根目录暂无音频文件，但检测到${subdirs.length ? "嵌套子文件夹" : "压缩包"}`;
+  }
+  if ($("nestedMusicDetail")) {
+    $("nestedMusicDetail").textContent = `已检测到 ${parts.join("；")}。当前流程仅扫描 ${musicDir}/${b.name}/ 根目录的音频文件，不会递归扫描或自动解压，请将音频移到批次根目录后刷新。`;
+  }
+  box.classList.remove("hidden");
+}
+
+function armExternalDriveRefresh(targetBatch = "") {
+  const isAway = Boolean(
+    document.hidden
+    || (typeof document.hasFocus === "function" && !document.hasFocus())
+  );
+  state.pendingExternalDriveRefresh = {
+    armed: true,
+    leftPage: isAway,
+    targetBatch: String(targetBatch || ""),
+  };
+  if ($("externalUploadReturnHint")) {
+    if ($("externalUploadReturnMsg")) {
+      $("externalUploadReturnMsg").textContent = targetBatch
+        ? `已在 Google Drive 打开目录「${targetBatch}」，拖完歌曲后切回本页会自动刷新，或点击右侧手动刷新。`
+        : "已在 Google Drive 打开目录，拖完歌曲后切回本页会自动刷新，或点击右侧手动刷新。";
+    }
+    $("externalUploadReturnHint").classList.remove("hidden");
+  }
+}
+
+async function openDriveFolderInNewTab(payload, externalUploadBatch = null) {
+  if (state.openingDriveFolder) return null;
+  state.openingDriveFolder = true;
+  const win = typeof window.open === "function" ? window.open("about:blank", "_blank") : null;
+  if (win) {
+    try { win.opener = null; } catch (_) {}
+  }
+  try {
+    const res = await api("/api/drive/open-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const targetUrl = res?.url || "https://drive.google.com/drive/my-drive";
+    const navigated = Boolean(win && !win.closed);
+    if (navigated) {
+      win.location.href = targetUrl;
+      if (externalUploadBatch !== null) {
+        armExternalDriveRefresh(externalUploadBatch);
+      }
+    } else {
+      toast(`浏览器拦截或关闭了新窗口，请允许弹窗或手动访问：${targetUrl}`, "err");
+    }
+    return { ...(res && typeof res === "object" ? res : {}), navigated };
+  } catch (err) {
+    if (win && typeof win.close === "function") {
+      try { win.close(); } catch (_) {}
+    }
+    toast(err.message, "err");
+    return null;
+  } finally {
+    state.openingDriveFolder = false;
+  }
+}
+
+async function archiveLooseMusic() {
+  if (state.inFlightAction || state.savingGrouping) return;
+  const rawBatch = $("looseArchiveBatchName")?.value || "";
+  const cleanBatch = rawBatch.replace(/^\/+|\/+$/g, "");
+  if (!cleanBatch.trim()) return toast("请填写目标批次文件夹名", "err");
+  state.inFlightAction = true;
+  state.savingGrouping = true;
+  renderStatus(state.status, state.activeJob);
+  try {
+    const res = await api("/api/drive/archive-loose-music", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ batch_name: cleanBatch }),
+    });
+    if ($("looseArchiveBatchName")) $("looseArchiveBatchName").value = "";
+    const targetBatch = res?.batch_name || cleanBatch;
+    if (res?.last_batch_updated !== false) {
+      if (state.config) state.config.last_batch = targetBatch;
+      await refreshBatches(true);
+      if (state.batches.some((b) => b.name === targetBatch)) {
+        await onSelectBatch(targetBatch, true, true);
+      }
+    }
+    toast(`已将 ${res?.moved_count || 0} 首散落歌曲云端归档到「${targetBatch}」`);
+  } catch (err) {
+    toast(err.message, "err");
+    try { await refreshBatches(true); } catch (_) {}
+  } finally {
+    state.savingGrouping = false;
+    state.inFlightAction = false;
+    renderStatus(state.status, state.activeJob);
+  }
+}
+
+async function refreshAfterExternalDriveUpload() {
+  await _runExternalDriveRefresh(state.pendingExternalDriveRefresh);
+}
+
+async function importDriveFolder() {
+  if (state.inFlightAction) return;
+  const folderUrl = ($("importDriveFolderUrl")?.value || "").trim();
+  const cleanBatch = ($("importDriveBatchName")?.value || "").replace(/^\/+|\/+$/g, "");
+  if (!folderUrl) return toast("请粘贴 Google Drive 文件夹链接或 ID", "err");
+  if (!cleanBatch.trim()) return toast("请输入目标批次文件夹名", "err");
+  state.inFlightAction = true;
+  try {
+    await api("/api/drive/import-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder_url: folderUrl, batch_name: cleanBatch }),
+    });
+    if ($("importDriveFolderUrl")) $("importDriveFolderUrl").value = "";
+    toast(`已启动云端复制到「${cleanBatch}」，请看右侧日志（0 本地流量）`);
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    state.inFlightAction = false;
   }
 }
 
@@ -1391,6 +1657,7 @@ async function onSelectBatch(name, silent = false, force = false) {
 
   syncDriveFolderHints();
   renderBatches();
+  renderNestedMusicNotice();
   renderDryVocals();
   renderOutputs();
   if (!silent && state.activeBatch) toast(`正在读取批次「${state.activeBatch}」详情...`);
@@ -1422,6 +1689,7 @@ async function onSelectBatch(name, silent = false, force = false) {
       if (seq === state.selectSeq) {
         state.loadingBatchDetail = false;
         renderBatches();
+        renderNestedMusicNotice();
         renderDryVocals();
         renderOutputs();
       }
@@ -1432,7 +1700,8 @@ async function onSelectBatch(name, silent = false, force = false) {
   }
 }
 
-async function refreshBatches(silent = false) {
+async function refreshBatches(silent = false, options = {}) {
+  const skipActiveDetail = Boolean(options?.skipActiveDetail);
   const seq = ++state.refreshBatchesSeq;
   if (state.refreshBatchesAbort) {
     try { state.refreshBatchesAbort.abort(); } catch (_) {}
@@ -1446,8 +1715,9 @@ async function refreshBatches(silent = false) {
     if (seq !== state.refreshBatchesSeq) return;
     const prevActive = getBatchObj();
     const nextBatches = data.batches || [];
-    // Preserve already-fetched detailed counts for silent refreshes (manual refresh re-fetches active detail below)
-    if (silent && prevActive && !prevActive.summary_only) {
+    state.looseMusicFiles = Array.isArray(data.loose_music_files) ? data.loose_music_files : [];
+    // Preserve already-fetched detailed counts when skipping active detail reload or preserving unsaved grouping edits
+    if ((silent || skipActiveDetail || state.hasUnsavedGrouping) && prevActive && !prevActive.summary_only) {
       const idx = nextBatches.findIndex((b) => b.name === prevActive.name);
       if (idx >= 0) nextBatches[idx] = prevActive;
     }
@@ -1467,14 +1737,18 @@ async function refreshBatches(silent = false) {
       state.outputs = [];
       state.hasUnsavedGrouping = false;
       syncDriveFolderHints();
+      renderNestedMusicNotice();
       renderDryVocals();
       renderOutputs();
     }
     renderBatches();
+    renderLooseMusicBanner();
     updateGuideAndFocus();
     if (!silent) {
-      if (state.activeBatch && getBatchObj()) {
+      if (!skipActiveDetail && state.activeBatch && getBatchObj() && !state.hasUnsavedGrouping) {
         await onSelectBatch(state.activeBatch, true, true);
+      } else if (!skipActiveDetail && state.activeBatch && getBatchObj() && state.hasUnsavedGrouping) {
+        toast("存在未保存的男/女声分组修改，已保留草稿，未重载当前批次详情", "warn");
       }
       toast(`已加载 ${state.batches.length} 个批次`);
     }
@@ -1700,11 +1974,13 @@ function suggestFolderForHfFile(fileObj, data) {
 }
 
 function syncDriveFolderHints() {
+  const musicDir = (state.config?.folders?.music_dir || "music").replace(/^\/+|\/+$/g, "") || "music";
   const dereverbDir = (state.config?.folders?.dereverb_dir || "De-reverb").replace(/^\/+|\/+$/g, "") || "De-reverb";
   const outDir = (state.config?.folders?.output_dir || "推理后音频").replace(/^\/+|\/+$/g, "") || "推理后音频";
   const backupDir = (state.config?.folders?.applio_backup_dir || "ApplioBackup").replace(/^\/+|\/+$/g, "") || "ApplioBackup";
   const batchLabel = state.activeBatch || "<批次名>";
   const dryPath = `${dereverbDir}/${batchLabel}/`;
+  if ($("btnOpenDriveMusic")) $("btnOpenDriveMusic").textContent = `打开云盘 ${musicDir}/ ↗`;
   if ($("dryListenPath")) $("dryListenPath").textContent = dryPath;
   if ($("genderCardDesc")) {
     $("genderCardDesc").innerHTML = state.activeBatch
@@ -2812,6 +3088,106 @@ function syncConfigToUI(isInitial = false) {
   $("cfgClientId").value = cfg.rclone_client_id || "";
   $("cfgClientSecret").value = "";
   $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
+  syncRcloneOAuthUI();
+}
+
+function setOAuthJsonMsg(text = "", kind = "info") {
+  const box = $("cfgOAuthJsonMsg");
+  if (!box) return;
+  box.classList.remove("hidden", "is-ok", "is-warn", "is-err");
+  if (!text) {
+    box.textContent = "";
+    box.classList.add("hidden");
+    return;
+  }
+  box.textContent = text;
+  if (kind === "ok" || kind === "warn" || kind === "err") {
+    box.classList.add(`is-${kind}`);
+  }
+}
+
+function parseGoogleOAuthClientJson(rawText) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(String(rawText || ""));
+  } catch (_) {
+    return {
+      ok: false,
+      message: "JSON 文件格式无效，请选择从 Google Cloud Console 下载的 OAuth 客户端 JSON 文件。",
+    };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, message: "JSON 内容格式无效，请检查 OAuth 客户端配置文件。" };
+  }
+  if (parsed.web && !parsed.installed) {
+    return {
+      ok: false,
+      message: "检测到这是「Web 应用」凭据，rclone 需要选择「桌面应用 (Desktop app)」，请回 Google Cloud 重新创建。",
+    };
+  }
+  if (parsed.installed && typeof parsed.installed === "object") {
+    const cid = String(parsed.installed.client_id || "").trim();
+    const csec = String(parsed.installed.client_secret || "").trim();
+    if (!cid || !csec) {
+      return { ok: false, message: "JSON 中缺少 installed.client_id 或 installed.client_secret 字段。" };
+    }
+    return {
+      ok: true,
+      client_id: cid,
+      client_secret: csec,
+      message: "已自动填入 Client ID 与 Client Secret，保存设置并重新授权后生效",
+    };
+  }
+  return { ok: false, message: "未在 JSON 中找到桌面应用 (installed) OAuth 凭据字段。" };
+}
+
+function validateOAuthInputSoftHint() {
+  const cid = ($("cfgClientId")?.value || "").trim();
+  const csec = ($("cfgClientSecret")?.value || "").trim();
+  if (!cid && !csec) {
+    setOAuthJsonMsg("");
+    return;
+  }
+  if (cid.startsWith("GOCSPX-")) {
+    setOAuthJsonMsg("检测到 Client ID 似乎填写成了 Client Secret（以 GOCSPX- 开头），请检查是否填反。", "warn");
+    return;
+  }
+  if (csec.endsWith(".apps.googleusercontent.com")) {
+    setOAuthJsonMsg("检测到 Client Secret 似乎填写成了 Client ID，请检查是否填反。", "warn");
+    return;
+  }
+  if (cid && !cid.endsWith(".apps.googleusercontent.com")) {
+    setOAuthJsonMsg("提示：Google 桌面端 OAuth Client ID 通常以 .apps.googleusercontent.com 结尾（如为占位测试可忽略）。", "warn");
+    return;
+  }
+  setOAuthJsonMsg("");
+}
+
+function syncRcloneOAuthUI() {
+  const badge = $("rcloneOAuthStatusBadge");
+  const reauthBtn = $("btnReauthFromSettings");
+  if (!badge) return;
+  const gd = state.status?.gdrive;
+  const mode = gd?.oauth_mode || "";
+  badge.classList.remove("oauth-badge-shared", "oauth-badge-custom", "oauth-badge-pending", "oauth-badge-unlinked");
+  const isPending = mode === "pending_reauth" || !!gd?.oauth_reauth_pending;
+  if (isPending) {
+    badge.textContent = "⚠️ 新凭据已保存，需重新授权";
+    badge.classList.add("oauth-badge-pending");
+    if (reauthBtn) reauthBtn.classList.remove("hidden");
+  } else if (mode === "custom_active" || (!mode && gd?.using_custom_client_id && gd?.connected)) {
+    badge.textContent = "自备凭据（已生效）";
+    badge.classList.add("oauth-badge-custom");
+    if (reauthBtn) reauthBtn.classList.add("hidden");
+  } else if (mode === "unlinked" || (!mode && gd && gd.installed !== false && !gd.connected && !gd.checking && !gd.error)) {
+    badge.textContent = "尚未授权";
+    badge.classList.add("oauth-badge-unlinked");
+    if (reauthBtn) reauthBtn.classList.add("hidden");
+  } else {
+    badge.textContent = "默认公共通道";
+    badge.classList.add("oauth-badge-shared");
+    if (reauthBtn) reauthBtn.classList.add("hidden");
+  }
 }
 
 function isDraftRepoDefault(url) {
@@ -3084,14 +3460,41 @@ function renderSettingsHfReposList() {
 }
 
 function openSettingsModal(focusId = "") {
+  state.oauthJsonReadSeq += 1;
   initSettingsHfReposDraft();
+  if (state.config) {
+    if ($("cfgClientId")) $("cfgClientId").value = state.config.rclone_client_id || "";
+    if ($("cfgClientSecret")) {
+      $("cfgClientSecret").value = "";
+      $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
+    }
+  }
+  if ($("cfgOAuthJsonFile")) $("cfgOAuthJsonFile").value = "";
+  setOAuthJsonMsg("");
+  syncRcloneOAuthUI();
+  if (
+    $("cfgOAuthDetails")
+    && (state.status?.gdrive?.oauth_reauth_pending || state.status?.gdrive?.oauth_mode === "pending_reauth")
+  ) {
+    $("cfgOAuthDetails").open = true;
+  }
   if ($("settingsModal")) $("settingsModal").classList.remove("hidden");
-  if (focusId && $(focusId)) $(focusId).focus();
+  if (focusId && $(focusId) && typeof $(focusId).focus === "function") $(focusId).focus();
 }
 
 function closeSettingsModal() {
+  state.oauthJsonReadSeq += 1;
   if ($("settingsModal")) $("settingsModal").classList.add("hidden");
   initSettingsHfReposDraft();
+  if (state.config) {
+    if ($("cfgClientId")) $("cfgClientId").value = state.config.rclone_client_id || "";
+    if ($("cfgClientSecret")) {
+      $("cfgClientSecret").value = "";
+      $("cfgClientSecret").placeholder = state.hasRcloneClientSecret ? "已保存，留空保持不变" : "可选";
+    }
+  }
+  if ($("cfgOAuthJsonFile")) $("cfgOAuthJsonFile").value = "";
+  setOAuthJsonMsg("");
 }
 
 function applyPresetToGroup(group, presetName) {
@@ -3331,15 +3734,19 @@ function bindEvents() {
 
   window.addEventListener("blur", () => {
     handleAuthLeavePage();
+    handleExternalDriveLeave();
   });
   window.addEventListener("focus", () => {
     handleAuthReturnToPage();
+    handleExternalDriveReturn();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       handleAuthLeavePage();
+      handleExternalDriveLeave();
     } else {
       handleAuthReturnToPage();
+      handleExternalDriveReturn();
     }
   });
 
@@ -3429,6 +3836,60 @@ function bindEvents() {
 
   $("btnClearLogs").onclick = () => { $("logStream").innerHTML = ""; };
   $("btnRefreshBatches").onclick = () => refreshBatches(false);
+  if ($("btnOpenDriveMusic")) {
+    $("btnOpenDriveMusic").onclick = () => {
+      openDriveFolderInNewTab({ kind: "music", create_if_missing: true }, "");
+    };
+  }
+  if ($("btnCreateDriveBatchUpload")) {
+    $("btnCreateDriveBatchUpload").onclick = async () => {
+      const rawBatch = $("newDriveBatchName")?.value || "";
+      const cleanBatch = rawBatch.replace(/^\/+|\/+$/g, "");
+      if (!cleanBatch.trim()) return toast("请输入新建云盘批次名", "err");
+      const res = await openDriveFolderInNewTab(
+        { kind: "music_batch", batch_name: cleanBatch, create_if_missing: true },
+        cleanBatch
+      );
+      if (res?.navigated && $("newDriveBatchName")) $("newDriveBatchName").value = "";
+    };
+  }
+  if ($("btnArchiveLooseMusic")) {
+    $("btnArchiveLooseMusic").onclick = archiveLooseMusic;
+  }
+  if ($("btnOpenNestedBatchDrive")) {
+    $("btnOpenNestedBatchDrive").onclick = () => {
+      if (!state.activeBatch) return;
+      openDriveFolderInNewTab({ kind: "music_batch", batch_name: state.activeBatch, create_if_missing: false }, state.activeBatch);
+    };
+  }
+  if ($("btnExternalUploadRefreshNow")) {
+    $("btnExternalUploadRefreshNow").onclick = refreshAfterExternalDriveUpload;
+  }
+  if ($("btnDismissExternalHint")) {
+    $("btnDismissExternalHint").onclick = () => {
+      state.pendingExternalDriveRefresh = { armed: false, leftPage: false, targetBatch: "" };
+      if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.add("hidden");
+    };
+  }
+  if ($("btnImportDriveFolder")) {
+    $("btnImportDriveFolder").onclick = importDriveFolder;
+  }
+  if ($("btnOpenDryDrive")) {
+    $("btnOpenDryDrive").addEventListener("click", (e) => {
+      if (state.status?.gdrive?.connected && state.activeBatch) {
+        if (typeof e?.preventDefault === "function") e.preventDefault();
+        openDriveFolderInNewTab({ kind: "dereverb_batch", batch_name: state.activeBatch, create_if_missing: false });
+      }
+    });
+  }
+  if ($("btnOpenOutputDrive")) {
+    $("btnOpenOutputDrive").addEventListener("click", (e) => {
+      if (state.status?.gdrive?.connected && state.activeBatch) {
+        if (typeof e?.preventDefault === "function") e.preventDefault();
+        openDriveFolderInNewTab({ kind: "output_batch", batch_name: state.activeBatch, create_if_missing: false });
+      }
+    });
+  }
   $("btnMismatchDriveAuth").onclick = () => $("btnDriveAuth").click();
   $("btnMismatchColabLogin").onclick = () => $("btnLogin").click();
   $("btnUseActiveBatch").onclick = () => {
@@ -3692,6 +4153,76 @@ function bindEvents() {
     toast(next === "dark" ? "已切换至暗色录音室主题" : "已切换至清爽浅色主题");
   };
   $("btnOpenSettings").onclick = () => openSettingsModal();
+  if ($("btnReauthFromSettings")) {
+    $("btnReauthFromSettings").onclick = () => {
+      const curId = ($("cfgClientId")?.value || "").trim();
+      const curSec = ($("cfgClientSecret")?.value || "").trim();
+      const savedId = (state.config?.rclone_client_id || "").trim();
+      if (curId !== savedId || curSec !== "") {
+        const msg = "检测到凭据输入框有未保存修改，请先点击底部【保存设置】后再重新授权。";
+        setOAuthJsonMsg(msg, "warn");
+        toast(msg, "err");
+        return;
+      }
+      closeSettingsModal();
+      $("btnDriveAuth").click();
+    };
+  }
+  if ($("btnClearOAuthCreds")) {
+    $("btnClearOAuthCreds").onclick = () => {
+      state.oauthJsonReadSeq += 1;
+      if ($("cfgClientId")) $("cfgClientId").value = "";
+      if ($("cfgClientSecret")) {
+        $("cfgClientSecret").value = "";
+        $("cfgClientSecret").placeholder = "可选";
+      }
+      if ($("cfgOAuthJsonFile")) $("cfgOAuthJsonFile").value = "";
+      setOAuthJsonMsg("已清空凭据输入框，点击【保存设置】并重新【云盘授权】后将切回默认公共通道。", "ok");
+    };
+  }
+  if ($("btnImportOAuthJson")) {
+    $("btnImportOAuthJson").onclick = () => {
+      if ($("cfgOAuthJsonFile") && typeof $("cfgOAuthJsonFile").click === "function") {
+        $("cfgOAuthJsonFile").click();
+      }
+    };
+  }
+  if ($("cfgOAuthJsonFile")) {
+    $("cfgOAuthJsonFile").addEventListener("change", async (e) => {
+      const targetEl = e?.target || $("cfgOAuthJsonFile");
+      const file = targetEl?.files?.[0];
+      if (!file) return;
+      const readSeq = ++state.oauthJsonReadSeq;
+      const isStale = () => (
+        readSeq !== state.oauthJsonReadSeq
+        || ($("settingsModal") && $("settingsModal").classList.contains("hidden"))
+      );
+      try {
+        const text = typeof file.text === "function" ? await file.text() : "";
+        if (isStale()) return;
+        const parsed = parseGoogleOAuthClientJson(text);
+        if (isStale()) return;
+        if (!parsed.ok) {
+          setOAuthJsonMsg(parsed.message, "err");
+          return;
+        }
+        if ($("cfgClientId")) $("cfgClientId").value = parsed.client_id;
+        if ($("cfgClientSecret")) $("cfgClientSecret").value = parsed.client_secret;
+        setOAuthJsonMsg(parsed.message, "ok");
+      } catch (err) {
+        if (isStale()) return;
+        setOAuthJsonMsg(`读取 JSON 文件失败：${err?.message || err}`, "err");
+      } finally {
+        if (!isStale() && targetEl) targetEl.value = "";
+      }
+    });
+  }
+  if ($("cfgClientId")) {
+    $("cfgClientId").addEventListener("input", validateOAuthInputSoftHint);
+  }
+  if ($("cfgClientSecret")) {
+    $("cfgClientSecret").addEventListener("input", validateOAuthInputSoftHint);
+  }
   $("btnCloseSettings").onclick = closeModal;
   $("btnCancelSettings").onclick = closeModal;
   $("settingsModal").addEventListener("click", (e) => {

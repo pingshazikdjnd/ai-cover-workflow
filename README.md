@@ -89,6 +89,18 @@ flowchart LR
 
 ---
 
+<a id="custom-drive-oauth"></a>
+## 自备 Google Drive OAuth 凭据（可选提速指南）
+
+默认情况下，`rclone` 使用公共共享 `client_id` 连接 Google Drive；高峰期极易触发 `403 rateLimitExceeded` 接口限流，导致刷新批次慢、直传重试体积翻倍。按以下 4 步免费申请个人 OAuth 凭据即可显著提速：
+
+1. **创建项目并启用 Google Drive API**：前往 [Google Cloud Console](https://console.cloud.google.com/) 新建一个项目（完全免费，无需绑定银行卡），进入左侧 **API 和服务 → 库**，搜索并 **启用 Google Drive API**。
+2. **配置身份平台并发布为自用正式状态**：进入左侧 **Google Auth Platform（Google 身份验证平台）→ 开始**，填写任意应用名称与支持邮箱，受众选择 **外部（External）**；完成创建后进入左侧 **Audience（目标对象）**，点击 **Publish App（发布应用）**（仅个人自用、测试人数 100 人以内无需提交 Google 官方审核，却可彻底避免 `403 access_denied` 以及 Testing 模式下每 7 天授权失效的问题）。
+3. **创建桌面端客户端并下载 JSON**：进入 **Clients（客户端）→ 创建客户端**，应用类型务必选择 **桌面应用（Desktop app）**（**切勿选 Web 应用**），创建完成后直接点击 **下载 JSON**。
+4. **一键导入并重新授权**：回到控制台右上角 **⚙ 设置 → 可选：自备 Google Drive OAuth Client ID**，点击 **导入 Google OAuth JSON** 选中下载的文件，保存设置后再点击顶部 **云盘授权**。首次授权若出现「Google 尚未验证此应用」，点击左下角 **「高级」→「转至 xxx（不安全）」**，并在权限页务必勾选 **Google 云端硬盘全部读写权限**。
+
+---
+
 ## 常见问题（FAQ）
 
 - **网络代理该怎么填？**
@@ -99,10 +111,10 @@ flowchart LR
   - 每次新申请的 Colab T4 运行时，首次执行 UVR 或 Applio 会自动创建独立 Python 3.12 环境并下载对应模型（约 1~2 分钟）；同一会话未释放前会直接复用环境。
 - **云盘刷新批次或“保存分组”很慢（几十秒才完成）怎么办？**
   - 默认使用 `rclone` 公共共享 `client_id`，高峰期容易触发 Google Drive API 限流（单次云端移动可能耗时 50 秒以上）。
-  - 建议在 Google Cloud 控制台创建一个免费的个人桌面端（Desktop）OAuth 客户端，填入右上角 **⚙ 设置 → 可选：自备 Google Drive OAuth Client ID** 并重新点击 **云盘授权**，速度会显著提升；后续如需切回默认公共授权，清空 `Client ID` 保存后再重新点一次 **云盘授权** 即可。
+  - 建议按上方 [自备 Google Drive OAuth 凭据（可选提速指南）](#custom-drive-oauth) 导入免费的个人桌面端 OAuth JSON 并重新点击 **云盘授权**，速度会显著提升；后续如需切回默认公共授权，在 **⚙ 设置** 点击 **清空恢复默认** 并保存、重新 **云盘授权** 即可。
 - **直传时进度已接近或达到原文件大小，却又出现 2× / 3× 体积继续上传、耗时很长是怎么回事？**
   - 这不是多上传了未知文件，而是 `rclone` 在触发 Google Drive 限流（常见于使用公共共享 `client_id` 时返回 `403 rateLimitExceeded`）或网络超时后自动从头重试，`rclone` 的累计统计会把历次重试字节叠加计入总计数（例如 41.9 MB 歌曲重试 3 轮会累计统计为 `125.6 MiB`），云盘最终仍只保存与原文件大小完全一致的单个文件。
-  - 控制台会自动过滤调试噪音，并将公共 `client_id` 警告、限流退避与“第 N 轮重传”说明直接写入日志与进度条，同时默认采用 **64MB 分块**减少分片请求次数；如需彻底避免限流与反复重传，按上一条配置自备 **Google Drive OAuth Client ID** 即可。
+  - 控制台会自动过滤调试噪音，并将公共 `client_id` 警告、限流退避与“第 N 轮重传”说明直接写入日志与进度条，同时默认采用 **64MB 分块**减少分片请求次数；如需彻底避免限流与反复重传，按 [自备 Google Drive OAuth 凭据（可选提速指南）](#custom-drive-oauth) 配置即可。
 - **为什么明明勾了“翻唱完自动释放 GPU”，日志却提示已保留 GPU 运行时？**
   - 为防止 Colab Drive FUSE 缓存尚未回传到云端就销毁 VM 导致丢歌（含开启“覆盖已有成品”重跑同大小 WAV 的场景），控制台在自动释放前会通过 `rclone` 轮询校验每个新写入文件的大小与 **MD5**。若本地未连云盘或云端同步超时，会主动保留 GPU 运行时并发出黄色警告，确认 Google Drive 成品齐备后手动点击右上角 **释放 GPU** 即可。
 - **忘记点“释放 GPU”直接关掉控制台黑框或网页会持续扣配额吗？**

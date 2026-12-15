@@ -42,6 +42,10 @@ AUDIO_EXTS = {
     ".mkv",
     ".webm",
 }
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz"}
+_DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
+_DRIVE_BARE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{18,128}$")
+_DRIVE_RESOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SKIP_MODEL_DIRS = {
     ".ipynb_checkpoints",
     "__pycache__",
@@ -57,13 +61,14 @@ RCLONE_STATS_RE = re.compile(
     r"INFO\s*:\s*([0-9.]+\s*\w+\s*/\s*[0-9.]+\s*\w+),\s*(\d+)%,\s*([^,]+),\s*ETA\s*(\S+)"
 )
 RCLONE_LOG_LINE_RE = re.compile(
-    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL)\s*:\s*(.*)$"
+    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL)\s*: ?(.*)$"
 )
 RCLONE_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(.*)$")
 RCLONE_SIZE_PAIR_RE = re.compile(
     r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$"
 )
 RCLONE_LOW_LEVEL_RETRY_RE = re.compile(r"low level retry\s+(\d+/\d+)", re.IGNORECASE)
+RCLONE_COPIED_RE = re.compile(r"^(.+?):\s+Copied\s*\(")
 _LSJSON_DIR_NOT_FOUND_RE = re.compile(
     r"(?:directory not found|"
     r"error\s+(?:in\s+listjson|listing)\s*:[^\n]*\bnot found\b|"
@@ -214,6 +219,7 @@ class _RcloneStreamTracker:
         self._last_total_bytes = 0
         self._round_start_done = 0
         self._multi_retry_warned = False
+        self.copied_files: set[str] = set()
 
     def clone(self, *, ignore_dir_not_found: Optional[bool] = None) -> "_RcloneStreamTracker":
         return _RcloneStreamTracker(
@@ -380,6 +386,7 @@ class _RcloneStreamTracker:
         if not line.strip():
             return
         lvl = ""
+        msg = line
         m_log = RCLONE_LOG_LINE_RE.match(line)
         if m_log:
             lvl, msg = m_log.groups()
@@ -403,6 +410,13 @@ class _RcloneStreamTracker:
         if m_stat:
             self._handle_stats(m_stat)
             return
+        if lvl == "INFO":
+            m_copied = RCLONE_COPIED_RE.match(msg)
+            if m_copied:
+                copied_name = m_copied.group(1)
+                if copied_name:
+                    self.copied_files.add(copied_name)
+                return
         if "Copied (new)" in line or "Copied (replaced" in line:
             return
         lower_line = line.lower()
@@ -413,6 +427,71 @@ class _RcloneStreamTracker:
         else:
             log_lvl = "info"
         self.hub.log(line, level=log_lvl, job_id=self.job_id)
+
+
+def _diagnose_drive_error(err: str, *, using_custom_client: bool = False) -> str:
+    """Translates common Google Drive OAuth / API errors into actionable Chinese hints."""
+    low = (err or "").lower()
+    if not low.strip():
+        return ""
+    if any(
+        tok in low
+        for tok in (
+            "accessnotconfigured",
+            "drive api has not been used",
+            "has not been used in project",
+        )
+    ):
+        return "Google Cloud 项目尚未启用 Google Drive API，请前往 Google Cloud Console 启用后重试。"
+    if "redirect_uri_mismatch" in low:
+        return "OAuth 客户端类型配置错误（可能建成了 Web 应用），请创建“桌面应用 (Desktop app)”类型的 OAuth 客户端。"
+    if "invalid_client" in low or "unauthorized_client" in low:
+        return "自定义 Google Drive Client ID / Secret 不匹配或有误，请重新导入桌面端 OAuth JSON 后保存并重新授权。"
+    if "invalid_grant" in low or "token has been expired or revoked" in low:
+        msg = "Google Drive 授权令牌已失效，请重新点击【云盘授权】。"
+        if using_custom_client:
+            msg += " 若自建 OAuth 应用停留在 Testing（测试）模式，令牌会每 7 天过期，建议在 Google Auth Platform → Audience 点击 Publish App（发布应用）。"
+        return msg
+    return ""
+
+
+def parse_drive_folder_ref(raw: str) -> tuple[str, str]:
+    """Extracts and validates a Google Drive (folder_id, resource_key) from a URL or bare ID."""
+    clean = str(raw or "").strip()
+    if not clean:
+        raise ValueError("Google Drive 文件夹链接或 ID 不能为空。")
+    if _DRIVE_BARE_FOLDER_ID_RE.fullmatch(clean):
+        return clean, ""
+    parsed = urllib.parse.urlparse(clean if "://" in clean else f"https://{clean}")
+    host = (parsed.hostname or "").lower()
+    if host not in ("drive.google.com", "docs.google.com"):
+        raise ValueError("请输入有效的 Google Drive 文件夹链接（例如 https://drive.google.com/drive/folders/...）或文件夹 ID。")
+    resource_key = ""
+    q_pairs = urllib.parse.parse_qsl(parsed.query or "", keep_blank_values=True)
+    for key, val in q_pairs:
+        if key.lower() == "resourcekey":
+            cand_rk = val.strip()
+            if not cand_rk:
+                continue
+            if not _DRIVE_RESOURCE_KEY_RE.fullmatch(cand_rk):
+                raise ValueError("Google Drive 文件夹链接中的 resourcekey 参数格式无效。")
+            if not resource_key:
+                resource_key = cand_rk
+    m_path = re.search(r"/folders/([A-Za-z0-9_-]{10,128})(?:[/?#]|$)", parsed.path or "", re.IGNORECASE)
+    if m_path:
+        return m_path.group(1), resource_key
+    qs = urllib.parse.parse_qs(parsed.query or "")
+    for val in qs.get("id") or []:
+        cand = val.strip()
+        if _DRIVE_FOLDER_ID_RE.fullmatch(cand):
+            return cand, resource_key
+    raise ValueError("无法从该链接解析 Google Drive 文件夹 ID，请确认复制的是文件夹分享链接。")
+
+
+def parse_drive_folder_id(raw: str) -> str:
+    """Extracts and validates a Google Drive folder ID from a URL or bare ID."""
+    folder_id, _ = parse_drive_folder_ref(raw)
+    return folder_id
 
 
 def _is_audio_name(name: str) -> bool:
@@ -570,6 +649,52 @@ class DriveManager:
             self._read_remote_access_token(remote),
             self._read_remote_token_expiry(remote),
         )
+
+    def _read_remote_oauth_state(self, cfg: AppConfig) -> dict[str, Any]:
+        """Returns non-secret OAuth status comparing active rclone.conf credentials with config.json."""
+        remote = cfg.rclone_remote or "gdrive"
+        has_token = self._has_remote(remote)
+        conf_cid = ""
+        conf_csec = ""
+        if RCLONE_CONF.exists():
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(RCLONE_CONF, encoding="utf-8")
+                if cp.has_section(remote):
+                    conf_cid = cp.get(remote, "client_id", fallback="").strip()
+                    conf_csec = cp.get(remote, "client_secret", fallback="").strip()
+            except Exception:
+                pass
+        if not has_token:
+            return {
+                "oauth_mode": "unlinked",
+                "using_custom_client_id": False,
+                "oauth_reauth_pending": False,
+            }
+        using_custom = bool(conf_cid and conf_csec)
+        cfg_cid = (cfg.rclone_client_id or "").strip()
+        cfg_csec = (cfg.rclone_client_secret or "").strip()
+        if cfg_cid and cfg_csec:
+            exp_cid, exp_csec = cfg_cid, cfg_csec
+        elif not cfg_cid and not cfg_csec:
+            exp_cid, exp_csec = "", ""
+        else:
+            return {
+                "oauth_mode": "pending_reauth",
+                "using_custom_client_id": using_custom,
+                "oauth_reauth_pending": True,
+            }
+        if conf_cid != exp_cid or conf_csec != exp_csec:
+            return {
+                "oauth_mode": "pending_reauth",
+                "using_custom_client_id": using_custom,
+                "oauth_reauth_pending": True,
+            }
+        return {
+            "oauth_mode": "custom_active" if using_custom else "shared_active",
+            "using_custom_client_id": using_custom,
+            "oauth_reauth_pending": False,
+        }
 
     async def _fetch_drive_user_email(self, cfg: AppConfig) -> Optional[str]:
         remote = cfg.rclone_remote or "gdrive"
@@ -1278,10 +1403,15 @@ class DriveManager:
         fast: bool = False,
     ) -> dict[str, Any]:
         remote = cfg.rclone_remote or "gdrive"
+
+        def _with_oauth(payload: dict[str, Any]) -> dict[str, Any]:
+            payload.update(self._read_remote_oauth_state(cfg))
+            return payload
+
         if not self.is_installed():
             self._status_cache = None
             self._last_failed_status = None
-            return {
+            return _with_oauth({
                 "installed": False,
                 "connected": False,
                 "remote": remote,
@@ -1289,7 +1419,7 @@ class DriveManager:
                 "token_fp": "",
                 "pending_auth": self.pending_auth,
                 "message": "未检测到 rclone，请点击一键自动下载官方 rclone",
-            }
+            })
         if not force and self._status_cache and (time.time() - self._status_cache[0]) < 300.0:
             cached = dict(self._status_cache[1])
             if cached.get("remote") == remote:
@@ -1299,12 +1429,12 @@ class DriveManager:
                 cached["auth_epoch"] = self._auth_epoch
                 if not cached.get("token_fp"):
                     cached["token_fp"] = (self._status_token_fp or self._read_remote_token_fingerprint(remote))[:16]
-                return cached
+                return _with_oauth(cached)
 
         if not self._has_remote(remote):
             self._status_cache = None
             self._last_failed_status = None
-            return {
+            return _with_oauth({
                 "installed": True,
                 "connected": False,
                 "remote": remote,
@@ -1312,14 +1442,14 @@ class DriveManager:
                 "token_fp": "",
                 "pending_auth": self.pending_auth,
                 "message": "尚未授权直连 Google Drive",
-            }
+            })
 
         if not force and self._last_failed_status and (time.time() - self._last_failed_status[0]) < 15.0:
             failed_cached = dict(self._last_failed_status[1])
             failed_cached["pending_auth"] = self.pending_auth
             failed_cached["auth_epoch"] = self._auth_epoch
             failed_cached.setdefault("token_fp", self._read_remote_token_fingerprint(remote)[:16])
-            return failed_cached
+            return _with_oauth(failed_cached)
 
         if fast and not force:
             if self._bg_status_task is None or self._bg_status_task.done():
@@ -1331,7 +1461,7 @@ class DriveManager:
                         pass
 
                 self._bg_status_task = asyncio.create_task(_warm_drive())
-            return {
+            return _with_oauth({
                 "installed": True,
                 "connected": False,
                 "remote": remote,
@@ -1340,7 +1470,7 @@ class DriveManager:
                 "free_gb": None,
                 "checking": True,
                 "pending_auth": self.pending_auth,
-            }
+            })
 
         for _attempt in range(2):
             if not self._has_remote(remote):
@@ -1348,7 +1478,7 @@ class DriveManager:
                     self._status_cache = None
                     self._status_token_fp = ""
                 self._last_failed_status = None
-                return {
+                return _with_oauth({
                     "installed": True,
                     "connected": False,
                     "remote": remote,
@@ -1356,12 +1486,13 @@ class DriveManager:
                     "token_fp": "",
                     "pending_auth": self.pending_auth,
                     "message": "尚未授权直连 Google Drive",
-                }
+                })
             epoch = self._cache_epoch
             auth_epoch_snap = self._auth_epoch
             prev_cache = self._status_cache[1] if self._status_cache else None
             prev_token_fp = self._status_token_fp
             token_fp = self._read_remote_token_fingerprint(remote)
+            oauth_snap = self._read_remote_oauth_state(cfg)
             try:
                 if self._token_needs_refresh(remote):
                     async with self._token_refresh_lock:
@@ -1374,7 +1505,25 @@ class DriveManager:
                     if _attempt == 0 and (epoch != self._cache_epoch or not token_ok):
                         continue
                     low_err = err.lower()
-                    is_auth_err = any(k in low_err for k in ("invalid_grant", "token expired", "unauthorized", "401"))
+                    diag_msg = _diagnose_drive_error(
+                        err,
+                        using_custom_client=bool(oauth_snap.get("using_custom_client_id")),
+                    )
+                    is_auth_err = any(
+                        k in low_err
+                        for k in (
+                            "invalid_grant",
+                            "token expired",
+                            "token has been expired or revoked",
+                            "unauthorized",
+                            "401",
+                            "invalid_client",
+                            "redirect_uri_mismatch",
+                            "accessnotconfigured",
+                            "drive api has not been used",
+                            "has not been used in project",
+                        )
+                    )
                     if (
                         not is_auth_err
                         and epoch == self._cache_epoch
@@ -1387,23 +1536,23 @@ class DriveManager:
                         fallback = dict(self._status_cache[1])
                         fallback["installed"] = True
                         fallback["connected"] = True
-                        fallback["warning"] = _summarize_rclone_error(err, 200) or err[-200:]
+                        fallback["warning"] = diag_msg or _summarize_rclone_error(err, 200) or err[-200:]
                         fallback["pending_auth"] = self.pending_auth
                         fallback["auth_epoch"] = auth_epoch_snap
                         fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
-                        return fallback
+                        return _with_oauth(fallback)
                     if epoch == self._cache_epoch:
                         self._status_cache = None
                         self._status_token_fp = ""
-                    err_res = {
+                    err_res = _with_oauth({
                         "installed": True,
                         "connected": False,
                         "remote": remote,
                         "auth_epoch": auth_epoch_snap,
                         "token_fp": token_fp[:16],
                         "pending_auth": self.pending_auth,
-                        "error": _summarize_rclone_error(err, 300) or "rclone 无法连接 Google Drive，请检查代理或网络。",
-                    }
+                        "error": diag_msg or _summarize_rclone_error(err, 300) or "rclone 无法连接 Google Drive，请检查代理或网络。",
+                    })
                     if epoch == self._cache_epoch:
                         self._last_failed_status = (time.time(), err_res)
                     return err_res
@@ -1417,7 +1566,7 @@ class DriveManager:
                 if epoch != self._cache_epoch or not token_ok:
                     if _attempt == 0:
                         continue
-                    return {
+                    return _with_oauth({
                         "installed": True,
                         "connected": True,
                         "remote": remote,
@@ -1428,7 +1577,7 @@ class DriveManager:
                         "used_gb": used_gb,
                         "free_gb": free_gb,
                         "pending_auth": self.pending_auth,
-                    }
+                    })
                 effective_fp = post_token_fp or token_fp
                 if (
                     not drive_email
@@ -1439,7 +1588,7 @@ class DriveManager:
                     and prev_cache.get("email")
                 ):
                     drive_email = str(prev_cache.get("email") or "").strip() or None
-                res = {
+                res = _with_oauth({
                     "installed": True,
                     "connected": True,
                     "remote": remote,
@@ -1450,7 +1599,7 @@ class DriveManager:
                     "used_gb": used_gb,
                     "free_gb": free_gb,
                     "pending_auth": self.pending_auth,
-                }
+                })
                 now = time.time()
                 cache_ts = now if drive_email else (now - 270.0)
                 self._status_cache = (cache_ts, res)
@@ -1462,6 +1611,10 @@ class DriveManager:
                 token_ok = not post_token_fp or not token_fp or post_token_fp == token_fp
                 if _attempt == 0 and (epoch != self._cache_epoch or not token_ok):
                     continue
+                diag_msg = _diagnose_drive_error(
+                    str(exc),
+                    using_custom_client=bool(oauth_snap.get("using_custom_client_id")),
+                )
                 if (
                     epoch == self._cache_epoch
                     and token_ok
@@ -1472,20 +1625,20 @@ class DriveManager:
                     fallback = dict(self._status_cache[1])
                     fallback["installed"] = True
                     fallback["connected"] = True
-                    fallback["warning"] = str(exc)
+                    fallback["warning"] = diag_msg or str(exc)
                     fallback["pending_auth"] = self.pending_auth
                     fallback["auth_epoch"] = auth_epoch_snap
                     fallback.setdefault("token_fp", (self._status_token_fp or token_fp)[:16])
-                    return fallback
-                err_res = {
+                    return _with_oauth(fallback)
+                err_res = _with_oauth({
                     "installed": True,
                     "connected": False,
                     "remote": remote,
                     "auth_epoch": auth_epoch_snap,
                     "token_fp": token_fp[:16],
                     "pending_auth": self.pending_auth,
-                    "error": str(exc),
-                }
+                    "error": diag_msg or str(exc),
+                })
                 if epoch == self._cache_epoch:
                     self._last_failed_status = (time.time(), err_res)
                 return err_res
@@ -1513,7 +1666,8 @@ class DriveManager:
                     pass
 
             cmd = [self._resolve_rclone(), "authorize", "--", "drive"]
-            if cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip():
+            using_custom = bool(cfg.rclone_client_id.strip() and cfg.rclone_client_secret.strip())
+            if using_custom:
                 cmd.extend([cfg.rclone_client_id.strip(), cfg.rclone_client_secret.strip()])
 
             self.hub.log("正在启动 Google Drive 直连授权（浏览器将自动打开）...", level="info")
@@ -1543,10 +1697,17 @@ class DriveManager:
                         m = RCLONE_AUTH_URL_RE.search(text)
                         if m and not holder["url"]:
                             holder["url"] = m.group(0)
+                            auth_msg = "请在弹出的浏览器页面选择对应的 Google 账号并点击“允许”（看到 Success! 即自动完成，无需复制授权码）。"
+                            if using_custom:
+                                auth_msg += (
+                                    "\n\n提示：当前使用自备 OAuth 凭据。若 Google 弹出「Google 尚未验证此应用」，"
+                                    "请点击左下角「高级」→「继续前往」，并在权限页务必勾选 Google 云端硬盘全部读写权限。"
+                                )
                             self.pending_auth = {
                                 "kind": "rclone",
                                 "url": holder["url"],
-                                "message": "请在弹出的浏览器页面选择对应的 Google 账号并点击“允许”（看到 Success! 即自动完成，无需复制授权码）。",
+                                "message": auth_msg,
+                                "custom_oauth": using_custom,
                             }
                             self.hub.emit_event("auth_prompt", self.pending_auth)
                             url_event.set()
@@ -1591,10 +1752,12 @@ class DriveManager:
                         if any(
                             tok in low_full
                             for tok in (
-                                "53682",
                                 "address already in use",
                                 "only one usage of each socket address",
                             )
+                        ) or re.search(
+                            r"(?:bind|listen)[^\n]*53682|53682[^\n]*(?:bind|address already in use)",
+                            low_full,
                         ):
                             self.hub.log(
                                 f"Google Drive 授权失败：本地回调端口 127.0.0.1:53682 被其他进程占用，请先关闭占用该端口的程序后再试。"
@@ -1602,10 +1765,17 @@ class DriveManager:
                                 level="error",
                             )
                         else:
-                            self.hub.log(
-                                f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
-                                level="warn",
-                            )
+                            diag_msg = _diagnose_drive_error(full, using_custom_client=using_custom)
+                            if diag_msg:
+                                self.hub.log(
+                                    f"Google Drive 授权失败：{diag_msg}" + (f" ({tail})" if tail else ""),
+                                    level="error",
+                                )
+                            else:
+                                self.hub.log(
+                                    f"Google Drive 授权未完成 (exit={rc}){': ' + tail if tail else ''}",
+                                    level="warn",
+                                )
                 except asyncio.TimeoutError:
                     self.hub.log(f"Google Drive 授权等待超时（{timeout:.0f}s），已终止授权进程。", level="warn")
                     await kill_proc_tree_async(proc, hub=self.hub)
@@ -1719,8 +1889,8 @@ class DriveManager:
         if manual:
             self.hub.log("正在刷新 Google Drive 云盘批次列表（music/、De-reverb/、推理后音频/）...", level="info")
         try:
-            m_dirs, d_dirs, o_dirs = await self._gather_cancel_on_error(
-                self._lsjson(cfg, f.music_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=m_tracker),
+            m_items, d_dirs, o_dirs = await self._gather_cancel_on_error(
+                self._lsjson(cfg, f.music_dir, dirs_only=False, extra_flags=["--no-modtime"], stream_tracker=m_tracker),
                 self._lsjson(cfg, f.dereverb_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=d_tracker),
                 self._lsjson(cfg, f.output_dir, dirs_only=True, extra_flags=["--no-modtime"], stream_tracker=o_tracker),
             )
@@ -1733,7 +1903,21 @@ class DriveManager:
                 self.hub.log(f"刷新云盘批次列表失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")
             raise
 
-        m_set = {x["Name"] for x in m_dirs if x.get("Name") and not x["Name"].startswith(".")}
+        m_set = {x["Name"] for x in m_items if x.get("IsDir") and x.get("Name") and not x["Name"].startswith(".")}
+        loose_music_files = sorted(
+            [
+                {
+                    "name": x["Name"],
+                    "size_mb": round(max(0, int(x.get("Size") or 0)) / (1024 * 1024), 2),
+                }
+                for x in m_items
+                if not x.get("IsDir")
+                and x.get("Name")
+                and not x["Name"].startswith(".")
+                and _is_audio_name(x["Name"])
+            ],
+            key=lambda item: item["name"].lower(),
+        )
         d_set = {x["Name"] for x in d_dirs if x.get("Name") and not x["Name"].startswith(".")}
         o_set = {x["Name"] for x in o_dirs if x.get("Name") and not x["Name"].startswith(".")}
         all_names = sorted(m_set | d_set | o_set, key=lambda s: s.lower())
@@ -1759,11 +1943,18 @@ class DriveManager:
             )
         if manual:
             dt = time.monotonic() - t0
+            loose_note = f"；检测到 {f.music_dir.strip('/')}/ 根目录有 {len(loose_music_files)} 首未归档散落音频" if loose_music_files else ""
             self.hub.log(
-                f"云盘批次列表刷新完成：共 {len(batches)} 个批次（耗时 {dt:.1f}s）。",
+                f"云盘批次列表刷新完成：共 {len(batches)} 个批次（耗时 {dt:.1f}s）{loose_note}。",
                 level="success" if batches else "info",
             )
-        return {"ok": True, "source": "rclone_direct", "batches": batches}
+        return {
+            "ok": True,
+            "source": "rclone_direct",
+            "batches": batches,
+            "loose_music_files": loose_music_files,
+            "loose_music_count": len(loose_music_files),
+        }
 
     async def get_batch_detail(
         self,
@@ -1800,7 +1991,7 @@ class DriveManager:
 
         try:
             m_items, v_items, h_items, d_res, o_res = await self._gather_cancel_on_error(
-                _guarded(lambda: self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
+                _guarded(lambda: self._lsjson(cfg, f"{f.music_dir.strip('/')}/{clean}", files_only=False, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
                 _guarded(lambda: self._lsjson(cfg, f"{f.vocal_sep_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
                 _guarded(lambda: self._lsjson(cfg, f"{f.deharmony_dir.strip('/')}/{clean}", files_only=True, extra_flags=["--no-modtime"], stream_tracker=_mk_tracker())),
                 _guarded(lambda: self.list_dry_vocals(cfg, clean, stream_tracker=_mk_tracker())),
@@ -1814,7 +2005,25 @@ class DriveManager:
             if manual:
                 self.hub.log(f"读取批次「{clean}」详情失败（耗时 {time.monotonic() - t0:.1f}s）：{exc}", level="error")
             raise
-        music_files = [x for x in m_items if _is_audio_name(x.get("Name", ""))]
+        music_files = [x for x in m_items if not x.get("IsDir") and _is_audio_name(x.get("Name", ""))]
+        music_subdirs = sorted(
+            {
+                x["Name"]
+                for x in m_items
+                if x.get("IsDir") and x.get("Name") and not x["Name"].startswith(".")
+            },
+            key=lambda s: s.lower(),
+        )
+        music_archives = sorted(
+            {
+                x["Name"]
+                for x in m_items
+                if not x.get("IsDir")
+                and x.get("Name")
+                and Path(x["Name"]).suffix.lower() in ARCHIVE_EXTS
+            },
+            key=lambda s: s.lower(),
+        )
         vocal_files = [x for x in v_items if _is_audio_name(x.get("Name", ""))]
         deharm_files = [x for x in h_items if _is_audio_name(x.get("Name", ""))]
         dry_files = d_res["files"]
@@ -1833,6 +2042,8 @@ class DriveManager:
             "batch": {
                 "name": clean,
                 "music_count": len(music_files),
+                "music_subdirs": music_subdirs,
+                "music_archives": music_archives,
                 "vocal_count": len(vocal_files),
                 "deharmony_count": len(deharm_files),
                 "dereverb_total": len(dry_files),
@@ -1845,6 +2056,372 @@ class DriveManager:
             "dry_vocals": dry_files,
             "outputs": out_files,
             "output_dir": o_res["output_dir"],
+        }
+
+    async def resolve_folder_url(
+        self,
+        cfg: AppConfig,
+        remote_subpath: str,
+        *,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any]:
+        """Resolves a Google Drive web folder URL by Folder ID, optionally creating it via rclone mkdir."""
+        remote = cfg.rclone_remote or "gdrive"
+        clean_sub = remote_subpath.strip("/")
+        using_custom = bool(self._read_remote_oauth_state(cfg).get("using_custom_client_id"))
+        if create_if_missing and clean_sub:
+            rc_mk, _, err_mk = await self._run_rclone(
+                cfg,
+                ["mkdir", f"{remote}:{clean_sub}"],
+                timeout=45.0,
+            )
+            if rc_mk != 0:
+                diag_mk = _diagnose_drive_error(err_mk, using_custom_client=using_custom)
+                raise RuntimeError(
+                    f"创建 Google Drive 目录失败 ({clean_sub}): {diag_mk or _summarize_rclone_error(err_mk, 300)}"
+                )
+
+        fallback_url = "https://drive.google.com/drive/my-drive"
+        target = f"{remote}:{clean_sub}" if clean_sub else f"{remote}:"
+        rc_stat, out_stat, err_stat = await self._run_rclone(
+            cfg,
+            ["lsjson", "--stat", "--no-mimetype", "--no-modtime", target],
+            timeout=45.0,
+        )
+        if rc_stat == 0 and out_stat.strip():
+            try:
+                parsed = json.loads(out_stat.strip())
+                if isinstance(parsed, list):
+                    parsed = parsed[0] if parsed else {}
+                if isinstance(parsed, dict):
+                    folder_id = str(parsed.get("ID") or "").strip()
+                    if folder_id and parsed.get("IsDir", True):
+                        return {
+                            "ok": True,
+                            "exists": True,
+                            "remote_path": clean_sub,
+                            "folder_id": folder_id,
+                            "url": f"https://drive.google.com/drive/folders/{folder_id}",
+                        }
+            except ValueError:
+                pass
+        elif rc_stat != 0:
+            if _LSJSON_DIR_NOT_FOUND_RE.search(err_stat or ""):
+                return {
+                    "ok": True,
+                    "exists": False,
+                    "remote_path": clean_sub,
+                    "folder_id": "",
+                    "url": fallback_url,
+                }
+            diag_stat = _diagnose_drive_error(err_stat, using_custom_client=using_custom)
+            low_stat = (err_stat or "").lower()
+            is_stat_flag_unsupported = any(
+                tok in low_stat for tok in ("unknown flag", "flag provided but not defined", "--stat")
+            )
+            if diag_stat or not is_stat_flag_unsupported:
+                raise RuntimeError(
+                    f"查询 Google Drive 目录失败 ({clean_sub or '/'}): {diag_stat or _summarize_rclone_error(err_stat, 300)}"
+                )
+
+        if not clean_sub:
+            return {
+                "ok": True,
+                "exists": True,
+                "remote_path": "",
+                "folder_id": "",
+                "url": fallback_url,
+            }
+
+        parent, _, leaf = clean_sub.rpartition("/")
+        items = await self._lsjson(
+            cfg,
+            parent,
+            dirs_only=True,
+            extra_flags=["--no-modtime"],
+            timeout=45.0,
+        )
+        matched = next(
+            (x for x in items if x.get("IsDir", True) and x.get("Name") == leaf and str(x.get("ID") or "").strip()),
+            None,
+        )
+        if matched is None:
+            exists_no_id = any(x.get("IsDir", True) and x.get("Name") == leaf for x in items)
+            return {
+                "ok": True,
+                "exists": exists_no_id,
+                "remote_path": clean_sub,
+                "folder_id": "",
+                "url": fallback_url,
+            }
+        folder_id = str(matched.get("ID") or "").strip()
+        return {
+            "ok": True,
+            "exists": True,
+            "remote_path": clean_sub,
+            "folder_id": folder_id,
+            "url": f"https://drive.google.com/drive/folders/{folder_id}",
+        }
+
+    async def archive_loose_music(
+        self,
+        cfg: AppConfig,
+        batch_name: str,
+        filenames: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Moves loose audio files from music/ root into music/<batch_name>/ server-side without overwriting."""
+        remote = cfg.rclone_remote or "gdrive"
+        music_dir = cfg.folders.music_dir.strip("/")
+        clean_batch = batch_name.strip("/")
+        m_items = await self._lsjson(
+            cfg,
+            music_dir,
+            dirs_only=False,
+            extra_flags=["--no-modtime"],
+            timeout=60.0,
+        )
+        loose_items = [
+            x
+            for x in m_items
+            if not x.get("IsDir")
+            and x.get("Name")
+            and not x["Name"].startswith(".")
+            and _is_audio_name(x["Name"])
+        ]
+        if filenames is not None:
+            wanted = {str(name) for name in filenames if str(name)}
+            selected = [x for x in loose_items if x["Name"] in wanted]
+        else:
+            selected = loose_items
+        if not selected:
+            raise RuntimeError(f"{music_dir}/ 根目录当前没有可归档的散落音频文件。")
+
+        name_counts = collections.Counter(x["Name"] for x in selected)
+        dup_names = sorted(name for name, cnt in name_counts.items() if cnt > 1)
+        if dup_names:
+            self.hub.log(
+                f"⚠️ Google Drive `{music_dir}/` 根目录存在同名重复文件（{', '.join(dup_names[:5])}），为防止 moveto 误操作已中止归档。",
+                level="warn",
+            )
+            raise RuntimeError(f"{music_dir}/ 根目录存在同名重复文件，为防误操作已中止归档：{', '.join(dup_names[:5])}")
+
+        selected_names = sorted([x["Name"] for x in selected], key=lambda s: s.lower())
+        target_dir = f"{music_dir}/{clean_batch}"
+        existing_items = await self._lsjson(
+            cfg,
+            target_dir,
+            dirs_only=False,
+            extra_flags=["--no-modtime"],
+            timeout=60.0,
+        )
+        existing_names = {x.get("Name") for x in existing_items if x.get("Name")}
+        conflicts = [name for name in selected_names if name in existing_names]
+        if conflicts:
+            raise RuntimeError(
+                f"目标批次 `{clean_batch}` 已存在同名文件，为防止覆盖已中止归档：{', '.join(conflicts[:5])}"
+            )
+
+        using_custom = bool(self._read_remote_oauth_state(cfg).get("using_custom_client_id"))
+        rc_mk, _, err_mk = await self._run_rclone(
+            cfg,
+            ["mkdir", f"{remote}:{target_dir}"],
+            timeout=45.0,
+        )
+        if rc_mk != 0:
+            diag_mk = _diagnose_drive_error(err_mk, using_custom_client=using_custom)
+            raise RuntimeError(f"创建目标批次目录失败 ({target_dir}): {diag_mk or _summarize_rclone_error(err_mk, 300)}")
+
+        moved: list[str] = []
+        for name in selected_names:
+            src = f"{remote}:{music_dir}/{name}"
+            dst = f"{remote}:{target_dir}/{name}"
+            try:
+                rc_mv, _, err_mv = await self._run_rclone(
+                    cfg,
+                    ["moveto", src, dst, "--immutable", "--retries", "3"],
+                    timeout=120.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                moved_note = f"（此前已有 {len(moved)} 首移入 {clean_batch}/）" if moved else ""
+                raise RuntimeError(
+                    f"云盘归档移动异常或超时 ({name} -> {clean_batch}/){moved_note}（当前文件状态请刷新云盘确认）: {exc}"
+                ) from exc
+            if rc_mv != 0:
+                diag_mv = _diagnose_drive_error(err_mv, using_custom_client=using_custom)
+                detail = diag_mv or _summarize_rclone_error(err_mv, 300)
+                moved_note = f"（此前已有 {len(moved)} 首移入 {clean_batch}/）" if moved else ""
+                raise RuntimeError(f"云盘归档移动失败 ({name} -> {clean_batch}/){moved_note}: {detail}")
+            moved.append(name)
+
+        return {
+            "ok": True,
+            "batch_name": clean_batch,
+            "moved_count": len(moved),
+            "moved_files": moved,
+        }
+
+    async def import_drive_folder(
+        self,
+        cfg: AppConfig,
+        folder_url_or_id: str,
+        batch_name: str,
+        *,
+        job_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Server-side copies top-level audio files from any Google Drive folder into music/<batch_name>/."""
+        folder_id, resource_key = parse_drive_folder_ref(folder_url_or_id)
+        remote = cfg.rclone_remote or "gdrive"
+        music_dir = cfg.folders.music_dir.strip("/")
+        clean_batch = batch_name.strip("/")
+        src = (
+            f"{remote},root_folder_id={folder_id},resource_key={resource_key}:"
+            if resource_key
+            else f"{remote},root_folder_id={folder_id}:"
+        )
+        dst = f"{remote}:{music_dir}/{clean_batch}"
+        using_custom = bool(self._read_remote_oauth_state(cfg).get("using_custom_client_id"))
+
+        self.hub.log(
+            f"正在检查 Google Drive 文件夹 ({folder_id}) 顶层音频文件...",
+            job_id=job_id,
+        )
+        rc_ls, out_ls, err_ls = await self._run_rclone(
+            cfg,
+            ["lsjson", "--max-depth", "1", "--no-mimetype", "--no-modtime", "--", src],
+            timeout=60.0,
+            job_id=job_id,
+            track_as_job=True,
+        )
+        if self.hub.is_cancelled(job_id):
+            raise asyncio.CancelledError()
+        if rc_ls != 0:
+            diag_ls = _diagnose_drive_error(err_ls, using_custom_client=using_custom)
+            raise RuntimeError(f"读取 Google Drive 分享文件夹失败: {diag_ls or _summarize_rclone_error(err_ls, 400)}")
+
+        try:
+            top_items = json.loads(out_ls) if out_ls.strip() else []
+        except ValueError:
+            top_items = []
+        if not isinstance(top_items, list):
+            top_items = []
+
+        audio_items = [
+            x
+            for x in top_items
+            if isinstance(x, dict)
+            and not x.get("IsDir")
+            and x.get("Name")
+            and not str(x["Name"]).startswith(".")
+            and _is_audio_name(str(x["Name"]))
+        ]
+        if not audio_items:
+            has_subdirs = any(
+                isinstance(x, dict) and x.get("IsDir") and x.get("Name") and not str(x["Name"]).startswith(".")
+                for x in top_items
+            )
+            has_archives = any(
+                isinstance(x, dict)
+                and not x.get("IsDir")
+                and x.get("Name")
+                and Path(str(x["Name"])).suffix.lower() in ARCHIVE_EXTS
+                for x in top_items
+            )
+            if has_subdirs or has_archives:
+                raise RuntimeError(
+                    "该 Google Drive 文件夹顶层没有可复制的音频文件（检测到子目录或压缩包；当前仅支持复制文件夹顶层音频，不会递归子目录或自动解压）。"
+                )
+            raise RuntimeError("该 Google Drive 文件夹顶层没有可复制的音频文件（支持常见音频格式：wav/mp3/flac 等）。")
+
+        self.hub.log(
+            f"检测到 {len(audio_items)} 首顶层音频，正在从 Google Drive ({folder_id}) 云端复制到 {music_dir}/{clean_batch}/（0 本地流量）...",
+            job_id=job_id,
+        )
+        args = [
+            "copy",
+            "--max-depth",
+            "1",
+            "--ignore-case",
+            "--server-side-across-configs",
+            "--drive-chunk-size",
+            "64M",
+            "--filter",
+            "- .*",
+        ]
+        for ext in sorted(AUDIO_EXTS):
+            args.extend(["--filter", f"+ *{ext}"])
+        args.extend(
+            [
+                "--filter",
+                "- *",
+                "--retries",
+                "3",
+                "--stats",
+                "2s",
+                "--stats-one-line",
+                "-vv",
+                "--",
+                src,
+                dst,
+            ]
+        )
+        tracker = _RcloneStreamTracker(
+            self.hub,
+            job_id=job_id,
+            progress_range=None,
+            progress_prefix=f"云端复制 {clean_batch} ·",
+            expected_bytes=None,
+            client_id_warned_jobs=self._client_id_warned_jobs,
+            anon_client_warn_state=self._anon_client_warn_state,
+            single_file=False,
+            operation="transfer",
+        )
+        rc, _, err = await self._run_rclone(
+            cfg,
+            args,
+            timeout=None,
+            stream_stderr=True,
+            job_id=job_id,
+            track_as_job=True,
+            progress_prefix=f"云端复制 {clean_batch} ·",
+            stream_tracker=tracker,
+            single_file=False,
+        )
+        if self.hub.is_cancelled(job_id):
+            raise asyncio.CancelledError()
+        if rc != 0:
+            diag_msg = _diagnose_drive_error(
+                err,
+                using_custom_client=using_custom,
+            )
+            raise RuntimeError(f"Google Drive 云端复制失败: {diag_msg or _summarize_rclone_error(err, 400)}")
+        copied_count = len(tracker.copied_files)
+        source_audio_count = len(audio_items)
+        if copied_count == 0:
+            self.hub.log(
+                f"Google Drive 云端复制完成（源目录共 {source_audio_count} 首，目标目录均已存在且一致，本次实际复制 0 首）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
+        elif copied_count < source_audio_count:
+            self.hub.log(
+                f"Google Drive 云端复制完成（实际复制 {copied_count} 首，源目录共 {source_audio_count} 首，其余已跳过）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
+        else:
+            self.hub.log(
+                f"Google Drive 云端复制完成（共复制 {copied_count} 首）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
+        return {
+            "ok": True,
+            "batch_name": clean_batch,
+            "folder_id": folder_id,
+            "copied_count": copied_count,
+            "source_audio_count": source_audio_count,
         }
 
     async def _upload_items_to_remote_dir(
