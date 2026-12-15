@@ -822,14 +822,14 @@ async function _runExternalDriveRefresh(ext) {
   const prevActive = state.activeBatch;
   const startSelectSeq = state.selectSeq;
   const startWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
-  const willSwitchTarget = Boolean(targetBatch && prevActive !== targetBatch);
+  const prevPending = state.pendingExternalDriveRefresh;
   if (ext) {
     ext.armed = false;
     ext.leftPage = false;
     ext.targetBatch = "";
   }
   if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.add("hidden");
-  const refreshPromise = refreshBatches(false, { skipActiveDetail: willSwitchTarget });
+  const refreshPromise = refreshBatches(false, { skipActiveDetail: true });
   const myRefreshSeq = state.refreshBatchesSeq;
   await refreshPromise;
   const curWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
@@ -840,11 +840,18 @@ async function _runExternalDriveRefresh(ext) {
   if (state.selectSeq !== startSelectSeq && !clearedMissingPrevActive) {
     return;
   }
-  if (targetBatch && state.batches.some((b) => b.name === targetBatch)) {
-    if (state.activeBatch !== targetBatch || willSwitchTarget) {
-      await onSelectBatch(targetBatch, true, true);
+  if (state.hasUnsavedGrouping) {
+    if (ext && !ext.armed && state.pendingExternalDriveRefresh === prevPending) {
+      ext.armed = true;
+      ext.leftPage = false;
+      ext.targetBatch = targetBatch;
+      if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.remove("hidden");
     }
-  } else if (willSwitchTarget && state.activeBatch && getBatchObj()) {
+    return;
+  }
+  if (targetBatch && state.batches.some((b) => b.name === targetBatch)) {
+    await onSelectBatch(targetBatch, true, true);
+  } else if (state.activeBatch && getBatchObj()) {
     await onSelectBatch(state.activeBatch, true, true);
   }
 }
@@ -1706,8 +1713,8 @@ async function refreshBatches(silent = false, options = {}) {
     const prevActive = getBatchObj();
     const nextBatches = data.batches || [];
     state.looseMusicFiles = Array.isArray(data.loose_music_files) ? data.loose_music_files : [];
-    // Preserve already-fetched detailed counts for silent refreshes (manual refresh re-fetches active detail below)
-    if (silent && prevActive && !prevActive.summary_only) {
+    // Preserve already-fetched detailed counts when skipping active detail reload or preserving unsaved grouping edits
+    if ((silent || skipActiveDetail || state.hasUnsavedGrouping) && prevActive && !prevActive.summary_only) {
       const idx = nextBatches.findIndex((b) => b.name === prevActive.name);
       if (idx >= 0) nextBatches[idx] = prevActive;
     }
@@ -1735,8 +1742,10 @@ async function refreshBatches(silent = false, options = {}) {
     renderLooseMusicBanner();
     updateGuideAndFocus();
     if (!silent) {
-      if (!skipActiveDetail && state.activeBatch && getBatchObj()) {
+      if (!skipActiveDetail && state.activeBatch && getBatchObj() && !state.hasUnsavedGrouping) {
         await onSelectBatch(state.activeBatch, true, true);
+      } else if (!skipActiveDetail && state.activeBatch && getBatchObj() && state.hasUnsavedGrouping) {
+        toast("存在未保存的男/女声分组修改，已保留草稿，未重载当前批次详情", "warn");
       }
       toast(`已加载 ${state.batches.length} 个批次`);
     }

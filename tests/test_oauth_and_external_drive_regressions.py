@@ -596,6 +596,27 @@ def test_rclone_stream_tracker_records_copied_variants() -> None:
     assert hub.recent_logs(20) == []
 
 
+def test_rclone_stream_tracker_preserves_copied_filename_whitespace() -> None:
+    hub = LogHub()
+    tracker = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=None,
+        progress_range=None,
+        progress_prefix="",
+        expected_bytes=None,
+        client_id_warned_jobs=[],
+        single_file=False,
+    )
+    tracker.handle_line("2026/12/15 10:00:00 INFO  : a.wav: Copied (server-side copy)")
+    tracker.handle_line("2026/12/15 10:00:01 INFO  :  a.wav: Copied (new)")
+    tracker.handle_line("2026/12/15 10:00:02 INFO  : a.wav : Copied (replaced existing)")
+    tracker.handle_line("2026/12/15 10:00:03 INFO  : a.wav: Copied (server-side copy)")
+    tracker.handle_line("2026/12/15 10:00:04 INFO  :  a.wav: Copied (new)")
+    assert tracker.copied_files == {"a.wav", " a.wav", "a.wav "}
+    assert len(tracker.copied_files) == 3
+    assert hub.recent_logs(20) == []
+
+
 def test_readme_custom_drive_oauth_anchor_and_link() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
@@ -1139,6 +1160,168 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   assert.strictEqual(getEl("cfgOAuthJsonMsg").classList.contains("hidden"), true);
   assert.strictEqual(slowTarget.value, "slow.json");
 
+  // 17. _runExternalDriveRefresh & manual refreshBatches preserve unsaved grouping edits made during await
+  let resolveSlowBatches;
+  const detailFetches17 = [];
+  const prevFetch17 = ctx.fetch;
+  ctx.fetch = async (url, opts = {}) => {
+    if (url.startsWith("/api/drive/batches")) {
+      return await new Promise((resolve) => { resolveSlowBatches = resolve; });
+    }
+    if (url.startsWith("/api/drive/batch-detail")) {
+      detailFetches17.push(url);
+      const q = new URL(`http://127.0.0.1${url}`).searchParams;
+      const bName = q.get("batch_name") || "batch_A";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          batch: { name: bName, summary_only: false, has_music: true, music_count: 1, dry_count: 2 },
+          dry_vocals: [],
+          outputs: [],
+        }),
+      };
+    }
+    return await prevFetch17(url, opts);
+  };
+
+  // 17a. Cross-batch external return refresh while grouping becomes dirty mid-flight
+  ctx.__state.batches = [
+    { name: "batch_A", summary_only: false, has_music: true, music_count: 1, dry_count: 2 },
+    { name: "batch_B", summary_only: true, has_music: true },
+  ];
+  ctx.__state.activeBatch = "batch_A";
+  ctx.__state.hasUnsavedGrouping = false;
+  detailFetches17.length = 0;
+  const extCrossUnsaved = { armed: true, leftPage: true, targetBatch: "batch_B" };
+  ctx.__state.pendingExternalDriveRefresh = extCrossUnsaved;
+  const pCrossUnsaved = ctx._runExternalDriveRefresh(extCrossUnsaved);
+  ctx.__state.hasUnsavedGrouping = true;
+  resolveSlowBatches({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [
+        { name: "batch_A", summary_only: true, has_music: true },
+        { name: "batch_B", summary_only: true, has_music: true },
+      ],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await pCrossUnsaved;
+  assert.strictEqual(ctx.__state.activeBatch, "batch_A");
+  assert.strictEqual(ctx.__state.batches.find((b) => b.name === "batch_A").summary_only, false);
+  assert.strictEqual(ctx.__state.hasUnsavedGrouping, true);
+  assert.strictEqual(detailFetches17.length, 0);
+  assert.strictEqual(extCrossUnsaved.armed, true);
+  assert.strictEqual(extCrossUnsaved.leftPage, false);
+  assert.strictEqual(extCrossUnsaved.targetBatch, "batch_B");
+  assert.strictEqual(getEl("externalUploadReturnHint").classList.contains("hidden"), false);
+
+  // 17b. Same-batch external return refresh while grouping becomes dirty mid-flight
+  ctx.__state.batches = [{ name: "batch_A", summary_only: false, has_music: true, music_count: 1, dry_count: 2 }];
+  ctx.__state.activeBatch = "batch_A";
+  ctx.__state.hasUnsavedGrouping = false;
+  detailFetches17.length = 0;
+  const extSameUnsaved = { armed: true, leftPage: true, targetBatch: "batch_A" };
+  ctx.__state.pendingExternalDriveRefresh = extSameUnsaved;
+  const pSameUnsaved = ctx._runExternalDriveRefresh(extSameUnsaved);
+  ctx.__state.hasUnsavedGrouping = true;
+  resolveSlowBatches({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [{ name: "batch_A", summary_only: true, has_music: true }],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await pSameUnsaved;
+  assert.strictEqual(ctx.__state.activeBatch, "batch_A");
+  assert.strictEqual(ctx.__state.batches.find((b) => b.name === "batch_A").summary_only, false);
+  assert.strictEqual(ctx.__state.hasUnsavedGrouping, true);
+  assert.strictEqual(detailFetches17.length, 0);
+  assert.strictEqual(extSameUnsaved.armed, true);
+  assert.strictEqual(extSameUnsaved.leftPage, false);
+  assert.strictEqual(extSameUnsaved.targetBatch, "batch_A");
+  assert.strictEqual(getEl("externalUploadReturnHint").classList.contains("hidden"), false);
+
+  // 17c. Manual refreshBatches(false) while grouping becomes dirty mid-flight keeps draft & non-summary detail
+  ctx.__state.batches = [{ name: "batch_A", summary_only: false, has_music: true, music_count: 1, dry_count: 2 }];
+  ctx.__state.activeBatch = "batch_A";
+  ctx.__state.hasUnsavedGrouping = false;
+  detailFetches17.length = 0;
+  getEl("toastContainer").children.length = 0;
+  const pManualUnsaved = ctx.refreshBatches(false);
+  ctx.__state.hasUnsavedGrouping = true;
+  resolveSlowBatches({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [{ name: "batch_A", summary_only: true, has_music: true }],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await pManualUnsaved;
+  assert.strictEqual(ctx.__state.batches.find((b) => b.name === "batch_A").summary_only, false);
+  assert.strictEqual(ctx.__state.hasUnsavedGrouping, true);
+  assert.strictEqual(detailFetches17.length, 0);
+  assert.strictEqual(
+    getEl("toastContainer").children.some((t) => t.textContent.includes("未保存的男/女声分组修改")),
+    true,
+  );
+
+  // 17d. Clean state (no unsaved grouping) still reloads same batch and switches to targetBatch
+  ctx.__state.hasUnsavedGrouping = false;
+  detailFetches17.length = 0;
+  const extCleanSame = { armed: true, leftPage: true, targetBatch: "batch_A" };
+  ctx.__state.pendingExternalDriveRefresh = extCleanSame;
+  const pCleanSame = ctx._runExternalDriveRefresh(extCleanSame);
+  resolveSlowBatches({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [
+        { name: "batch_A", summary_only: true, has_music: true },
+        { name: "batch_B", summary_only: true, has_music: true },
+      ],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await pCleanSame;
+  assert.strictEqual(ctx.__state.activeBatch, "batch_A");
+  assert.strictEqual(detailFetches17.some((u) => u.includes("batch_name=batch_A")), true);
+
+  detailFetches17.length = 0;
+  const extCleanCross = { armed: true, leftPage: true, targetBatch: "batch_B" };
+  ctx.__state.pendingExternalDriveRefresh = extCleanCross;
+  const pCleanCross = ctx._runExternalDriveRefresh(extCleanCross);
+  resolveSlowBatches({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [
+        { name: "batch_A", summary_only: true, has_music: true },
+        { name: "batch_B", summary_only: true, has_music: true },
+      ],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await pCleanCross;
+  assert.strictEqual(ctx.__state.activeBatch, "batch_B");
+  assert.strictEqual(detailFetches17.some((u) => u.includes("batch_name=batch_B")), true);
+  ctx.fetch = prevFetch17;
+
   console.log("__OAUTH_EXT_DRIVE_VM_OK__");
 })().catch((err) => {
   console.error(err);
@@ -1335,3 +1518,89 @@ def test_resolve_folder_url_fails_fast_on_auth_or_api_errors(
             asyncio.run(gdrive.resolve_folder_url(cfg, "music/test_batch", create_if_missing=False))
         assert len(calls) == 1
         assert expected_diag in str(exc_info.value)
+
+
+def test_drive_batch_mutations_skip_last_batch_when_workspace_changes(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    hub = isolated_env["hub"]
+    gdrive: DriveManager = isolated_env["gdrive"]
+    rclone_conf: Path = isolated_env["rclone_conf"]
+    _seed_rclone_conf(rclone_conf)
+
+    cfg0 = cfg_mod.load_config()
+    cfg0.last_batch = "init_batch"
+    cfg_mod.save_config(cfg0)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        # 1. open_drive_folder skips overwriting last_batch if music_dir changes mid-flight
+        async def fake_resolve_ws_change(cfg, remote_subpath, *, create_if_missing=False):
+            updated = cfg_mod.load_config().model_dump()
+            updated["folders"]["music_dir"] = "music_ws2"
+            updated["last_batch"] = "ws2_batch"
+            cfg_obj = AppConfig.model_validate(updated)
+            cfg_mod.save_config(cfg_obj)
+            return {"ok": True, "url": "https://drive.google.com/drive/folders/fid_ws", "folder_id": "fid_ws", "exists": True}
+
+        monkeypatch.setattr(gdrive, "resolve_folder_url", fake_resolve_ws_change)
+        r_open = client.post(
+            "/api/drive/open-folder",
+            json={"kind": "music_batch", "batch_name": "old_ws_opened", "create_if_missing": True},
+            headers=HDRS,
+        )
+        assert r_open.status_code == 200
+        assert cfg_mod.load_config().last_batch == "ws2_batch"
+
+        # 2. archive_loose_music skips overwriting last_batch if workspace auth_epoch bumps mid-flight
+        async def fake_archive_epoch_change(cfg, batch_name, filenames=None):
+            gdrive._auth_epoch += 1
+            cfg_cur = cfg_mod.load_config()
+            cfg_cur.last_batch = "new_epoch_batch"
+            cfg_mod.save_config(cfg_cur)
+            return {"ok": True, "batch_name": batch_name, "moved_count": 1, "moved": ["s1.wav"], "skipped": []}
+
+        monkeypatch.setattr(gdrive, "archive_loose_music", fake_archive_epoch_change)
+        r_arch = client.post(
+            "/api/drive/archive-loose-music",
+            json={"batch_name": "old_ws_archived"},
+            headers=HDRS,
+        )
+        assert r_arch.status_code == 200
+        assert cfg_mod.load_config().last_batch == "new_epoch_batch"
+
+        # 3. import_drive_folder skips overwriting last_batch when PUT /api/config changes music_dir while job runs
+        started_evt = threading.Event()
+        release_holder: dict[str, Any] = {}
+
+        async def fake_import_ws_change(cfg, folder_url, batch_name, job_id=None):
+            loop = asyncio.get_running_loop()
+            done_evt = asyncio.Event()
+            release_holder["release"] = lambda: loop.call_soon_threadsafe(done_evt.set)
+            started_evt.set()
+            await asyncio.wait_for(done_evt.wait(), timeout=5.0)
+            return {"ok": True, "batch_name": batch_name, "copied_count": 1, "source_audio_count": 1}
+
+        monkeypatch.setattr(gdrive, "import_drive_folder", fake_import_ws_change)
+        r_imp = client.post(
+            "/api/drive/import-folder",
+            json={"folder_url": "1AbCdEfGhIjKlMnOpQrStUvWxYz", "batch_name": "old_ws_imported"},
+            headers=HDRS,
+        )
+        assert r_imp.status_code == 200
+        job_id = r_imp.json()["job"]["id"]
+        assert started_evt.wait(timeout=3.0)
+
+        new_cfg = cfg_mod.load_config().model_dump()
+        new_cfg["folders"]["music_dir"] = "music_ws3"
+        new_cfg["last_batch"] = "ws3_batch"
+        r_put = client.put("/api/config", json=new_cfg, headers=HDRS)
+        assert r_put.status_code == 200
+
+        release_holder["release"]()
+        deadline = time.monotonic() + 5.0
+        while hub.jobs[job_id].status == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert hub.jobs[job_id].status == "succeeded"
+        assert cfg_mod.load_config().last_batch == "ws3_batch"

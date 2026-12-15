@@ -1465,10 +1465,30 @@ async def get_drive_batch_detail(request: Request, batch_name: str, manual: bool
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _drive_workspace_key(cfg: AppConfig) -> tuple[str, str, int]:
+    """Returns a workspace ownership key identifying the active Drive remote, music dir, and auth epoch."""
+    return (
+        (cfg.rclone_remote or "gdrive").strip(),
+        cfg.folders.music_dir.strip("/"),
+        getattr(gdrive, "_auth_epoch", 0),
+    )
+
+
+def _save_last_batch_if_same_workspace(start_workspace: tuple[str, str, int], batch_name: str) -> bool:
+    """Persists last_batch only if the current workspace still matches start_workspace."""
+    cfg_latest = load_config()
+    if _drive_workspace_key(cfg_latest) != start_workspace:
+        return False
+    cfg_latest.last_batch = batch_name
+    save_config(cfg_latest)
+    return True
+
+
 @app.post("/api/drive/open-folder")
 async def open_drive_folder(req: OpenDriveFolderRequest) -> dict[str, Any]:
     touch_activity()
     cfg = load_config()
+    start_workspace = _drive_workspace_key(cfg)
     remote = cfg.rclone_remote or "gdrive"
     if not gdrive._has_remote(remote):
         raise HTTPException(status_code=400, detail="请先完成 Google 云盘授权")
@@ -1495,9 +1515,7 @@ async def open_drive_folder(req: OpenDriveFolderRequest) -> dict[str, Any]:
                 detail=f"目录 `{remote_subpath}` 已尝试创建，但尚未解析到 Google Drive 目录 ID，请稍后重试。",
             )
         if req.kind == "music_batch" and create_flag:
-            cfg_latest = load_config()
-            cfg_latest.last_batch = clean_batch
-            save_config(cfg_latest)
+            _save_last_batch_if_same_workspace(start_workspace, clean_batch)
             hub.log(f"已准备 Google Drive 云盘上传目录：{remote_subpath}/", level="info")
         return res
     except HTTPException:
@@ -1514,12 +1532,11 @@ async def archive_loose_music(req: ArchiveLooseMusicRequest) -> dict[str, Any]:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
         cfg = load_config()
+        start_workspace = _drive_workspace_key(cfg)
         _grouping_in_progress = True
     try:
         res = await gdrive.archive_loose_music(cfg, clean_batch, req.filenames)
-        cfg_latest = load_config()
-        cfg_latest.last_batch = clean_batch
-        save_config(cfg_latest)
+        _save_last_batch_if_same_workspace(start_workspace, clean_batch)
         hub.log(
             f"已将 {res['moved_count']} 首散落原曲云端归档至 `{cfg.folders.music_dir.strip('/')}/{clean_batch}/`。",
             level="success",
@@ -1545,14 +1562,13 @@ async def import_drive_folder(req: ImportDriveFolderRequest) -> dict[str, Any]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         cfg = load_config()
+        start_workspace = _drive_workspace_key(cfg)
         if not gdrive._has_remote(cfg.rclone_remote or "gdrive"):
             raise HTTPException(status_code=400, detail="请先完成 Google 云盘授权")
 
         async def _work(job_id: str) -> dict[str, Any]:
             res = await gdrive.import_drive_folder(cfg, req.folder_url, clean_batch, job_id=job_id)
-            cfg_latest = load_config()
-            cfg_latest.last_batch = clean_batch
-            save_config(cfg_latest)
+            _save_last_batch_if_same_workspace(start_workspace, clean_batch)
             return res
 
         summary = _launch_job("upload", f"云端复制导入：{clean_batch}", _work)

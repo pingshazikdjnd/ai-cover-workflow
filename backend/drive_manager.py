@@ -61,7 +61,7 @@ RCLONE_STATS_RE = re.compile(
     r"INFO\s*:\s*([0-9.]+\s*\w+\s*/\s*[0-9.]+\s*\w+),\s*(\d+)%,\s*([^,]+),\s*ETA\s*(\S+)"
 )
 RCLONE_LOG_LINE_RE = re.compile(
-    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL)\s*:\s*(.*)$"
+    r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(DEBUG|INFO|NOTICE|WARNING|ERROR|CRITICAL)\s*: ?(.*)$"
 )
 RCLONE_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+(.*)$")
 RCLONE_SIZE_PAIR_RE = re.compile(
@@ -413,7 +413,7 @@ class _RcloneStreamTracker:
         if lvl == "INFO":
             m_copied = RCLONE_COPIED_RE.match(msg)
             if m_copied:
-                copied_name = m_copied.group(1).strip()
+                copied_name = m_copied.group(1)
                 if copied_name:
                     self.copied_files.add(copied_name)
                 return
