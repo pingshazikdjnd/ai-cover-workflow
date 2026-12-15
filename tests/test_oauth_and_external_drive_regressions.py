@@ -16,7 +16,7 @@ from backend import config as cfg_mod
 from backend import drive_manager as dm_mod
 from backend import server as srv_mod
 from backend.config import AppConfig
-from backend.drive_manager import DriveManager, parse_drive_folder_id
+from backend.drive_manager import DriveManager, parse_drive_folder_id, parse_drive_folder_ref
 from backend.jobs import LogHub
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -357,14 +357,14 @@ def test_loose_music_detection_safe_archive_and_nested_batch_detail(isolated_env
         {"Name": "readme.txt", "IsDir": False, "Size": 100},
     ]
     target_existing_items: list[dict[str, Any]] = []
-    moveto_calls: list[tuple[str, str]] = []
+    moveto_calls: list[list[str]] = []
 
     async def fake_run_rclone(_cfg, extra_args, **_kw):
         cmd = extra_args[0]
         if cmd == "mkdir":
             return 0, "", ""
         if cmd == "moveto":
-            moveto_calls.append((extra_args[1], extra_args[2]))
+            moveto_calls.append(list(extra_args))
             return 0, "", ""
         if cmd == "lsjson":
             target = extra_args[1]
@@ -433,9 +433,9 @@ def test_loose_music_detection_safe_archive_and_nested_batch_detail(isolated_env
         )
         assert r_ok.status_code == 200
         assert r_ok.json()["moved_count"] == 2
-        assert moveto_calls == [
-            ("gdrive:music/loose_a.mp3", "gdrive:music/2026-01-01/loose_a.mp3"),
-            ("gdrive:music/loose_b.wav", "gdrive:music/2026-01-01/loose_b.wav"),
+        assert [c[:4] for c in moveto_calls] == [
+            ["moveto", "gdrive:music/loose_a.mp3", "gdrive:music/2026-01-01/loose_a.mp3", "--immutable"],
+            ["moveto", "gdrive:music/loose_b.wav", "gdrive:music/2026-01-01/loose_b.wav", "--immutable"],
         ]
         assert cfg_mod.load_config().last_batch == "2026-01-01"
 
@@ -448,18 +448,35 @@ def test_import_drive_folder_validation_and_server_side_copy(isolated_env, monke
 
     assert parse_drive_folder_id("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?usp=sharing") == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
     assert parse_drive_folder_id("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz") == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    assert parse_drive_folder_ref("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?resourcekey=0-AbCd_123&usp=sharing") == (
+        "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "0-AbCd_123",
+    )
+    assert parse_drive_folder_ref("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz&ResourceKey=0-XyZ_999") == (
+        "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        "0-XyZ_999",
+    )
+    assert parse_drive_folder_ref("1AbCdEfGhIjKlMnOpQrStUvWxYz") == ("1AbCdEfGhIjKlMnOpQrStUvWxYz", "")
     with pytest.raises(ValueError):
         parse_drive_folder_id("https://evil.example.com/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz")
+    for bad_rk in ("0-abc,def", "0-abc:def", "0-abc=def"):
+        with pytest.raises(ValueError):
+            parse_drive_folder_ref(f"https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?resourcekey={bad_rk}")
 
     captured: list[list[str]] = []
     lsjson_items: list[dict[str, Any]] = [
         {"Name": "track1.wav", "IsDir": False, "Size": 1024 * 1024},
     ]
+    copied_by_rclone: list[str] = ["track1.wav"]
 
-    async def fake_run_rclone(_cfg, extra_args, **_kw):
+    async def fake_run_rclone(_cfg, extra_args, **kw):
         captured.append(list(extra_args))
         if extra_args and extra_args[0] == "lsjson":
             return 0, json.dumps(lsjson_items), ""
+        tracker = kw.get("stream_tracker")
+        if tracker is not None:
+            for name in copied_by_rclone:
+                tracker.handle_line(f"2026/12/15 10:00:00 INFO  : {name}: Copied (server-side copy)")
         return 0, "", ""
 
     monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
@@ -472,10 +489,20 @@ def test_import_drive_folder_validation_and_server_side_copy(isolated_env, monke
         )
         assert r_bad.status_code == 400
 
+        r_bad_rk = client.post(
+            "/api/drive/import-folder",
+            json={
+                "folder_url": "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?resourcekey=bad,key=1",
+                "batch_name": "shared_mix",
+            },
+            headers=HDRS,
+        )
+        assert r_bad_rk.status_code == 400
+
         r_ok = client.post(
             "/api/drive/import-folder",
             json={
-                "folder_url": "https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "folder_url": "https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?resourcekey=0-KeyAbc_1",
                 "batch_name": " shared_mix",
             },
             headers=HDRS,
@@ -487,19 +514,26 @@ def test_import_drive_folder_validation_and_server_side_copy(isolated_env, monke
             time.sleep(0.01)
         assert hub.jobs[job_id].status == "succeeded"
         assert hub.jobs[job_id].result["copied_count"] == 1
+        assert hub.jobs[job_id].result["source_audio_count"] == 1
 
         assert len(captured) == 2
         assert captured[0][:4] == ["lsjson", "--max-depth", "1", "--no-mimetype"]
+        assert captured[0][-1] == "gdrive,root_folder_id=1AbCdEfGhIjKlMnOpQrStUvWxYz,resource_key=0-KeyAbc_1:"
         cmd = captured[1]
         assert cmd[0] == "copy"
         assert "--max-depth" in cmd and "1" in cmd
+        assert "--ignore-case" in cmd
         assert "--server-side-across-configs" in cmd
-        assert "--include" in cmd
+        assert "--include" not in cmd
+        filter_pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1) if cmd[i] == "--filter"]
+        assert filter_pairs[0] == ("--filter", "- .*")
+        assert ("--filter", "+ *.wav") in filter_pairs[1:-1]
+        assert filter_pairs[-1] == ("--filter", "- *")
         assert "--" in cmd
-        assert cmd[-2:] == ["gdrive,root_folder_id=1AbCdEfGhIjKlMnOpQrStUvWxYz:", "gdrive:music/ shared_mix"]
+        assert cmd[-2:] == ["gdrive,root_folder_id=1AbCdEfGhIjKlMnOpQrStUvWxYz,resource_key=0-KeyAbc_1:", "gdrive:music/ shared_mix"]
         assert cfg_mod.load_config().last_batch == " shared_mix"
 
-        # Scenario 2: Nested folder / archive only (0 top-level audio) -> fast fail without calling rclone copy
+        # Scenario 2: Nested folder / archive only (0 top-level audio) -> fast fail without calling rclone copy and keeps last_batch intact
         captured.clear()
         lsjson_items[:] = [
             {"Name": "nested_album", "IsDir": True},
@@ -523,20 +557,59 @@ def test_import_drive_folder_validation_and_server_side_copy(isolated_env, monke
         assert "子目录或压缩包" in (hub.jobs[empty_job_id].error or "")
         assert len(captured) == 1
         assert captured[0][0] == "lsjson"
+        assert cfg_mod.load_config().last_batch == " shared_mix"
+
+        # Scenario 3: copied_count reflects real transfer count (0 skipped vs partial vs full)
+        lsjson_items[:] = [
+            {"Name": "song1.wav", "IsDir": False, "Size": 1024},
+            {"Name": "song2.mp3", "IsDir": False, "Size": 2048},
+        ]
+        copied_by_rclone[:] = []
+        res_zero = asyncio.run(gdrive.import_drive_folder(cfg_mod.load_config(), "1AbCdEfGhIjKlMnOpQrStUvWxYz", "count_zero"))
+        assert res_zero["copied_count"] == 0
+        assert res_zero["source_audio_count"] == 2
+        assert any("本次实际复制 0 首" in e["message"] for e in hub.recent_logs(10))
+
+        copied_by_rclone[:] = ["song1.wav"]
+        res_partial = asyncio.run(gdrive.import_drive_folder(cfg_mod.load_config(), "1AbCdEfGhIjKlMnOpQrStUvWxYz", "count_partial"))
+        assert res_partial["copied_count"] == 1
+        assert res_partial["source_audio_count"] == 2
+        assert any("实际复制 1 首，源目录共 2 首" in e["message"] for e in hub.recent_logs(10))
 
 
-def test_frontend_oauth_json_and_external_drive_flows_and_readme_anchor(tmp_path: Path) -> None:
+def test_rclone_stream_tracker_records_copied_variants() -> None:
+    hub = LogHub()
+    tracker = dm_mod._RcloneStreamTracker(
+        hub,
+        job_id=None,
+        progress_range=None,
+        progress_prefix="",
+        expected_bytes=None,
+        client_id_warned_jobs=[],
+        single_file=False,
+    )
+    tracker.handle_line("2026/12/15 10:00:00 INFO  : a.wav: Copied (server-side copy)")
+    tracker.handle_line("2026/12/15 10:00:01 INFO  : b.mp3: Copied (new)")
+    tracker.handle_line("2026/12/15 10:00:02 INFO  : c.flac: Copied (replaced existing)")
+    tracker.handle_line("2026/12/15 10:00:03 INFO  : a.wav: Copied (server-side copy)")
+    assert tracker.copied_files == {"a.wav", "b.mp3", "c.flac"}
+    assert hub.recent_logs(20) == []
+
+
+def test_readme_custom_drive_oauth_anchor_and_link() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-    js_path = ROOT / "frontend" / "app.js"
-
     assert '<a id="custom-drive-oauth"></a>' in readme
     assert "https://github.com/pingshazikdjnd/ai-cover-workflow#custom-drive-oauth" in html
     assert "#custom-drive-oauth" in readme
 
+
+def test_frontend_oauth_json_and_external_drive_flows(tmp_path: Path) -> None:
+    js_path = ROOT / "frontend" / "app.js"
     node_bin = shutil.which("node")
-    assert node_bin is not None, "Node.js is required for frontend VM verification"
-    chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+    if not node_bin:
+        pytest.skip("Node.js not found on PATH; skipping frontend VM verification")
+    chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False, timeout=30)
     assert chk.returncode == 0, chk.stderr
 
     harness = r"""
@@ -952,6 +1025,121 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   assert.strictEqual(getEl("btnRunApplio").disabled, false);
   assert.strictEqual(getEl("btnArchiveLooseMusic").disabled, false);
   ctx.fetch = origFetch;
+
+  // 12. Popup blocked preserves #newDriveBatchName while navigated tab clears it
+  ctx.__state.pendingExternalDriveRefresh = { armed: false, leftPage: false, targetBatch: "" };
+  const origWinOpen2 = ctx.window.open;
+  ctx.window.open = () => null;
+  getEl("newDriveBatchName").value = "blocked_batch_name";
+  await getEl("btnCreateDriveBatchUpload").onclick();
+  assert.strictEqual(getEl("newDriveBatchName").value, "blocked_batch_name");
+  ctx.window.open = origWinOpen2;
+  await getEl("btnCreateDriveBatchUpload").onclick();
+  assert.strictEqual(getEl("newDriveBatchName").value, "");
+
+  // 13. importDriveFolder failure does NOT pre-mutate state.config.last_batch; succeeded upload job updates it
+  ctx.__state.config.last_batch = "keep_me";
+  ctx.__state.inFlightAction = false;
+  getEl("importDriveFolderUrl").value = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz";
+  getEl("importDriveBatchName").value = "fail_import_batch";
+  await ctx.importDriveFolder();
+  assert.strictEqual(ctx.__state.config.last_batch, "keep_me");
+  refreshBatchList = [{ name: "ok_import_batch", summary_only: true, has_music: true }];
+  await ctx.syncAfterJobSucceeded({
+    id: "job-import-ok-1",
+    kind: "upload",
+    status: "succeeded",
+    title: "云端复制导入：ok_import_batch",
+    result: { batch_name: "ok_import_batch", copied_count: 2 },
+  }, ctx.__state.status);
+  assert.strictEqual(ctx.__state.config.last_batch, "ok_import_batch");
+
+  // 14. Unsaved grouping defers automatic external drive return refresh & keeps hint visible
+  fetches.length = 0;
+  ctx.__state.hasUnsavedGrouping = true;
+  ctx.__state.pendingExternalDriveRefresh = { armed: true, leftPage: true, targetBatch: "target_unsaved" };
+  getEl("externalUploadReturnHint").classList.remove("hidden");
+  await ctx.handleExternalDriveReturn();
+  assert.strictEqual(ctx.__state.pendingExternalDriveRefresh.armed, true);
+  assert.strictEqual(getEl("externalUploadReturnHint").classList.contains("hidden"), false);
+  assert.strictEqual(fetches.filter((f) => f.url.startsWith("/api/drive/batches")).length, 0);
+  ctx.__state.hasUnsavedGrouping = false;
+
+  // 15. External return refresh aborts post-await batch override when user switches batch or workspace during await
+  fetches.length = 0;
+  let resolveBatchScan;
+  const prevFetchForReturn = ctx.fetch;
+  ctx.fetch = async (url, opts = {}) => {
+    if (url.startsWith("/api/drive/batches")) {
+      return await new Promise((resolve) => { resolveBatchScan = resolve; });
+    }
+    return await prevFetchForReturn(url, opts);
+  };
+  ctx.__state.batches = [
+    { name: "batch_A", summary_only: true, has_music: true },
+    { name: "batch_C", summary_only: true, has_music: true },
+  ];
+  ctx.__state.activeBatch = "batch_A";
+  const extUserSelect = { armed: true, leftPage: true, targetBatch: "batch_B" };
+  const retPromise1 = ctx._runExternalDriveRefresh(extUserSelect);
+  // User clicks batch_C while refreshBatches is awaiting
+  ctx.__state.selectSeq += 1;
+  ctx.__state.activeBatch = "batch_C";
+  resolveBatchScan({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [
+        { name: "batch_A", summary_only: true, has_music: true },
+        { name: "batch_B", summary_only: true, has_music: true },
+        { name: "batch_C", summary_only: true, has_music: true },
+      ],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await retPromise1;
+  assert.strictEqual(ctx.__state.activeBatch, "batch_C");
+
+  // Workspace switch during await also cancels switching to old targetBatch
+  ctx.__state.batches = [{ name: "batch_A", summary_only: true, has_music: true }];
+  ctx.__state.activeBatch = "batch_A";
+  const extWorkspace = { armed: true, leftPage: true, targetBatch: "batch_B" };
+  const retPromise2 = ctx._runExternalDriveRefresh(extWorkspace);
+  ctx.__state.lastDriveEmail = "other-user@example.com";
+  resolveBatchScan({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      batches: [{ name: "batch_B", summary_only: true, has_music: true }],
+      loose_music_files: [],
+      loose_music_count: 0,
+    }),
+  });
+  await retPromise2;
+  assert.strictEqual(ctx.__state.activeBatch, "");
+  ctx.fetch = prevFetchForReturn;
+  ctx.__state.lastDriveEmail = "";
+
+  // 16. Cancelled/closed modal during slow OAuth JSON read drops stale output without touching inputs or clearing newer value
+  ctx.openSettingsModal();
+  getEl("cfgClientId").value = "kept-cid";
+  let resolveSlowJson;
+  const slowTarget = {
+    value: "slow.json",
+    files: [{ text: () => new Promise((resolve) => { resolveSlowJson = resolve; }) }],
+  };
+  const jsonReadPromise = getEl("cfgOAuthJsonFile").dispatch("change", { target: slowTarget });
+  ctx.closeSettingsModal();
+  resolveSlowJson(JSON.stringify({ installed: { client_id: "stale-cid.apps.googleusercontent.com", client_secret: "GOCSPX-stale" } }));
+  await jsonReadPromise;
+  assert.strictEqual(getEl("cfgClientId").value, "saved-cid");
+  assert.strictEqual(getEl("cfgOAuthJsonMsg").classList.contains("hidden"), true);
+  assert.strictEqual(slowTarget.value, "slow.json");
+
+  console.log("__OAUTH_EXT_DRIVE_VM_OK__");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -959,8 +1147,9 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
 """
     harness_path = tmp_path / "oauth_external_drive_harness.js"
     harness_path.write_text(harness, encoding="utf-8")
-    proc = subprocess.run([node_bin, str(harness_path), str(js_path)], capture_output=True, text=True, check=False)
+    proc = subprocess.run([node_bin, str(harness_path), str(js_path)], capture_output=True, text=True, check=False, timeout=30)
     assert proc.returncode == 0, f"Node VM harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "__OAUTH_EXT_DRIVE_VM_OK__" in proc.stdout
 
 
 def test_put_config_reauth_required_matches_remote_oauth_state_on_revert(isolated_env, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1051,6 +1240,72 @@ def test_archive_loose_music_partial_failure_count_and_null_size_list_batches(
         asyncio.run(gdrive.archive_loose_music(cfg, "partial_batch"))
     msg = str(exc_info.value)
     assert "此前已有 1 首移入 partial_batch/" in msg
+
+    # Timeout/exception mid-loop also reports prior moved count; CancelledError propagates cleanly
+    async def timeout_on_second(_cfg, extra_args, **_kw):
+        cmd = extra_args[0]
+        if cmd == "lsjson":
+            target = extra_args[1]
+            if target == "gdrive:music":
+                return 0, json.dumps([
+                    {"Name": "a_song.wav", "IsDir": False, "Size": 100},
+                    {"Name": "b_song.mp3", "IsDir": False, "Size": 200},
+                ]), ""
+            return 0, "[]", ""
+        if cmd == "mkdir":
+            return 0, "", ""
+        if cmd == "moveto":
+            if extra_args[1].endswith("/a_song.wav"):
+                return 0, "", ""
+            raise asyncio.TimeoutError("rclone timed out")
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", timeout_on_second)
+    with pytest.raises(RuntimeError) as exc_to:
+        asyncio.run(gdrive.archive_loose_music(cfg, "timeout_batch"))
+    msg_to = str(exc_to.value)
+    assert "此前已有 1 首移入 timeout_batch/" in msg_to
+    assert "当前文件状态请刷新云盘确认" in msg_to
+
+    async def cancel_on_moveto(_cfg, extra_args, **_kw):
+        if extra_args[0] == "moveto":
+            raise asyncio.CancelledError()
+        return await timeout_on_second(_cfg, extra_args)
+
+    monkeypatch.setattr(gdrive, "_run_rclone", cancel_on_moveto)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(gdrive.archive_loose_music(cfg, "cancel_batch"))
+
+
+def test_open_folder_create_requires_folder_id(isolated_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    gdrive: DriveManager = isolated_env["gdrive"]
+    rclone_conf: Path = isolated_env["rclone_conf"]
+    _seed_rclone_conf(rclone_conf)
+
+    cfg = cfg_mod.load_config()
+    cfg.last_batch = "original_batch"
+    cfg_mod.save_config(cfg)
+
+    async def fake_run_rclone(_cfg, extra_args, **_kw):
+        if extra_args[0] == "mkdir":
+            return 0, "", ""
+        if extra_args[0] == "lsjson":
+            if "--stat" in extra_args:
+                return 0, json.dumps({"Name": "new_batch", "IsDir": True}), ""
+            return 0, "[]", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(gdrive, "_run_rclone", fake_run_rclone)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r_fail = client.post(
+            "/api/drive/open-folder",
+            json={"kind": "music_batch", "batch_name": "new_batch", "create_if_missing": True},
+            headers=HDRS,
+        )
+        assert r_fail.status_code == 400
+        assert "尚未解析到 Google Drive 目录 ID" in r_fail.json()["detail"]
+        assert cfg_mod.load_config().last_batch == "original_batch"
 
 
 def test_resolve_folder_url_fails_fast_on_auth_or_api_errors(

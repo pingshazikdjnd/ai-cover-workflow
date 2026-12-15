@@ -45,6 +45,7 @@ AUDIO_EXTS = {
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz"}
 _DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 _DRIVE_BARE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{18,128}$")
+_DRIVE_RESOURCE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SKIP_MODEL_DIRS = {
     ".ipynb_checkpoints",
     "__pycache__",
@@ -67,6 +68,7 @@ RCLONE_SIZE_PAIR_RE = re.compile(
     r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$"
 )
 RCLONE_LOW_LEVEL_RETRY_RE = re.compile(r"low level retry\s+(\d+/\d+)", re.IGNORECASE)
+RCLONE_COPIED_RE = re.compile(r"^(.+?):\s+Copied\s*\(")
 _LSJSON_DIR_NOT_FOUND_RE = re.compile(
     r"(?:directory not found|"
     r"error\s+(?:in\s+listjson|listing)\s*:[^\n]*\bnot found\b|"
@@ -217,6 +219,7 @@ class _RcloneStreamTracker:
         self._last_total_bytes = 0
         self._round_start_done = 0
         self._multi_retry_warned = False
+        self.copied_files: set[str] = set()
 
     def clone(self, *, ignore_dir_not_found: Optional[bool] = None) -> "_RcloneStreamTracker":
         return _RcloneStreamTracker(
@@ -383,6 +386,7 @@ class _RcloneStreamTracker:
         if not line.strip():
             return
         lvl = ""
+        msg = line
         m_log = RCLONE_LOG_LINE_RE.match(line)
         if m_log:
             lvl, msg = m_log.groups()
@@ -406,6 +410,13 @@ class _RcloneStreamTracker:
         if m_stat:
             self._handle_stats(m_stat)
             return
+        if lvl == "INFO":
+            m_copied = RCLONE_COPIED_RE.match(msg)
+            if m_copied:
+                copied_name = m_copied.group(1).strip()
+                if copied_name:
+                    self.copied_files.add(copied_name)
+                return
         if "Copied (new)" in line or "Copied (replaced" in line:
             return
         lower_line = line.lower()
@@ -444,26 +455,43 @@ def _diagnose_drive_error(err: str, *, using_custom_client: bool = False) -> str
     return ""
 
 
-def parse_drive_folder_id(raw: str) -> str:
-    """Extracts and validates a Google Drive folder ID from a URL or bare ID."""
+def parse_drive_folder_ref(raw: str) -> tuple[str, str]:
+    """Extracts and validates a Google Drive (folder_id, resource_key) from a URL or bare ID."""
     clean = str(raw or "").strip()
     if not clean:
         raise ValueError("Google Drive 文件夹链接或 ID 不能为空。")
     if _DRIVE_BARE_FOLDER_ID_RE.fullmatch(clean):
-        return clean
+        return clean, ""
     parsed = urllib.parse.urlparse(clean if "://" in clean else f"https://{clean}")
     host = (parsed.hostname or "").lower()
     if host not in ("drive.google.com", "docs.google.com"):
         raise ValueError("请输入有效的 Google Drive 文件夹链接（例如 https://drive.google.com/drive/folders/...）或文件夹 ID。")
+    resource_key = ""
+    q_pairs = urllib.parse.parse_qsl(parsed.query or "", keep_blank_values=True)
+    for key, val in q_pairs:
+        if key.lower() == "resourcekey":
+            cand_rk = val.strip()
+            if not cand_rk:
+                continue
+            if not _DRIVE_RESOURCE_KEY_RE.fullmatch(cand_rk):
+                raise ValueError("Google Drive 文件夹链接中的 resourcekey 参数格式无效。")
+            if not resource_key:
+                resource_key = cand_rk
     m_path = re.search(r"/folders/([A-Za-z0-9_-]{10,128})(?:[/?#]|$)", parsed.path or "", re.IGNORECASE)
     if m_path:
-        return m_path.group(1)
+        return m_path.group(1), resource_key
     qs = urllib.parse.parse_qs(parsed.query or "")
     for val in qs.get("id") or []:
         cand = val.strip()
         if _DRIVE_FOLDER_ID_RE.fullmatch(cand):
-            return cand
+            return cand, resource_key
     raise ValueError("无法从该链接解析 Google Drive 文件夹 ID，请确认复制的是文件夹分享链接。")
+
+
+def parse_drive_folder_id(raw: str) -> str:
+    """Extracts and validates a Google Drive folder ID from a URL or bare ID."""
+    folder_id, _ = parse_drive_folder_ref(raw)
+    return folder_id
 
 
 def _is_audio_name(name: str) -> bool:
@@ -2207,11 +2235,19 @@ class DriveManager:
         for name in selected_names:
             src = f"{remote}:{music_dir}/{name}"
             dst = f"{remote}:{target_dir}/{name}"
-            rc_mv, _, err_mv = await self._run_rclone(
-                cfg,
-                ["moveto", src, dst, "--retries", "3"],
-                timeout=120.0,
-            )
+            try:
+                rc_mv, _, err_mv = await self._run_rclone(
+                    cfg,
+                    ["moveto", src, dst, "--immutable", "--retries", "3"],
+                    timeout=120.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                moved_note = f"（此前已有 {len(moved)} 首移入 {clean_batch}/）" if moved else ""
+                raise RuntimeError(
+                    f"云盘归档移动异常或超时 ({name} -> {clean_batch}/){moved_note}（当前文件状态请刷新云盘确认）: {exc}"
+                ) from exc
             if rc_mv != 0:
                 diag_mv = _diagnose_drive_error(err_mv, using_custom_client=using_custom)
                 detail = diag_mv or _summarize_rclone_error(err_mv, 300)
@@ -2235,11 +2271,15 @@ class DriveManager:
         job_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Server-side copies top-level audio files from any Google Drive folder into music/<batch_name>/."""
-        folder_id = parse_drive_folder_id(folder_url_or_id)
+        folder_id, resource_key = parse_drive_folder_ref(folder_url_or_id)
         remote = cfg.rclone_remote or "gdrive"
         music_dir = cfg.folders.music_dir.strip("/")
         clean_batch = batch_name.strip("/")
-        src = f"{remote},root_folder_id={folder_id}:"
+        src = (
+            f"{remote},root_folder_id={folder_id},resource_key={resource_key}:"
+            if resource_key
+            else f"{remote},root_folder_id={folder_id}:"
+        )
         dst = f"{remote}:{music_dir}/{clean_batch}"
         using_custom = bool(self._read_remote_oauth_state(cfg).get("using_custom_client_id"))
 
@@ -2306,11 +2346,15 @@ class DriveManager:
             "--server-side-across-configs",
             "--drive-chunk-size",
             "64M",
+            "--filter",
+            "- .*",
         ]
         for ext in sorted(AUDIO_EXTS):
-            args.extend(["--include", f"*{ext}"])
+            args.extend(["--filter", f"+ *{ext}"])
         args.extend(
             [
+                "--filter",
+                "- *",
                 "--retries",
                 "3",
                 "--stats",
@@ -2322,6 +2366,17 @@ class DriveManager:
                 dst,
             ]
         )
+        tracker = _RcloneStreamTracker(
+            self.hub,
+            job_id=job_id,
+            progress_range=None,
+            progress_prefix=f"云端复制 {clean_batch} ·",
+            expected_bytes=None,
+            client_id_warned_jobs=self._client_id_warned_jobs,
+            anon_client_warn_state=self._anon_client_warn_state,
+            single_file=False,
+            operation="transfer",
+        )
         rc, _, err = await self._run_rclone(
             cfg,
             args,
@@ -2330,6 +2385,7 @@ class DriveManager:
             job_id=job_id,
             track_as_job=True,
             progress_prefix=f"云端复制 {clean_batch} ·",
+            stream_tracker=tracker,
             single_file=False,
         )
         if self.hub.is_cancelled(job_id):
@@ -2340,16 +2396,32 @@ class DriveManager:
                 using_custom_client=using_custom,
             )
             raise RuntimeError(f"Google Drive 云端复制失败: {diag_msg or _summarize_rclone_error(err, 400)}")
-        self.hub.log(
-            f"Google Drive 云端复制完成（共 {len(audio_items)} 首）：{music_dir}/{clean_batch}/",
-            level="success",
-            job_id=job_id,
-        )
+        copied_count = len(tracker.copied_files)
+        source_audio_count = len(audio_items)
+        if copied_count == 0:
+            self.hub.log(
+                f"Google Drive 云端复制完成（源目录共 {source_audio_count} 首，目标目录均已存在且一致，本次实际复制 0 首）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
+        elif copied_count < source_audio_count:
+            self.hub.log(
+                f"Google Drive 云端复制完成（实际复制 {copied_count} 首，源目录共 {source_audio_count} 首，其余已跳过）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
+        else:
+            self.hub.log(
+                f"Google Drive 云端复制完成（共复制 {copied_count} 首）：{music_dir}/{clean_batch}/",
+                level="success",
+                job_id=job_id,
+            )
         return {
             "ok": True,
             "batch_name": clean_batch,
             "folder_id": folder_id,
-            "copied_count": len(audio_items),
+            "copied_count": copied_count,
+            "source_audio_count": source_audio_count,
         }
 
     async def _upload_items_to_remote_dir(

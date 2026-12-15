@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import Headers
 
 from backend.colab_manager import ColabManager
-from backend.drive_manager import AUDIO_EXTS, DriveManager, parse_drive_folder_id, validate_local_target_dir
+from backend.drive_manager import AUDIO_EXTS, DriveManager, parse_drive_folder_id, parse_drive_folder_ref, validate_local_target_dir
 from backend.gpu_reaper import read_gpu_state, spawn_detached_gpu_reaper
 from backend.hf_manager import EPOCH_RE, inspect_hf_repo, normalize_hf_repo_identity, parse_hf_url
 from backend.config import (
@@ -1489,6 +1489,11 @@ async def open_drive_folder(req: OpenDriveFolderRequest) -> dict[str, Any]:
             remote_subpath = f"{f.output_dir.strip('/')}/{clean_batch}"
     try:
         res = await gdrive.resolve_folder_url(cfg, remote_subpath, create_if_missing=create_flag)
+        if create_flag and (not res.get("exists") or not str(res.get("folder_id") or "").strip()):
+            raise HTTPException(
+                status_code=400,
+                detail=f"目录 `{remote_subpath}` 已尝试创建，但尚未解析到 Google Drive 目录 ID，请稍后重试。",
+            )
         if req.kind == "music_batch" and create_flag:
             cfg_latest = load_config()
             cfg_latest.last_batch = clean_batch
@@ -1536,17 +1541,19 @@ async def import_drive_folder(req: ImportDriveFolderRequest) -> dict[str, Any]:
         _ensure_not_busy()
         clean_batch = _validate_single_folder_name(req.batch_name, "批次文件夹名")
         try:
-            parse_drive_folder_id(req.folder_url)
+            parse_drive_folder_ref(req.folder_url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         cfg = load_config()
         if not gdrive._has_remote(cfg.rclone_remote or "gdrive"):
             raise HTTPException(status_code=400, detail="请先完成 Google 云盘授权")
-        cfg.last_batch = clean_batch
-        save_config(cfg)
 
         async def _work(job_id: str) -> dict[str, Any]:
-            return await gdrive.import_drive_folder(cfg, req.folder_url, clean_batch, job_id=job_id)
+            res = await gdrive.import_drive_folder(cfg, req.folder_url, clean_batch, job_id=job_id)
+            cfg_latest = load_config()
+            cfg_latest.last_batch = clean_batch
+            save_config(cfg_latest)
+            return res
 
         summary = _launch_job("upload", f"云端复制导入：{clean_batch}", _work)
     return {"ok": True, "job": summary}

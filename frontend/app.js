@@ -41,6 +41,7 @@ const state = {
   settingsHfReposDraft: [],
   settingsHfDefaultUrl: "",
   settingsHfEditIdx: -1,
+  oauthJsonReadSeq: 0,
   autoOpenedEmptyImport: false,
   autoOpenedEmptyUpload: false,
   outputs: [],
@@ -819,12 +820,26 @@ function handleExternalDriveLeave() {
 async function _runExternalDriveRefresh(ext) {
   const targetBatch = ext?.targetBatch || "";
   const prevActive = state.activeBatch;
+  const startSelectSeq = state.selectSeq;
+  const startWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
   const willSwitchTarget = Boolean(targetBatch && prevActive !== targetBatch);
-  ext.armed = false;
-  ext.leftPage = false;
-  ext.targetBatch = "";
+  if (ext) {
+    ext.armed = false;
+    ext.leftPage = false;
+    ext.targetBatch = "";
+  }
   if ($("externalUploadReturnHint")) $("externalUploadReturnHint").classList.add("hidden");
-  await refreshBatches(false, { skipActiveDetail: willSwitchTarget });
+  const refreshPromise = refreshBatches(false, { skipActiveDetail: willSwitchTarget });
+  const myRefreshSeq = state.refreshBatchesSeq;
+  await refreshPromise;
+  const curWorkspace = `${state.lastDriveEmail}|${state.lastDriveTokenFp}|${state.lastDriveAuthEpoch}`;
+  if (state.refreshBatchesSeq !== myRefreshSeq || curWorkspace !== startWorkspace) {
+    return;
+  }
+  const clearedMissingPrevActive = Boolean(prevActive && state.activeBatch === "");
+  if (state.selectSeq !== startSelectSeq && !clearedMissingPrevActive) {
+    return;
+  }
   if (targetBatch && state.batches.some((b) => b.name === targetBatch)) {
     if (state.activeBatch !== targetBatch || willSwitchTarget) {
       await onSelectBatch(targetBatch, true, true);
@@ -839,7 +854,7 @@ async function handleExternalDriveReturn() {
   if (!ext || !ext.armed || !ext.leftPage) return;
   const running = !!(state.activeJob && state.activeJob.status === "running");
   const driveOk = state.status?.gdrive?.installed !== false && !!state.status?.gdrive?.connected;
-  if (!driveOk || running || state.savingGrouping || state.authWatch.key || state.status?.pending_auth) {
+  if (!driveOk || running || state.savingGrouping || state.hasUnsavedGrouping || state.authWatch.key || state.status?.pending_auth) {
     return;
   }
   await _runExternalDriveRefresh(ext);
@@ -1092,6 +1107,9 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
     if (st?.gdrive?.checking) {
       st = await refreshStatus(true);
     }
+  }
+  if (job.kind === "upload" && job.result?.batch_name && state.config) {
+    state.config.last_batch = job.result.batch_name;
   }
   if (st?.gdrive?.connected) {
     const nextBatch = (job.kind === "upload" && job.result?.batch_name)
@@ -1449,7 +1467,8 @@ async function openDriveFolderInNewTab(payload, externalUploadBatch = null) {
       body: JSON.stringify(payload),
     });
     const targetUrl = res?.url || "https://drive.google.com/drive/my-drive";
-    if (win && !win.closed) {
+    const navigated = Boolean(win && !win.closed);
+    if (navigated) {
       win.location.href = targetUrl;
       if (externalUploadBatch !== null) {
         armExternalDriveRefresh(externalUploadBatch);
@@ -1457,7 +1476,7 @@ async function openDriveFolderInNewTab(payload, externalUploadBatch = null) {
     } else {
       toast(`浏览器拦截或关闭了新窗口，请允许弹窗或手动访问：${targetUrl}`, "err");
     }
-    return res;
+    return { ...(res && typeof res === "object" ? res : {}), navigated };
   } catch (err) {
     if (win && typeof win.close === "function") {
       try { win.close(); } catch (_) {}
@@ -1519,7 +1538,6 @@ async function importDriveFolder() {
       body: JSON.stringify({ folder_url: folderUrl, batch_name: cleanBatch }),
     });
     if ($("importDriveFolderUrl")) $("importDriveFolderUrl").value = "";
-    if (state.config) state.config.last_batch = cleanBatch;
     toast(`已启动云端复制到「${cleanBatch}」，请看右侧日志（0 本地流量）`);
   } catch (err) {
     toast(err.message, "err");
@@ -3430,6 +3448,7 @@ function renderSettingsHfReposList() {
 }
 
 function openSettingsModal(focusId = "") {
+  state.oauthJsonReadSeq += 1;
   initSettingsHfReposDraft();
   if (state.config) {
     if ($("cfgClientId")) $("cfgClientId").value = state.config.rclone_client_id || "";
@@ -3452,6 +3471,7 @@ function openSettingsModal(focusId = "") {
 }
 
 function closeSettingsModal() {
+  state.oauthJsonReadSeq += 1;
   if ($("settingsModal")) $("settingsModal").classList.add("hidden");
   initSettingsHfReposDraft();
   if (state.config) {
@@ -3818,7 +3838,7 @@ function bindEvents() {
         { kind: "music_batch", batch_name: cleanBatch, create_if_missing: true },
         cleanBatch
       );
-      if (res && $("newDriveBatchName")) $("newDriveBatchName").value = "";
+      if (res?.navigated && $("newDriveBatchName")) $("newDriveBatchName").value = "";
     };
   }
   if ($("btnArchiveLooseMusic")) {
@@ -4138,6 +4158,7 @@ function bindEvents() {
   }
   if ($("btnClearOAuthCreds")) {
     $("btnClearOAuthCreds").onclick = () => {
+      state.oauthJsonReadSeq += 1;
       if ($("cfgClientId")) $("cfgClientId").value = "";
       if ($("cfgClientSecret")) {
         $("cfgClientSecret").value = "";
@@ -4156,11 +4177,19 @@ function bindEvents() {
   }
   if ($("cfgOAuthJsonFile")) {
     $("cfgOAuthJsonFile").addEventListener("change", async (e) => {
-      const file = e?.target?.files?.[0];
+      const targetEl = e?.target || $("cfgOAuthJsonFile");
+      const file = targetEl?.files?.[0];
       if (!file) return;
+      const readSeq = ++state.oauthJsonReadSeq;
+      const isStale = () => (
+        readSeq !== state.oauthJsonReadSeq
+        || ($("settingsModal") && $("settingsModal").classList.contains("hidden"))
+      );
       try {
         const text = typeof file.text === "function" ? await file.text() : "";
+        if (isStale()) return;
         const parsed = parseGoogleOAuthClientJson(text);
+        if (isStale()) return;
         if (!parsed.ok) {
           setOAuthJsonMsg(parsed.message, "err");
           return;
@@ -4169,9 +4198,10 @@ function bindEvents() {
         if ($("cfgClientSecret")) $("cfgClientSecret").value = parsed.client_secret;
         setOAuthJsonMsg(parsed.message, "ok");
       } catch (err) {
+        if (isStale()) return;
         setOAuthJsonMsg(`读取 JSON 文件失败：${err?.message || err}`, "err");
       } finally {
-        if (e?.target) e.target.value = "";
+        if (!isStale() && targetEl) targetEl.value = "";
       }
     });
   }
