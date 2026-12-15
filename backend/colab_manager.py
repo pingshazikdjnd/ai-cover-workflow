@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 from backend.config import AppConfig, COLAB_SCRIPTS_DIR
-from backend.gpu_reaper import write_gpu_state
+from backend.gpu_reaper import read_gpu_state, write_gpu_state
 from backend.jobs import LogHub
 from backend.proc_utils import kill_pid_tree_sync, kill_proc_tree_async, wait_proc_safe
 
@@ -155,6 +155,138 @@ async def _iter_stream_lines(
 
 COLAB_CLI_PKG_SPEC = "google-colab-cli>=0.8.1,<0.9.0"
 
+DEFAULT_GPU_HOURLY_RATES: dict[str, float] = {
+    "T4": 1.2,
+    "L4": 2.0,
+    "A100": 11.8,
+    "H100": 15.0,
+}
+
+_QUOTA_CACHE_TTL = 60.0
+_QUOTA_FAIL_CACHE_TTL = 15.0
+
+_TOKEN_REDACT_RE = re.compile(
+    r"(?i)((?:authorization|cookie|set-cookie|x-goog-colab-token)\s*[:=]\s*(?:bearer\s+)?|(?:access_token|refresh_token|token)\s*[:=]\s*|\bbearer\s+)[^\s\"',;&]+",
+)
+
+_CCU_PROBE_SCRIPT = (
+    "import json, os, re, sys\n"
+    "def _redact(s):\n"
+    "    return re.sub(r'(?i)((?:authorization|cookie|set-cookie|x-goog-colab-token|access_token|refresh_token)\\s*[:=]\\s*(?:bearer\\s+)?|\\bbearer\\s+)[^\\s\"\\',;&]+', r'\\1[REDACTED]', str(s))\n"
+    "try:\n"
+    "    from google.auth.transport.requests import AuthorizedSession, Request\n"
+    "    from google.oauth2.credentials import Credentials\n"
+    "    from colab_cli import auth, client\n"
+    "except (ImportError, ModuleNotFoundError) as exc:\n"
+    "    print(json.dumps({'ok': False, 'reason': 'probe_setup_error', 'error': _redact(exc)}, ensure_ascii=False))\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    creds = None\n"
+    "    keyring_err = None\n"
+    "    try:\n"
+    "        tok_json = auth._get_token_from_keyring()\n"
+    "        if tok_json:\n"
+    "            creds = Credentials.from_authorized_user_info(json.loads(tok_json))\n"
+    "    except Exception as exc:\n"
+    "        keyring_err = exc\n"
+    "    if not creds and os.path.exists(auth.LEGACY_TOKEN_PATH):\n"
+    "        creds = Credentials.from_authorized_user_file(auth.LEGACY_TOKEN_PATH)\n"
+    "    if not creds:\n"
+    "        if keyring_err is not None:\n"
+    "            raise keyring_err\n"
+    "        print(json.dumps({'ok': False, 'reason': 'not_logged_in', 'error': '尚未登录 Colab 账号'}, ensure_ascii=False))\n"
+    "        sys.exit(0)\n"
+    "    if not creds.valid:\n"
+    "        if creds.expired and creds.refresh_token:\n"
+    "            creds.refresh(Request())\n"
+    "        else:\n"
+    "            print(json.dumps({'ok': False, 'reason': 'not_logged_in', 'error': 'Colab 登录凭据已失效'}, ensure_ascii=False))\n"
+    "            sys.exit(0)\n"
+    "    sess = AuthorizedSession(creds)\n"
+    "    env = client.Prod()\n"
+    "    url = env.domain.rstrip('/') + client.TUN_ENDPOINT + '/ccu-info'\n"
+    "    resp = sess.get(\n"
+    "        url,\n"
+    "        headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli'},\n"
+    "        params={'authuser': '0'},\n"
+    "        timeout=15,\n"
+    "    )\n"
+    "    if not resp.ok:\n"
+    "        print(json.dumps({'ok': False, 'status_code': resp.status_code, 'error': f'HTTP {resp.status_code} {resp.reason}'}, ensure_ascii=False))\n"
+    "        sys.exit(0)\n"
+    "    text = resp.text or ''\n"
+    "    if text.startswith(\")]}'\"):\n"
+    "        text = text.split('\\n', 1)[1] if '\\n' in text else ''\n"
+    "    data = json.loads(text)\n"
+    "    if not isinstance(data, dict):\n"
+    "        raise ValueError('ccu-info response is not a JSON object')\n"
+    "    print(json.dumps({'ok': True, 'data': data}, ensure_ascii=False))\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'error': _redact(exc)}, ensure_ascii=False))\n"
+)
+
+
+class _ColabNotLoggedInError(RuntimeError):
+    pass
+
+
+def _redact_sensitive_text(text: str) -> str:
+    return _TOKEN_REDACT_RE.sub(r"\1[REDACTED]", str(text or ""))
+
+
+def _parse_nonneg_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(str(val).strip()) if isinstance(val, str) else float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num) or num < 0:
+        return default
+    return num
+
+
+def _parse_nonneg_int(val: Any, default: int = 0) -> int:
+    parsed = _parse_opt_int(val)
+    if parsed is None or parsed < 0:
+        return default
+    return parsed
+
+
+def _parse_opt_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                return int(f) if math.isfinite(f) else None
+            except ValueError:
+                return None
+    return None
+
+
+def _normalize_gpu_list(val: Any) -> list[str]:
+    if not isinstance(val, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in val:
+        s = str(item or "").strip().upper()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
 
 def _parse_orphan_endpoints(sessions_text: str) -> list[dict[str, str]]:
     """Extracts unmanaged `[?] <endpoint>` sessions returned by `colab sessions`."""
@@ -206,8 +338,15 @@ class ColabManager:
         self._live_procs: set[asyncio.subprocess.Process] = set()
         self._auth_lock = asyncio.Lock()
         self._status_probe_lock = asyncio.Lock()
+        self._quota_probe_lock = asyncio.Lock()
         self._auth_starting: int = 0
         self._status_epoch: int = 0
+        self._quota_epoch: int = 0
+        self._quota_cache: Optional[tuple[float, dict[str, Any]]] = None
+        self._last_failed_quota: Optional[tuple[float, dict[str, Any]]] = None
+        self._quota_account_email: str = ""
+        self._colab_python_cache: Optional[str] = None
+        self._observed_gpu_rates: dict[str, float] = {}
 
     def _mark_gpu_state(
         self,
@@ -285,6 +424,23 @@ class ColabManager:
         self._last_failed_status = None
         self._last_sessions_warn = None
 
+    def invalidate_quota_cache(self) -> None:
+        self._quota_epoch += 1
+        self._quota_cache = None
+        self._last_failed_quota = None
+
+    def _sync_quota_account_identity(self, *, logged_in: bool, email: Optional[str]) -> None:
+        if not logged_in:
+            if self._quota_account_email or self._quota_cache is not None:
+                self.invalidate_quota_cache()
+            self._quota_account_email = ""
+            return
+        norm_email = (email or "").strip().lower()
+        if norm_email:
+            if self._quota_account_email and self._quota_account_email != norm_email:
+                self.invalidate_quota_cache()
+            self._quota_account_email = norm_email
+
     def is_installed(self) -> bool:
         if shutil.which("colab"):
             return True
@@ -358,7 +514,9 @@ class ColabManager:
         if not self.is_installed():
             exe_hint = "colab.exe" if os.name == "nt" else "colab"
             raise RuntimeError(f"uv 安装完成但未找到 {exe_hint}，请重启控制台或检查 PATH。")
+        self._colab_python_cache = None
         self.invalidate_status_cache()
+        self.invalidate_quota_cache()
         self.hub.log("google-colab-cli 安装完成！现在可以登录 Google 账号使用 Colab T4 GPU。", level="success", job_id=job_id)
         self.hub.emit_event("status_refresh", {})
         return {"ok": True, "path": self._resolve_colab_bin()}
@@ -862,6 +1020,7 @@ class ColabManager:
                         self._status_cache_is_synthetic = True
                         self._last_failed_status = None
                         self._last_sessions_warn = None
+                        self._sync_quota_account_identity(logged_in=True, email=email)
                     return res
 
                 if not logged_in:
@@ -919,6 +1078,7 @@ class ColabManager:
                     if not stale:
                         self._last_failed_status = None
                         self._last_sessions_warn = (time.time(), warn_res)
+                        self._sync_quota_account_identity(logged_in=True, email=email)
                     return warn_res
 
                 rc_s, sessions_text = sessions_res
@@ -1026,12 +1186,560 @@ class ColabManager:
                     res["warning"] = warning
                     self._last_failed_status = None
                     self._last_sessions_warn = (time.time(), res)
+                    self._sync_quota_account_identity(logged_in=logged_in, email=email)
                 else:
                     self._status_cache = (time.time(), res)
                     self._status_cache_is_synthetic = False
                     self._last_failed_status = None
                     self._last_sessions_warn = None
+                    self._sync_quota_account_identity(logged_in=logged_in, email=email)
                 return res
+
+    @staticmethod
+    def _copy_quota_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        copied = dict(payload)
+        copied["eligible_gpus"] = list(payload.get("eligible_gpus") or [])
+        copied["ineligible_gpus"] = list(payload.get("ineligible_gpus") or [])
+        return copied
+
+    @staticmethod
+    def _unavailable_quota_payload(
+        *,
+        target_gpu: str = "T4",
+        reason: str = "unavailable",
+        error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        res: dict[str, Any] = {
+            "available": False,
+            "tier": "unknown",
+            "balance_cu": 0.0,
+            "free_tokens": None,
+            "free_cu": None,
+            "effective_cu": None,
+            "consumption_rate_hourly": 0.0,
+            "assignments_count": 0,
+            "eligible_gpus": [],
+            "ineligible_gpus": [],
+            "target_gpu": target_gpu,
+            "target_gpu_eligible": None,
+            "next_refill_ts": None,
+            "estimated_hours": None,
+            "estimate_mode": "none",
+            "estimate_rate_used": None,
+            "updated_at": time.time(),
+            "reason": reason,
+        }
+        if error:
+            res["error"] = _redact_sensitive_text(error)
+        return res
+
+    def _is_known_logged_out(self) -> bool:
+        if (self.pending_auth or {}).get("kind") == "oauth":
+            return True
+        now = time.time()
+        candidates: list[tuple[float, bool]] = []
+        if self._status_cache and (now - self._status_cache[0]) < 60.0:
+            candidates.append((self._status_cache[0], bool(self._status_cache[1].get("logged_in"))))
+        if self._last_sessions_warn and (now - self._last_sessions_warn[0]) < 15.0:
+            candidates.append((self._last_sessions_warn[0], bool(self._last_sessions_warn[1].get("logged_in"))))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return not candidates[0][1]
+
+    def _get_cached_quota_non_force(self, target_gpu: str) -> Optional[dict[str, Any]]:
+        now = time.time()
+        if self._quota_cache and (now - self._quota_cache[0]) < _QUOTA_CACHE_TTL:
+            if self._quota_cache[1].get("target_gpu") == target_gpu:
+                return self._copy_quota_payload(self._quota_cache[1])
+        if self._last_failed_quota and (now - self._last_failed_quota[0]) < _QUOTA_FAIL_CACHE_TTL:
+            if self._last_failed_quota[1].get("target_gpu") == target_gpu:
+                return self._copy_quota_payload(self._last_failed_quota[1])
+        return None
+
+    def _get_observed_gpu_rate(self, gpu_name: str) -> Optional[float]:
+        key = (gpu_name or "").strip().upper()
+        if not key or key == "CPU":
+            return None
+        rate = self._observed_gpu_rates.get(key)
+        if rate is not None and math.isfinite(rate) and rate > 0:
+            return rate
+        try:
+            state = read_gpu_state()
+            stored = state.get("observed_gpu_rates")
+            if isinstance(stored, dict):
+                raw_val = stored.get(key)
+                if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                    val = float(raw_val)
+                    if math.isfinite(val) and val > 0:
+                        self._observed_gpu_rates[key] = val
+                        return val
+        except Exception:
+            pass
+        return None
+
+    def _record_observed_gpu_rate(self, gpu_name: str, rate: float) -> None:
+        key = (gpu_name or "").strip().upper()
+        if not key or key == "CPU" or not math.isfinite(rate) or rate <= 0:
+            return
+        self._observed_gpu_rates[key] = float(rate)
+        try:
+            write_gpu_state(observed_gpu_rates={key: float(rate)})
+        except Exception:
+            pass
+
+    def _resolve_active_gpu_hardware(self) -> str:
+        if (
+            self._status_cache
+            and (time.time() - self._status_cache[0]) < 60.0
+            and not self._status_cache_is_synthetic
+            and self.gpu_active
+            and not self.orphan_endpoints
+        ):
+            cached = self._status_cache[1]
+            if cached.get("session_active"):
+                hw = str(cached.get("session_hardware") or "").strip().upper()
+                if hw and hw != "CPU":
+                    return hw
+        return ""
+
+    async def _resolve_colab_python(self, cfg: Optional[AppConfig] = None) -> Optional[str]:
+        if self._colab_python_cache and Path(self._colab_python_cache).is_file():
+            return self._colab_python_cache
+
+        py_rel = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+        tool_dirs: list[Path] = []
+
+        try:
+            uv_bin = self._resolve_uv_bin()
+        except FileNotFoundError:
+            uv_bin = ""
+
+        if uv_bin:
+            proc: Optional[asyncio.subprocess.Process] = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    uv_bin,
+                    "tool",
+                    "dir",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._build_env(cfg or AppConfig()),
+                    limit=SUBPROC_LIMIT,
+                )
+                self._live_procs.add(proc)
+                out_b, _err_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                if proc.returncode == 0:
+                    raw_dir = out_b.decode("utf-8", errors="replace").strip()
+                    if raw_dir:
+                        tool_dirs.append(Path(raw_dir))
+            except asyncio.CancelledError:
+                if proc is not None:
+                    await self._kill_proc_tree_async(proc)
+                    await self._wait_proc_safe(proc)
+                raise
+            except Exception:
+                if proc is not None and proc.returncode is None:
+                    await self._kill_proc_tree_async(proc)
+                    await self._wait_proc_safe(proc)
+            finally:
+                if proc is not None:
+                    self._live_procs.discard(proc)
+
+        env_tool_dir = (os.environ.get("UV_TOOL_DIR") or "").strip()
+        if env_tool_dir:
+            tool_dirs.append(Path(env_tool_dir))
+        if os.name == "nt":
+            appdata = (os.environ.get("APPDATA") or "").strip()
+            if appdata:
+                tool_dirs.append(Path(appdata) / "uv" / "tools")
+            tool_dirs.append(Path.home() / "AppData" / "Roaming" / "uv" / "tools")
+        else:
+            xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+            if xdg_data:
+                tool_dirs.append(Path(xdg_data) / "uv" / "tools")
+            tool_dirs.append(Path.home() / ".local" / "share" / "uv" / "tools")
+
+        for tdir in tool_dirs:
+            cand = tdir / "google-colab-cli" / py_rel
+            if cand.is_file():
+                self._colab_python_cache = str(cand)
+                return self._colab_python_cache
+
+        try:
+            colab_bin = self._resolve_colab_bin()
+        except FileNotFoundError:
+            return None
+
+        py_name = "python.exe" if os.name == "nt" else "python"
+        colab_path = Path(colab_bin)
+        for parent in (colab_path.parent, colab_path.resolve().parent):
+            cand = parent / py_name
+            if cand.is_file():
+                self._colab_python_cache = str(cand)
+                return self._colab_python_cache
+
+        return None
+
+    async def _fetch_usage_cli_fallback(self, cfg: AppConfig) -> dict[str, Any]:
+        rc, out = await self._run_simple(cfg, ["usage"], timeout=20.0, stream_logs=False)
+        out_low = (out or "").lower()
+        if any(tok in out_low for tok in ("not logged in", "not authenticated", "accounts.google.com", "eoferror")):
+            raise _ColabNotLoggedInError("尚未登录 Colab 账号")
+        if rc != 0:
+            raise RuntimeError(f"colab usage 查询失败 (exit={rc}): {_extract_clean_error_tail(out)}")
+        m_bal = re.search(r"Current\s+balance:\s*([0-9]+(?:\.[0-9]+)?)", out, re.IGNORECASE)
+        m_rate = re.search(r"Usage\s+rate:\s*([0-9]+(?:\.[0-9]+)?)", out, re.IGNORECASE)
+        m_cnt = re.search(r"Active\s+assignments:\s*(\d+)", out, re.IGNORECASE)
+        if not m_bal and not m_rate:
+            raise RuntimeError("无法解析 colab usage 输出")
+        return {
+            "currentBalance": float(m_bal.group(1)) if m_bal else 0.0,
+            "consumptionRateHourly": float(m_rate.group(1)) if m_rate else 0.0,
+            "assignmentsCount": int(m_cnt.group(1)) if m_cnt else 0,
+            "_source": "colab_usage_cli",
+        }
+
+    async def _fetch_raw_ccu_info(self, cfg: AppConfig) -> dict[str, Any]:
+        py_exe = await self._resolve_colab_python(cfg)
+        if not py_exe:
+            return await self._fetch_usage_cli_fallback(cfg)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                py_exe,
+                "-c",
+                _CCU_PROBE_SCRIPT,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._build_env(cfg),
+                limit=SUBPROC_LIMIT,
+            )
+        except (FileNotFoundError, OSError):
+            self._colab_python_cache = None
+            return await self._fetch_usage_cli_fallback(cfg)
+
+        self._live_procs.add(proc)
+        lines: list[str] = []
+
+        async def _collect() -> int:
+            assert proc.stdout is not None
+            async for text in _iter_stream_lines(proc.stdout, timeout=20.0):
+                if text.strip():
+                    lines.append(text.strip())
+            return await self._wait_proc_safe(proc)
+
+        try:
+            rc = await asyncio.wait_for(_collect(), timeout=20.0)
+        except asyncio.CancelledError:
+            await self._kill_proc_tree_async(proc)
+            await self._wait_proc_safe(proc)
+            raise
+        except asyncio.TimeoutError:
+            await self._kill_proc_tree_async(proc)
+            await self._wait_proc_safe(proc)
+            raise TimeoutError("查询 Colab 配额超时 (20s)")
+        finally:
+            self._live_procs.discard(proc)
+
+        parsed_obj: Optional[dict[str, Any]] = None
+        for line in reversed(lines):
+            if not line.startswith("{"):
+                continue
+            try:
+                cand = json.loads(line)
+                if isinstance(cand, dict) and "ok" in cand:
+                    parsed_obj = cand
+                    break
+            except json.JSONDecodeError:
+                continue
+
+        if parsed_obj is None:
+            joined = _redact_sensitive_text(" | ".join(lines[-4:]))
+            raise RuntimeError(f"解析 Colab 配额输出失败 (exit={rc})" + (f": {joined}" if joined else ""))
+
+        if parsed_obj.get("ok") is True and isinstance(parsed_obj.get("data"), dict):
+            return parsed_obj["data"]
+
+        reason = str(parsed_obj.get("reason") or "")
+        err_msg = _redact_sensitive_text(str(parsed_obj.get("error") or "获取 Colab 配额失败"))
+        if reason == "probe_setup_error":
+            self._colab_python_cache = None
+            return await self._fetch_usage_cli_fallback(cfg)
+        if reason == "not_logged_in":
+            raise _ColabNotLoggedInError(err_msg)
+        raise RuntimeError(err_msg)
+
+    def _build_quota_payload(self, raw: dict[str, Any], cfg: AppConfig) -> dict[str, Any]:
+        target_gpu = (cfg.gpu_type or "T4").strip().upper() or "T4"
+        balance_cu = _parse_nonneg_float(raw.get("currentBalance"), default=0.0)
+        consumption_rate = _parse_nonneg_float(raw.get("consumptionRateHourly"), default=0.0)
+        assignments_count = _parse_nonneg_int(raw.get("assignmentsCount"), default=0)
+
+        eligible_gpus = _normalize_gpu_list(raw.get("eligibleGpus"))
+        ineligible_gpus = _normalize_gpu_list(raw.get("ineligibleGpus"))
+        has_gpu_lists = ("eligibleGpus" in raw) or ("ineligibleGpus" in raw)
+
+        target_gpu_eligible: Optional[bool]
+        if target_gpu == "CPU":
+            target_gpu_eligible = None
+        elif has_gpu_lists:
+            if target_gpu in eligible_gpus:
+                target_gpu_eligible = True
+            elif target_gpu in ineligible_gpus:
+                target_gpu_eligible = False
+            else:
+                target_gpu_eligible = False
+        else:
+            target_gpu_eligible = None
+
+        free_info = raw.get("freeCcuQuotaInfo")
+        free_tokens: Optional[int] = None
+        free_cu: Optional[float] = None
+        next_refill_ts: Optional[int] = None
+        if isinstance(free_info, dict):
+            parsed_tokens = _parse_opt_int(free_info.get("remainingTokens"))
+            if parsed_tokens is not None:
+                free_tokens = max(0, parsed_tokens)
+                free_cu = round(free_tokens / 1000.0, 4)
+            parsed_refill = _parse_opt_int(free_info.get("nextRefillTimestampSec"))
+            if parsed_refill is not None and parsed_refill > 0:
+                next_refill_ts = parsed_refill
+
+        effective_cu: Optional[float]
+        if balance_cu > 0:
+            effective_cu = round(balance_cu + (free_cu or 0.0), 4)
+        elif free_cu is not None:
+            effective_cu = free_cu
+        else:
+            effective_cu = None
+
+        now = time.time()
+        cached_session_active = False
+        cached_session_hw = ""
+        if self._status_cache and (now - self._status_cache[0]) < 60.0:
+            cached_payload = self._status_cache[1]
+            cached_session_active = bool(cached_payload.get("session_active"))
+            cached_session_hw = str(cached_payload.get("session_hardware") or "").strip().upper()
+
+        active_hw = self._resolve_active_gpu_hardware()
+        is_known_cpu_session = cached_session_active and cached_session_hw == "CPU"
+        active_hw_usable = bool(active_hw and (active_hw not in ineligible_gpus))
+        has_unverified_running_gpu = (
+            (not active_hw_usable)
+            and (not is_known_cpu_session)
+            and (assignments_count > 0 or self.gpu_active or cached_session_active)
+        )
+        has_running_session = (consumption_rate > 0) or active_hw_usable or has_unverified_running_gpu
+
+        estimated_hours: Optional[float] = None
+        estimate_mode = "none"
+        estimate_rate_used: Optional[float] = None
+
+        if effective_cu is not None and effective_cu <= 0:
+            estimated_hours = 0.0
+            estimate_mode = "none"
+            estimate_rate_used = None
+        elif target_gpu_eligible is False and not has_running_session:
+            estimated_hours = 0.0 if balance_cu <= 0 else None
+            estimate_mode = "none"
+            estimate_rate_used = None
+        elif effective_cu is not None and effective_cu > 0:
+            if consumption_rate > 0:
+                estimate_mode = "live"
+                estimate_rate_used = consumption_rate
+                estimated_hours = round(effective_cu / consumption_rate, 4)
+            else:
+                if active_hw_usable:
+                    rate_gpu = active_hw
+                elif (not has_unverified_running_gpu) and target_gpu != "CPU":
+                    rate_gpu = target_gpu
+                else:
+                    rate_gpu = ""
+                if rate_gpu:
+                    obs_rate = self._get_observed_gpu_rate(rate_gpu)
+                    if obs_rate is not None and obs_rate > 0:
+                        estimate_mode = "observed_rate"
+                        estimate_rate_used = obs_rate
+                        estimated_hours = round(effective_cu / obs_rate, 4)
+                    elif rate_gpu in DEFAULT_GPU_HOURLY_RATES:
+                        def_rate = DEFAULT_GPU_HOURLY_RATES[rate_gpu]
+                        estimate_mode = "default_rate"
+                        estimate_rate_used = def_rate
+                        estimated_hours = round(effective_cu / def_rate, 4)
+
+        if balance_cu > 0:
+            tier = "paid"
+        elif effective_cu is not None and effective_cu <= 0:
+            tier = "exhausted"
+        elif target_gpu_eligible is False and not has_running_session:
+            tier = "exhausted"
+        elif effective_cu is not None:
+            tier = "free"
+        elif raw.get("_source") == "colab_usage_cli":
+            tier = "unknown"
+        elif has_running_session or target_gpu_eligible is True or assignments_count > 0:
+            tier = "free"
+        else:
+            tier = "unknown"
+
+        payload = {
+            "available": True,
+            "tier": tier,
+            "balance_cu": round(balance_cu, 4),
+            "free_tokens": free_tokens,
+            "free_cu": free_cu,
+            "effective_cu": effective_cu,
+            "consumption_rate_hourly": round(consumption_rate, 4),
+            "assignments_count": assignments_count,
+            "eligible_gpus": eligible_gpus,
+            "ineligible_gpus": ineligible_gpus,
+            "target_gpu": target_gpu,
+            "target_gpu_eligible": target_gpu_eligible,
+            "next_refill_ts": next_refill_ts,
+            "estimated_hours": estimated_hours,
+            "estimate_mode": estimate_mode,
+            "estimate_rate_used": estimate_rate_used,
+            "updated_at": time.time(),
+        }
+        if assignments_count == 1 and consumption_rate >= 0.3 and active_hw:
+            self._record_observed_gpu_rate(active_hw, consumption_rate)
+        return payload
+
+    async def get_quota_info(self, cfg: AppConfig, *, force: bool = False) -> dict[str, Any]:
+        target_gpu = (cfg.gpu_type or "T4").strip().upper() or "T4"
+        if not self.is_installed():
+            return self._unavailable_quota_payload(
+                target_gpu=target_gpu,
+                reason="not_installed",
+                error="尚未安装 google-colab-cli",
+            )
+
+        if self._is_known_logged_out():
+            return self._unavailable_quota_payload(
+                target_gpu=target_gpu,
+                reason="not_logged_in",
+                error="尚未登录 Colab 账号",
+            )
+
+        if not force:
+            cached = self._get_cached_quota_non_force(target_gpu)
+            if cached is not None:
+                return cached
+
+        epoch = self._quota_epoch
+        async with self._quota_probe_lock:
+            if epoch != self._quota_epoch:
+                return self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="stale",
+                    error="配额状态已变更，请重试",
+                )
+
+            if not force:
+                cached = self._get_cached_quota_non_force(target_gpu)
+                if cached is not None:
+                    return cached
+
+            if self._is_known_logged_out():
+                return self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="not_logged_in",
+                    error="尚未登录 Colab 账号",
+                )
+
+            try:
+                if self._status_probe_lock.locked():
+                    try:
+                        await asyncio.wait_for(self._status_probe_lock.acquire(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        if not force:
+                            cached = self._get_cached_quota_non_force(target_gpu)
+                            if cached is not None:
+                                return cached
+                            return self._unavailable_quota_payload(
+                                target_gpu=target_gpu,
+                                reason="busy",
+                                error="正在检测 Colab 状态，请稍后重试",
+                            )
+                    else:
+                        self._status_probe_lock.release()
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
+                raw = await self._fetch_raw_ccu_info(cfg)
+            except asyncio.CancelledError:
+                raise
+            except _ColabNotLoggedInError as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
+                err_res = self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="not_logged_in",
+                    error=str(exc),
+                )
+                self._quota_cache = None
+                self._last_failed_quota = (time.time(), err_res)
+                return self._copy_quota_payload(err_res)
+            except Exception as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
+                err_res = self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="probe_failed",
+                    error=str(exc) or type(exc).__name__,
+                )
+                self._last_failed_quota = (time.time(), err_res)
+                return self._copy_quota_payload(err_res)
+
+            if epoch != self._quota_epoch:
+                return self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="stale",
+                    error="配额状态已变更，请重试",
+                )
+
+            if not isinstance(raw, dict):
+                err_res = self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="probe_failed",
+                    error="Colab 配额响应格式异常",
+                )
+                self._last_failed_quota = (time.time(), err_res)
+                return self._copy_quota_payload(err_res)
+
+            try:
+                payload = self._build_quota_payload(raw, cfg)
+            except Exception as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
+                err_res = self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="probe_failed",
+                    error=str(exc) or type(exc).__name__,
+                )
+                self._last_failed_quota = (time.time(), err_res)
+                return self._copy_quota_payload(err_res)
+            self._quota_cache = (time.time(), payload)
+            self._last_failed_quota = None
+            return self._copy_quota_payload(payload)
 
     async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
         """Launches interactive `colab whoami` and captures the OAuth URL for the UI."""
@@ -1087,6 +1795,7 @@ class ColabManager:
                     captured_url["done"] = f"exit={rc}"
                     if rc == 0:
                         self.invalidate_status_cache()
+                        self.invalidate_quota_cache()
                         if captured_url["url"] is None:
                             captured_url["reused_existing"] = True
                             self.hub.log(
@@ -1192,10 +1901,14 @@ class ColabManager:
                 self._auth_proc = None
 
             self.invalidate_status_cache()
+            self.invalidate_quota_cache()
+            self._quota_account_email = ""
             if not self._mount_in_progress and (self.pending_auth or {}).get("kind") != "drive":
                 self._set_pending_auth(None)
             rc, out = await self._run_simple(cfg, ["logout"], timeout=20.0, stream_logs=True)
             self.invalidate_status_cache()
+            self.invalidate_quota_cache()
+            self._quota_account_email = ""
             if rc != 0:
                 self.hub.emit_event("status_refresh", {})
                 tail = (out or "").strip()[-200:]
@@ -1248,6 +1961,7 @@ class ColabManager:
             raise RuntimeError(f"创建 Colab 会话失败:\n{out}")
         self.drive_mounted = False
         self.invalidate_status_cache()
+        self.invalidate_quota_cache()
         self.hub.emit_event("status_refresh", {})
         return {"ok": True, "output": out}
 
@@ -1276,17 +1990,20 @@ class ColabManager:
             rc, out = await self._run_simple(cfg, ["stop", "-s", target_session], timeout=30.0, stream_logs=True)
             if not _is_stopped_ok(rc, out):
                 self.invalidate_status_cache()
+                self.invalidate_quota_cache()
                 self.hub.emit_event("status_refresh", {})
                 raise RuntimeError(f"停止 Colab 会话失败 (exit={rc}): {(out or '').strip()[-200:]}")
             self.drive_mounted = False
             self._mark_gpu_state(False, session_name=target_session, orphan=bool(self.orphan_endpoints))
             self.invalidate_status_cache()
+            self.invalidate_quota_cache()
             self.hub.emit_event("status_refresh", {})
             return out or "会话已停止。"
 
         rc, out = await self._run_simple(cfg, ["stop", "--all"], timeout=30.0, stream_logs=True)
         if not _is_stopped_ok(rc, out):
             self.invalidate_status_cache()
+            self.invalidate_quota_cache()
             self.hub.emit_event("status_refresh", {})
             raise RuntimeError(f"停止 Colab 会话失败 (exit={rc}): {(out or '').strip()[-200:]}")
 
@@ -1304,12 +2021,23 @@ class ColabManager:
 
         remaining_orphans: list[dict[str, str]] = []
         orphan_errs: list[str] = []
+        saw_orphan_timeout = False
         outputs: list[str] = [out.strip()] if (out or "").strip() else []
         for item in orphan_candidates:
             ep = (item.get("endpoint") or "").strip()
             if not ep:
                 continue
-            ep_rc, ep_out = await self._run_simple(cfg, ["stop", "-s", ep], timeout=30.0, stream_logs=True)
+            try:
+                ep_rc, ep_out = await self._run_simple(cfg, ["stop", "-s", ep], timeout=30.0, stream_logs=True)
+            except TimeoutError as exc:
+                saw_orphan_timeout = True
+                remaining_orphans.append(item)
+                orphan_errs.append(f"{ep} (timeout): {exc}")
+                continue
+            except Exception as exc:
+                remaining_orphans.append(item)
+                orphan_errs.append(f"{ep}: {exc}")
+                continue
             if _is_stopped_ok(ep_rc, ep_out):
                 if (ep_out or "").strip():
                     outputs.append(ep_out.strip())
@@ -1325,14 +2053,19 @@ class ColabManager:
             )
             self._mark_gpu_state(False, session_name=target_session, orphan=True)
             self.invalidate_status_cache()
+            self.invalidate_quota_cache()
             self.hub.emit_event("status_refresh", {})
             details = "; ".join(orphan_errs) if orphan_errs else sessions_check_err
-            raise RuntimeError(f"释放全部 Colab 会话未完全成功: {details}")
+            err_msg = f"释放全部 Colab 会话未完全成功: {details}"
+            if saw_orphan_timeout:
+                raise TimeoutError(err_msg)
+            raise RuntimeError(err_msg)
 
         self.drive_mounted = False
         self.orphan_endpoints = []
         self._mark_gpu_state(False, session_name=target_session, orphan=False)
         self.invalidate_status_cache()
+        self.invalidate_quota_cache()
         self.hub.emit_event("status_refresh", {})
         return "\n".join(outputs) or "会话已停止。"
 

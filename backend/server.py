@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import Headers
 
-from backend.colab_manager import ColabManager
+from backend.colab_manager import ColabManager, _redact_sensitive_text
 from backend.drive_manager import AUDIO_EXTS, DriveManager, parse_drive_folder_id, parse_drive_folder_ref, validate_local_target_dir
 from backend.gpu_reaper import read_gpu_state, spawn_detached_gpu_reaper
 from backend.hf_manager import EPOCH_RE, inspect_hf_repo, normalize_hf_repo_identity, parse_hf_url
@@ -952,6 +952,8 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
         or old_cfg.folders.drive_root != saved.folders.drive_root
     ):
         colab.invalidate_status_cache()
+    if old_cfg.proxy_url != saved.proxy_url or old_cfg.gpu_type != saved.gpu_type:
+        colab.invalidate_quota_cache()
     hub.log("配置已保存。", level="success")
     if reauth_required:
         hub.log(
@@ -1052,6 +1054,36 @@ async def get_status(fast: bool = True, force: bool = False) -> dict[str, Any]:
         "active_job": active_job,
         "recent_jobs": hub.recent_jobs(8),
     }
+
+
+@app.get("/api/colab/quota")
+async def get_colab_quota(force: bool = False) -> dict[str, Any]:
+    cfg = load_config()
+    try:
+        return await colab.get_quota_info(cfg, force=force)
+    except Exception as exc:
+        target_gpu = (cfg.gpu_type or "T4").strip().upper() or "T4"
+        return {
+            "available": False,
+            "tier": "unknown",
+            "balance_cu": 0.0,
+            "free_tokens": None,
+            "free_cu": None,
+            "effective_cu": None,
+            "consumption_rate_hourly": 0.0,
+            "assignments_count": 0,
+            "eligible_gpus": [],
+            "ineligible_gpus": [],
+            "target_gpu": target_gpu,
+            "target_gpu_eligible": None,
+            "next_refill_ts": None,
+            "estimated_hours": None,
+            "estimate_mode": "none",
+            "estimate_rate_used": None,
+            "updated_at": time.time(),
+            "reason": "probe_failed",
+            "error": _redact_sensitive_text(str(exc) or type(exc).__name__),
+        }
 
 
 @app.post("/api/tools/install-rclone")

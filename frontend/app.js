@@ -49,6 +49,13 @@ const state = {
   lastDriveEmail: "",
   lastDriveTokenFp: "",
   lastDriveAuthEpoch: null,
+  lastColabEmail: "",
+  colabQuota: null,
+  quotaFetching: false,
+  quotaFetchSeq: 0,
+  lastQuotaFetchAt: 0,
+  quotaPollTimer: null,
+  quotaStartupRetryTimer: null,
   pendingWorkspaceReload: false,
   sseConnectedOnce: false,
   syncedSucceededJobs: new Set(),
@@ -1134,11 +1141,329 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
       await loadApplioModels(true, true, importedFolder);
     }
   }
+  if (st?.logged_in && !st?.checking) {
+    if (job.kind === "session") {
+      refreshColabQuota(true, { scheduleFollowupIfZeroRate: true });
+    } else if (job.kind === "uvr" || job.kind === "applio" || job.kind === "hf_import") {
+      refreshColabQuota(true);
+    }
+  }
+}
+
+function formatQuotaDurationShort(hours) {
+  if (hours == null || !Number.isFinite(Number(hours)) || Number(hours) < 0) return "";
+  const totalMin = Math.round(Number(hours) * 60);
+  if (totalMin <= 0) return "0m";
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function formatQuotaDurationStandby(hours) {
+  if (hours == null || !Number.isFinite(Number(hours)) || Number(hours) < 0) return "";
+  const val = Number(hours);
+  if (val <= 0) return "0m";
+  if (val < 1) return `${Math.max(1, Math.round(val * 60))}m`;
+  return `${val.toFixed(1)}h`;
+}
+
+function formatQuotaDurationLong(hours) {
+  if (hours == null || !Number.isFinite(Number(hours)) || Number(hours) < 0) return "";
+  const totalMin = Math.round(Number(hours) * 60);
+  if (totalMin <= 0) return "0 分钟";
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h <= 0) return `${totalMin} 分钟`;
+  if (m <= 0) return `${h} 小时`;
+  return `${h} 小时 ${m} 分钟`;
+}
+
+function formatRefillTime(tsSec) {
+  const ts = Number(tsSec);
+  if (!tsSec || !Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const dayStart = (dt) => new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  const diffDays = Math.round((dayStart(d) - dayStart(now)) / 86400000);
+  if (diffDays === 0) return `今天 ${hm}`;
+  if (diffDays === 1) return `明天 ${hm}`;
+  if (diffDays === 2) return `后天 ${hm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+function buildQuotaTooltip(status, quota, mismatch) {
+  const colabEmail = (status?.email || "").trim();
+  const lines = [
+    `Colab 账号：${colabEmail || "已登录"}${mismatch ? "（⚠️ 与云盘账号不一致）" : ""}`,
+  ];
+  if (!quota) {
+    lines.push(state.quotaFetching ? "正在获取 Colab 可用额度..." : "点击可刷新 Colab 可用额度");
+    return lines.join("\n");
+  }
+  if (!quota.available) {
+    lines.push(quota.error ? `额度暂不可用：${quota.error}` : "暂未获取到 Colab 额度信息");
+    lines.push("点击可立即重试刷新");
+    return lines.join("\n");
+  }
+
+  const targetGpu = quota.target_gpu || (state.config?.gpu_type || "T4").toUpperCase();
+  if (quota.tier === "paid") {
+    lines.push("账号类型：付费算力 (Compute Units)");
+    const bal = Number(quota.balance_cu || 0).toFixed(2);
+    if (quota.free_cu != null && quota.free_cu > 0) {
+      lines.push(`剩余算力：付费余额 ${bal} CU + 免费池 ${Number(quota.free_cu).toFixed(2)} CU`);
+    } else {
+      lines.push(`剩余算力：付费余额 ${bal} CU`);
+    }
+  } else if (quota.tier === "free") {
+    lines.push("账号类型：免费额度");
+    if (quota.free_cu != null) {
+      lines.push(`剩余算力：免费池 ${Number(quota.free_cu).toFixed(2)} CU (${quota.free_tokens ?? 0} tokens)`);
+    } else {
+      lines.push(`剩余算力：免费额度可用（Google 暂未披露剩余 token）`);
+    }
+  } else if (quota.tier === "exhausted") {
+    lines.push("账号类型：免费额度（当前已耗尽或目标 GPU 受限）");
+    if (quota.free_cu != null) {
+      lines.push(`剩余算力：${Number(quota.free_cu).toFixed(2)} CU (${quota.free_tokens ?? 0} tokens)`);
+    }
+  } else {
+    lines.push("账号类型：额度信息受限");
+  }
+
+  if (Number(quota.consumption_rate_hourly || 0) > 0) {
+    lines.push(`消耗速率：实时速率 ${Number(quota.consumption_rate_hourly).toFixed(2)} CU/hr（活跃会话 ${quota.assignments_count || 0} 个）`);
+  } else if (quota.estimate_mode === "observed_rate" && quota.estimate_rate_used) {
+    lines.push(`参考速率：按 ${targetGpu} 历史实测 ${Number(quota.estimate_rate_used).toFixed(2)} CU/hr 估算（待机）`);
+  } else if (quota.estimate_mode === "default_rate" && quota.estimate_rate_used) {
+    lines.push(`参考速率：按 ${targetGpu} 默认参考 ${Number(quota.estimate_rate_used).toFixed(2)} CU/hr 估算（待机）`);
+  }
+
+  if (quota.target_gpu_eligible === false) {
+    lines.push(`目标 GPU (${targetGpu})：当前账号不可申请`);
+  }
+  if (quota.estimated_hours != null) {
+    lines.push(
+      quota.estimated_hours <= 0
+        ? "预计可用时长：0 分钟（额度已耗尽）"
+        : `预计可用时长：约 ${formatQuotaDurationLong(quota.estimated_hours)}`
+    );
+  }
+
+  const refillStr = formatRefillTime(quota.next_refill_ts);
+  if (refillStr) {
+    lines.push(`下次免费额度补充：${refillStr}`);
+  }
+  if (Array.isArray(quota.eligible_gpus) && quota.eligible_gpus.length) {
+    lines.push(`可用 GPU：${quota.eligible_gpus.join("、")}`);
+  }
+  if (Array.isArray(quota.ineligible_gpus) && quota.ineligible_gpus.length) {
+    lines.push(`受限 GPU：${quota.ineligible_gpus.join("、")}`);
+  }
+  lines.push("点击可立即刷新额度");
+  return lines.join("\n");
+}
+
+function clearQuotaStartupRetry() {
+  if (state.quotaStartupRetryTimer) {
+    clearTimeout(state.quotaStartupRetryTimer);
+    state.quotaStartupRetryTimer = null;
+  }
+}
+
+function stopQuotaPolling() {
+  if (state.quotaPollTimer) {
+    clearInterval(state.quotaPollTimer);
+    state.quotaPollTimer = null;
+  }
+}
+
+function clearColabQuotaState() {
+  state.colabQuota = null;
+  state.quotaFetching = false;
+  state.quotaFetchSeq += 1;
+  state.lastQuotaFetchAt = 0;
+  stopQuotaPolling();
+  clearQuotaStartupRetry();
+}
+
+function syncQuotaPolling() {
+  const st = state.status;
+  const gpuOnline = Boolean(
+    st?.logged_in
+    && !st?.checking
+    && (st?.session_active || st?.gpu_active)
+  );
+  const shouldPoll = gpuOnline && !document.hidden;
+  if (shouldPoll && !state.quotaPollTimer) {
+    state.quotaPollTimer = setInterval(() => {
+      if (!document.hidden && state.status?.logged_in && (state.status?.session_active || state.status?.gpu_active)) {
+        refreshColabQuota(true);
+      }
+    }, 75000);
+  } else if (!shouldPoll && state.quotaPollTimer) {
+    stopQuotaPolling();
+  }
+}
+
+function renderQuotaPills() {
+  const status = state.status;
+  const quota = state.colabQuota;
+  const driveOk = status?.gdrive?.installed !== false && !!status?.gdrive?.connected;
+  const driveEmail = (status?.gdrive?.email || "").trim();
+  const colabEmail = (status?.email || "").trim();
+  const mismatch = Boolean(
+    status?.account_mismatch
+    || (driveOk && status?.logged_in && driveEmail && colabEmail && driveEmail.toLowerCase() !== colabEmail.toLowerCase())
+  );
+
+  const colabInstalled = status?.installed !== false;
+  const colabChecking = colabInstalled && !!status?.checking;
+  const colabErr = colabInstalled && !colabChecking && !status?.logged_in && !!status?.error;
+  const hasQuota = Boolean(status?.logged_in && quota?.available);
+  const isBalanceExhausted = Boolean(
+    hasQuota && (quota.tier === "exhausted" || (quota.effective_cu != null && quota.effective_cu <= 0))
+  );
+  const isTargetGpuIneligible = Boolean(hasQuota && quota.target_gpu_eligible === false);
+  const isQuotaLow = Boolean(
+    hasQuota
+    && quota.estimated_hours != null
+    && quota.estimated_hours >= 0
+    && quota.estimated_hours < 0.5
+  );
+  const accountWarn = isBalanceExhausted || isTargetGpuIneligible || isQuotaLow;
+  const sessionWarn = isBalanceExhausted || isQuotaLow;
+
+  $("accountDot").className = status?.logged_in
+    ? ((mismatch || accountWarn) ? "dot dot-warn" : "dot dot-ok")
+    : colabChecking
+      ? "dot dot-warn"
+      : "dot dot-err";
+
+  let accountTxt = !colabInstalled
+    ? "未装 colab-cli"
+    : status?.logged_in
+      ? (colabEmail ? `Colab ${colabEmail}` : "Colab 已登录")
+      : colabChecking
+        ? "检测 Colab..."
+        : colabErr
+          ? "Colab 连接失败"
+          : "Colab 未登录";
+
+  if (status?.logged_in && !status?.session_active && quota?.available) {
+    if (isBalanceExhausted || isTargetGpuIneligible) {
+      accountTxt += " · GPU 额度不足";
+    } else if (quota.tier === "paid") {
+      accountTxt += ` · ${Number(quota.balance_cu || 0).toFixed(1)} CU`;
+    } else if (quota.estimated_hours != null) {
+      accountTxt += ` · 约剩 ${formatQuotaDurationStandby(quota.estimated_hours)}`;
+    } else if (quota.tier === "free" && quota.target_gpu_eligible === true) {
+      accountTxt += ` · 免费 ${quota.target_gpu || "T4"} 可用`;
+    }
+  }
+
+  $("accountText").textContent = accountTxt;
+  $("accountPill").title = status?.logged_in
+    ? buildQuotaTooltip(status, quota, mismatch)
+    : accountTxt;
+  $("accountPill").classList.toggle("pill-warn-box", mismatch || accountWarn);
+  $("accountPill").classList.toggle("pill-clickable", !!status?.logged_in && !colabChecking);
+
+  const hw = (status?.session_hardware || "").toUpperCase();
+  if (status?.session_active) {
+    if (hw === "CPU") {
+      $("sessionDot").className = "dot dot-warn";
+      $("sessionText").textContent = "CPU 运行中（请切 GPU）";
+      $("sessionPill").classList.add("pill-warn-box");
+    } else {
+      let sessTxt = `${hw || "GPU"} 运行中${status.drive_mounted ? " · 已挂盘" : ""}`;
+      if (quota?.available) {
+        if (isBalanceExhausted) {
+          sessTxt += " · GPU 额度耗尽";
+        } else if (quota.estimated_hours != null && quota.estimated_hours > 0) {
+          const dur = formatQuotaDurationShort(quota.estimated_hours);
+          sessTxt += quota.estimate_mode === "live" ? ` · 剩约 ${dur}` : ` · 约剩 ${dur}`;
+        }
+      }
+      $("sessionDot").className = sessionWarn ? "dot dot-warn" : "dot dot-ok";
+      $("sessionText").textContent = sessTxt;
+      $("sessionPill").classList.toggle("pill-warn-box", sessionWarn);
+    }
+  } else {
+    $("sessionDot").className = "dot dot-muted";
+    $("sessionText").textContent = "GPU 待机（按需启动）";
+    $("sessionPill").classList.remove("pill-warn-box");
+  }
+  $("sessionPill").classList.toggle("pill-clickable", !!status?.logged_in && !colabChecking);
+  $("sessionPill").title = status?.logged_in
+    ? buildQuotaTooltip(status, quota, mismatch)
+    : $("sessionText").textContent;
+}
+
+async function refreshColabQuota(force = false, opts = {}) {
+  const { manual = false, scheduleFollowupIfZeroRate = false } = opts;
+  const st = state.status;
+  if (!st?.logged_in || st?.checking || st?.installed === false) return null;
+
+  const now = Date.now();
+  if (manual && (state.quotaFetching || now - state.lastQuotaFetchAt < 1000)) {
+    return state.colabQuota;
+  }
+  if (!force && state.quotaFetching) return state.colabQuota;
+
+  const seq = ++state.quotaFetchSeq;
+  state.quotaFetching = true;
+  state.lastQuotaFetchAt = now;
+  if (manual) renderQuotaPills();
+  try {
+    const data = await api(force ? "/api/colab/quota?force=true" : "/api/colab/quota");
+    if (seq !== state.quotaFetchSeq) return state.colabQuota;
+    if (!state.status?.logged_in) return null;
+    state.colabQuota = data;
+    renderQuotaPills();
+    if (manual) {
+      if (!data?.available) {
+        toast(data?.error ? `刷新额度失败：${data.error}` : "暂未获取到 Colab 额度信息", "err");
+      } else {
+        toast("已刷新 Colab 可用额度");
+      }
+    }
+    if (
+      scheduleFollowupIfZeroRate
+      && state.status?.session_active
+      && (!data?.available || Number(data?.consumption_rate_hourly || 0) <= 0)
+    ) {
+      clearQuotaStartupRetry();
+      state.quotaStartupRetryTimer = setTimeout(() => {
+        state.quotaStartupRetryTimer = null;
+        if (state.status?.logged_in && !state.status?.checking && state.status?.session_active && !document.hidden) {
+          refreshColabQuota(true);
+        }
+      }, 7000);
+    }
+    return data;
+  } catch (err) {
+    if (manual && seq === state.quotaFetchSeq) {
+      toast(err.message, "err");
+    }
+    return null;
+  } finally {
+    if (seq === state.quotaFetchSeq) {
+      state.quotaFetching = false;
+      if (manual) renderQuotaPills();
+    }
+  }
 }
 
 function renderStatus(status, activeJob, recentJobs = null) {
   const prevStatus = state.activeJob?.status;
   const nextStatus = activeJob?.status;
+  const prevSessionActive = Boolean(state.status?.session_active);
+  const prevColabEmail = (state.lastColabEmail || "").trim();
   state.status = status;
   if (activeJob) {
     if (!state.activeJob || state.activeJob.id !== activeJob.id) {
@@ -1210,25 +1535,23 @@ function renderStatus(status, activeJob, recentJobs = null) {
 
   const colabInstalled = status?.installed !== false;
   const colabChecking = colabInstalled && !!status?.checking;
-  const colabErr = colabInstalled && !colabChecking && !status?.logged_in && !!status?.error;
-  $("accountDot").className = status?.logged_in
-    ? (mismatch ? "dot dot-warn" : "dot dot-ok")
-    : colabChecking
-      ? "dot dot-warn"
-      : "dot dot-err";
-  $("accountText").textContent = !colabInstalled
-    ? "未装 colab-cli"
-    : status?.logged_in
-      ? (colabEmail ? `Colab ${colabEmail}` : "Colab 已登录")
-      : colabChecking
-        ? "检测 Colab..."
-        : colabErr
-          ? "Colab 连接失败"
-          : "Colab 未登录";
-  $("accountPill").title = status?.logged_in
-    ? `Colab 账号${colabEmail ? "：" + colabEmail : "：已登录"}${mismatch ? "（与云盘账号不一致）" : ""}`
-    : $("accountText").textContent;
-  $("accountPill").classList.toggle("pill-warn-box", mismatch);
+  const colabEmailChanged = Boolean(
+    status?.logged_in
+    && colabEmail
+    && prevColabEmail
+    && prevColabEmail.toLowerCase() !== colabEmail.toLowerCase()
+  );
+  if (!status?.logged_in) {
+    if (!colabChecking) state.lastColabEmail = "";
+    clearColabQuotaState();
+  } else {
+    if (colabEmailChanged) clearColabQuotaState();
+    if (colabEmail) state.lastColabEmail = colabEmail;
+  }
+  if (!status?.session_active) {
+    state.gpuIdleRemaining = null;
+  }
+  renderQuotaPills();
   $("btnDriveAuth").textContent = driveInstalled ? "云盘授权" : "下载 rclone";
 
   const mismatchBanner = $("accountMismatchBanner");
@@ -1237,21 +1560,6 @@ function renderStatus(status, activeJob, recentJobs = null) {
     if (mismatch) {
       $("accountMismatchMsg").textContent = `当前 Google 云盘授权为「${driveEmail}」，但 Colab 登录为「${colabEmail}」。Colab 运行分离或翻唱时会挂载 Colab 账号的云盘，请将两者改为同一 Google 账号。`;
     }
-  }
-
-  const hw = (status?.session_hardware || "").toUpperCase();
-  if (status?.session_active) {
-    if (hw === "CPU") {
-      $("sessionDot").className = "dot dot-warn";
-      $("sessionText").textContent = "CPU 运行中（请切 GPU）";
-    } else {
-      $("sessionDot").className = "dot dot-ok";
-      $("sessionText").textContent = `${hw || "GPU"} 运行中${status.drive_mounted ? " · 已挂盘" : ""}`;
-    }
-  } else {
-    $("sessionDot").className = "dot dot-muted";
-    $("sessionText").textContent = "GPU 待机（按需启动）";
-    state.gpuIdleRemaining = null;
   }
 
   renderAuthBanner(status?.pending_auth || null);
@@ -1358,6 +1666,23 @@ function renderStatus(status, activeJob, recentJobs = null) {
       state.syncedSucceededJobs.add(activeJob.id);
     } else {
       syncAfterJobSucceeded(activeJob, status, true);
+    }
+  }
+
+  syncQuotaPolling();
+  if (status?.logged_in && !colabChecking) {
+    const curSessionActive = Boolean(status?.session_active);
+    const sessionTransitioned = prevSessionActive !== curSessionActive;
+    const cfgGpu = String(state.config?.gpu_type || "").toUpperCase();
+    const targetGpuMismatch = Boolean(state.colabQuota?.available && cfgGpu && state.colabQuota.target_gpu !== cfgGpu);
+    if (!prevSessionActive && curSessionActive) {
+      refreshColabQuota(true, { scheduleFollowupIfZeroRate: true });
+    } else if (prevSessionActive && !curSessionActive) {
+      refreshColabQuota(true);
+    } else if (colabEmailChanged || !state.colabQuota || targetGpuMismatch || (Date.now() - state.lastQuotaFetchAt > 60000)) {
+      refreshColabQuota(false);
+    } else if (sessionTransitioned) {
+      refreshColabQuota(true);
     }
   }
 }
@@ -3552,9 +3877,15 @@ function connectSSE() {
           state.status.gpu_active = false;
           state.status.orphan_detected = false;
         }
+        syncQuotaPolling();
+        renderQuotaPills();
         renderGpuGuardBanner();
         toast("Colab GPU 已因长时间闲置自动释放");
-        refreshStatus();
+        refreshStatus().then((st) => {
+          if (st?.logged_in && !st?.checking) {
+            refreshColabQuota(true);
+          }
+        });
       } else if (msg.type === "job") {
         const isNewJob = !state.activeJob || state.activeJob.id !== msg.payload.id;
         if (isNewJob) {
@@ -3645,10 +3976,16 @@ function bindEvents() {
         if (!confirm(`当前已登录 ${state.status.email}，要退出并切换其他 Google 账号吗？`)) return;
         await api("/api/auth/logout", { method: "POST" });
         state.autoLoadedOnce = false;
+        state.lastColabEmail = "";
+        clearColabQuotaState();
+        renderQuotaPills();
       } else if (state.status?.error || state.status?.checking) {
         if (confirm("当前 Colab 登录状态异常或尚未确认，是否先清除本地可能残留的旧账号凭据再登录？")) {
           loginUrl = "/api/auth/login?force_relogin=true";
           state.autoLoadedOnce = false;
+          state.lastColabEmail = "";
+          clearColabQuotaState();
+          renderQuotaPills();
         }
       }
       const res = await api(loginUrl, { method: "POST" });
@@ -3744,9 +4081,19 @@ function bindEvents() {
     if (document.hidden) {
       handleAuthLeavePage();
       handleExternalDriveLeave();
+      syncQuotaPolling();
     } else {
       handleAuthReturnToPage();
       handleExternalDriveReturn();
+      syncQuotaPolling();
+      if (
+        state.status?.logged_in
+        && !state.status?.checking
+        && (state.status?.session_active || state.status?.gpu_active)
+        && Date.now() - state.lastQuotaFetchAt >= 60000
+      ) {
+        refreshColabQuota(false);
+      }
     }
   });
 
@@ -3765,6 +4112,19 @@ function bindEvents() {
     new ResizeObserver(syncTopbarHeight).observe(topbar);
   }
   window.addEventListener("resize", syncTopbarHeight);
+
+  if ($("accountPill")) {
+    $("accountPill").onclick = () => {
+      if (!state.status?.logged_in || state.status?.checking) return;
+      refreshColabQuota(true, { manual: true });
+    };
+  }
+  if ($("sessionPill")) {
+    $("sessionPill").onclick = () => {
+      if (!state.status?.logged_in || state.status?.checking) return;
+      refreshColabQuota(true, { manual: true });
+    };
+  }
 
   $("btnStartSession").onclick = async () => {
     try {
@@ -3790,7 +4150,10 @@ function bindEvents() {
       }
       renderGpuGuardBanner();
       toast("已释放 GPU");
-      refreshStatus();
+      await refreshStatus();
+      if (state.status?.logged_in && !state.status?.checking) {
+        refreshColabQuota(true);
+      }
     } catch (err) {
       toast(err.message, "err");
     }
@@ -4235,6 +4598,9 @@ function bindEvents() {
     try {
       await api("/api/auth/logout", { method: "POST" });
       state.autoLoadedOnce = false;
+      state.lastColabEmail = "";
+      clearColabQuotaState();
+      renderQuotaPills();
       toast("已退出账号");
       closeModal();
       refreshStatus();
@@ -4297,7 +4663,10 @@ function bindEvents() {
       } else {
         toast("设置已保存");
       }
-      refreshStatus();
+      await refreshStatus();
+      if (state.status?.logged_in && !state.status?.checking) {
+        refreshColabQuota(true);
+      }
     } catch (err) {
       toast(err.message, "err");
     }
