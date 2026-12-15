@@ -1115,14 +1115,15 @@ async function syncAfterJobSucceeded(job, statusObj = null, showToast = false) {
       st = await refreshStatus(true);
     }
   }
-  if (job.kind === "upload" && job.result?.batch_name && state.config) {
+  const isStaleUploadWorkspace = job.kind === "upload" && job.result?.last_batch_updated === false;
+  if (job.kind === "upload" && !isStaleUploadWorkspace && job.result?.batch_name && state.config) {
     state.config.last_batch = job.result.batch_name;
   }
   if (st?.gdrive?.connected) {
     const nextBatch = (job.kind === "upload" && job.result?.batch_name)
       ? job.result.batch_name
       : state.activeBatch;
-    if (job.kind === "upload" || job.kind === "uvr" || job.kind === "applio") {
+    if ((job.kind === "upload" && !isStaleUploadWorkspace) || job.kind === "uvr" || job.kind === "applio") {
       await refreshBatches(true);
       if (nextBatch && state.batches.some((b) => b.name === nextBatch)) {
         await onSelectBatch(nextBatch, true, true);
@@ -1511,10 +1512,12 @@ async function archiveLooseMusic() {
     });
     if ($("looseArchiveBatchName")) $("looseArchiveBatchName").value = "";
     const targetBatch = res?.batch_name || cleanBatch;
-    if (state.config) state.config.last_batch = targetBatch;
-    await refreshBatches(true);
-    if (state.batches.some((b) => b.name === targetBatch)) {
-      await onSelectBatch(targetBatch, true, true);
+    if (res?.last_batch_updated !== false) {
+      if (state.config) state.config.last_batch = targetBatch;
+      await refreshBatches(true);
+      if (state.batches.some((b) => b.name === targetBatch)) {
+        await onSelectBatch(targetBatch, true, true);
+      }
     }
     toast(`已将 ${res?.moved_count || 0} 首散落歌曲云端归档到「${targetBatch}」`);
   } catch (err) {

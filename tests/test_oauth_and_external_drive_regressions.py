@@ -1322,6 +1322,121 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   assert.strictEqual(detailFetches17.some((u) => u.includes("batch_name=batch_B")), true);
   ctx.fetch = prevFetch17;
 
+  // 18. Stale-workspace last_batch_updated === false guards in syncAfterJobSucceeded & archiveLooseMusic
+  const batchesCalls18 = [];
+  const detailCalls18 = [];
+  let mockArchiveResp18 = { ok: true, batch_name: "old_B", moved_count: 1, last_batch_updated: false };
+  const prevFetch18 = ctx.fetch;
+  ctx.fetch = async (url, opts = {}) => {
+    if (url.startsWith("/api/drive/batches")) {
+      batchesCalls18.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          batches: [
+            { name: "old_B", summary_only: true, has_music: true },
+            { name: "new_active", summary_only: true, has_music: true },
+          ],
+          loose_music_files: [],
+          loose_music_count: 0,
+        }),
+      };
+    }
+    if (url.startsWith("/api/drive/batch-detail")) {
+      detailCalls18.push(url);
+      const q = new URL(`http://127.0.0.1${url}`).searchParams;
+      const bName = q.get("batch_name") || "old_B";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          batch: { name: bName, summary_only: false, has_music: true, music_count: 1, dry_count: 0 },
+          dry_vocals: [],
+          outputs: [],
+        }),
+      };
+    }
+    if (url === "/api/drive/archive-loose-music") {
+      return { ok: true, status: 200, json: async () => mockArchiveResp18 };
+    }
+    return await prevFetch18(url, opts);
+  };
+
+  // 18a. syncAfterJobSucceeded ignores upload job with last_batch_updated === false even if same-named batch exists
+  ctx.__state.config.last_batch = "new_ws_default";
+  ctx.__state.batches = [
+    { name: "old_B", summary_only: true, has_music: true },
+    { name: "new_active", summary_only: true, has_music: true },
+  ];
+  ctx.__state.activeBatch = "new_active";
+  batchesCalls18.length = 0;
+  detailCalls18.length = 0;
+  await ctx.syncAfterJobSucceeded({
+    id: "job-stale-upload-1",
+    kind: "upload",
+    status: "succeeded",
+    title: "云端复制导入：old_B",
+    result: { batch_name: "old_B", copied_count: 1, last_batch_updated: false },
+  }, ctx.__state.status);
+  assert.strictEqual(ctx.__state.config.last_batch, "new_ws_default");
+  assert.strictEqual(ctx.__state.activeBatch, "new_active");
+  assert.strictEqual(batchesCalls18.length, 0);
+  assert.strictEqual(detailCalls18.length, 0);
+
+  // 18b. archiveLooseMusic ignores state.config.last_batch and batch switching when last_batch_updated === false
+  ctx.__state.inFlightAction = false;
+  ctx.__state.savingGrouping = false;
+  getEl("toastContainer").children.length = 0;
+  mockArchiveResp18 = { ok: true, batch_name: "old_B", moved_count: 1, last_batch_updated: false };
+  getEl("looseArchiveBatchName").value = "old_B";
+  await ctx.archiveLooseMusic();
+  assert.strictEqual(ctx.__state.config.last_batch, "new_ws_default");
+  assert.strictEqual(ctx.__state.activeBatch, "new_active");
+  assert.strictEqual(batchesCalls18.length, 0);
+  assert.strictEqual(detailCalls18.length, 0);
+  assert.strictEqual(
+    getEl("toastContainer").children.some((t) => t.textContent.includes("已将 1 首散落歌曲云端归档到「old_B」")),
+    true,
+  );
+
+  // 18c. Backwards compatibility: last_batch_updated true or undefined updates config.last_batch and selects target batch
+  for (const updFlag of [true, undefined]) {
+    ctx.__state.config.last_batch = "new_ws_default";
+    ctx.__state.activeBatch = "new_active";
+    batchesCalls18.length = 0;
+    detailCalls18.length = 0;
+    const uploadRes = { batch_name: "old_B", copied_count: 1 };
+    if (updFlag !== undefined) uploadRes.last_batch_updated = updFlag;
+    await ctx.syncAfterJobSucceeded({
+      id: `job-ok-upload-${String(updFlag)}`,
+      kind: "upload",
+      status: "succeeded",
+      title: "云端复制导入：old_B",
+      result: uploadRes,
+    }, ctx.__state.status);
+    assert.strictEqual(ctx.__state.config.last_batch, "old_B");
+    assert.strictEqual(ctx.__state.activeBatch, "old_B");
+    assert.strictEqual(batchesCalls18.length, 1);
+    assert.strictEqual(detailCalls18.some((u) => u.includes("batch_name=old_B")), true);
+
+    ctx.__state.config.last_batch = "new_ws_default";
+    ctx.__state.activeBatch = "new_active";
+    batchesCalls18.length = 0;
+    detailCalls18.length = 0;
+    mockArchiveResp18 = { ok: true, batch_name: "old_B", moved_count: 2 };
+    if (updFlag !== undefined) mockArchiveResp18.last_batch_updated = updFlag;
+    getEl("looseArchiveBatchName").value = "old_B";
+    await ctx.archiveLooseMusic();
+    assert.strictEqual(ctx.__state.config.last_batch, "old_B");
+    assert.strictEqual(ctx.__state.activeBatch, "old_B");
+    assert.strictEqual(batchesCalls18.length, 1);
+    assert.strictEqual(detailCalls18.some((u) => u.includes("batch_name=old_B")), true);
+  }
+  ctx.fetch = prevFetch18;
+
   console.log("__OAUTH_EXT_DRIVE_VM_OK__");
 })().catch((err) => {
   console.error(err);
@@ -1551,6 +1666,7 @@ def test_drive_batch_mutations_skip_last_batch_when_workspace_changes(
             headers=HDRS,
         )
         assert r_open.status_code == 200
+        assert r_open.json()["last_batch_updated"] is False
         assert cfg_mod.load_config().last_batch == "ws2_batch"
 
         # 2. archive_loose_music skips overwriting last_batch if workspace auth_epoch bumps mid-flight
@@ -1568,6 +1684,7 @@ def test_drive_batch_mutations_skip_last_batch_when_workspace_changes(
             headers=HDRS,
         )
         assert r_arch.status_code == 200
+        assert r_arch.json()["last_batch_updated"] is False
         assert cfg_mod.load_config().last_batch == "new_epoch_batch"
 
         # 3. import_drive_folder skips overwriting last_batch when PUT /api/config changes music_dir while job runs
@@ -1603,4 +1720,50 @@ def test_drive_batch_mutations_skip_last_batch_when_workspace_changes(
         while hub.jobs[job_id].status == "running" and time.monotonic() < deadline:
             time.sleep(0.01)
         assert hub.jobs[job_id].status == "succeeded"
+        assert hub.jobs[job_id].result["last_batch_updated"] is False
         assert cfg_mod.load_config().last_batch == "ws3_batch"
+
+        # 4. Same-workspace operations return last_batch_updated=True and update last_batch
+        async def fake_resolve_same_ws(cfg, remote_subpath, *, create_if_missing=False):
+            return {"ok": True, "url": "https://drive.google.com/drive/folders/fid_same", "folder_id": "fid_same", "exists": True}
+
+        async def fake_archive_same_ws(cfg, batch_name, filenames=None):
+            return {"ok": True, "batch_name": batch_name, "moved_count": 1, "moved": ["s1.wav"], "skipped": []}
+
+        async def fake_import_same_ws(cfg, folder_url, batch_name, job_id=None):
+            return {"ok": True, "batch_name": batch_name, "copied_count": 1, "source_audio_count": 1}
+
+        monkeypatch.setattr(gdrive, "resolve_folder_url", fake_resolve_same_ws)
+        r_open_ok = client.post(
+            "/api/drive/open-folder",
+            json={"kind": "music_batch", "batch_name": "same_ws_opened", "create_if_missing": True},
+            headers=HDRS,
+        )
+        assert r_open_ok.status_code == 200
+        assert r_open_ok.json()["last_batch_updated"] is True
+        assert cfg_mod.load_config().last_batch == "same_ws_opened"
+
+        monkeypatch.setattr(gdrive, "archive_loose_music", fake_archive_same_ws)
+        r_arch_ok = client.post(
+            "/api/drive/archive-loose-music",
+            json={"batch_name": "same_ws_archived"},
+            headers=HDRS,
+        )
+        assert r_arch_ok.status_code == 200
+        assert r_arch_ok.json()["last_batch_updated"] is True
+        assert cfg_mod.load_config().last_batch == "same_ws_archived"
+
+        monkeypatch.setattr(gdrive, "import_drive_folder", fake_import_same_ws)
+        r_imp_ok = client.post(
+            "/api/drive/import-folder",
+            json={"folder_url": "1AbCdEfGhIjKlMnOpQrStUvWxYz", "batch_name": "same_ws_imported"},
+            headers=HDRS,
+        )
+        assert r_imp_ok.status_code == 200
+        job_ok_id = r_imp_ok.json()["job"]["id"]
+        deadline = time.monotonic() + 5.0
+        while hub.jobs[job_ok_id].status == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert hub.jobs[job_ok_id].status == "succeeded"
+        assert hub.jobs[job_ok_id].result["last_batch_updated"] is True
+        assert cfg_mod.load_config().last_batch == "same_ws_imported"

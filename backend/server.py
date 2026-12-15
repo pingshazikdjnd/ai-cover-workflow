@@ -1515,8 +1515,9 @@ async def open_drive_folder(req: OpenDriveFolderRequest) -> dict[str, Any]:
                 detail=f"目录 `{remote_subpath}` 已尝试创建，但尚未解析到 Google Drive 目录 ID，请稍后重试。",
             )
         if req.kind == "music_batch" and create_flag:
-            _save_last_batch_if_same_workspace(start_workspace, clean_batch)
+            last_batch_updated = _save_last_batch_if_same_workspace(start_workspace, clean_batch)
             hub.log(f"已准备 Google Drive 云盘上传目录：{remote_subpath}/", level="info")
+            return {**res, "last_batch_updated": last_batch_updated}
         return res
     except HTTPException:
         raise
@@ -1536,12 +1537,12 @@ async def archive_loose_music(req: ArchiveLooseMusicRequest) -> dict[str, Any]:
         _grouping_in_progress = True
     try:
         res = await gdrive.archive_loose_music(cfg, clean_batch, req.filenames)
-        _save_last_batch_if_same_workspace(start_workspace, clean_batch)
+        last_batch_updated = _save_last_batch_if_same_workspace(start_workspace, clean_batch)
         hub.log(
             f"已将 {res['moved_count']} 首散落原曲云端归档至 `{cfg.folders.music_dir.strip('/')}/{clean_batch}/`。",
             level="success",
         )
-        return res
+        return {**res, "last_batch_updated": last_batch_updated}
     except HTTPException:
         raise
     except Exception as exc:
@@ -1568,8 +1569,8 @@ async def import_drive_folder(req: ImportDriveFolderRequest) -> dict[str, Any]:
 
         async def _work(job_id: str) -> dict[str, Any]:
             res = await gdrive.import_drive_folder(cfg, req.folder_url, clean_batch, job_id=job_id)
-            _save_last_batch_if_same_workspace(start_workspace, clean_batch)
-            return res
+            last_batch_updated = _save_last_batch_if_same_workspace(start_workspace, clean_batch)
+            return {**res, "last_batch_updated": last_batch_updated}
 
         summary = _launch_job("upload", f"云端复制导入：{clean_batch}", _work)
     return {"ok": True, "job": summary}
