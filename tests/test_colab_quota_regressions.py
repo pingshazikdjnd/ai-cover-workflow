@@ -115,6 +115,7 @@ def test_quota_free_account_live_and_observed_rate_persistence(
         time.time(),
         {"logged_in": True, "session_active": True, "session_hardware": "T4"},
     )
+    colab.gpu_active = True
 
     async def fake_fetch(_cfg):
         return {
@@ -188,6 +189,7 @@ def test_quota_free_standby_default_then_observed_rate_and_undisclosed_free(
         time.time(),
         {"logged_in": True, "session_active": True, "session_hardware": "T4"},
     )
+    colab.gpu_active = True
 
     async def live_run(_cfg):
         return {
@@ -815,6 +817,36 @@ vm.runInContext(testableSrc, ctx);
   assert.ok(getEl("sessionPill").classList.contains("pill-warn-box"));
   assert.ok(getEl("accountPill").classList.contains("pill-warn-box"));
 
+  // 3b. Running T4 with target_gpu="A100" (ineligible) still shows T4 remaining time in sessionPill,
+  //     keeps warning on accountPill/tooltip without showing GPU 额度耗尽 on running sessionPill
+  quotaResponse = {
+    available: true,
+    tier: "free",
+    balance_cu: 0,
+    free_tokens: 4500,
+    free_cu: 4.5,
+    effective_cu: 4.5,
+    consumption_rate_hourly: 1.5,
+    assignments_count: 1,
+    eligible_gpus: ["T4"],
+    ineligible_gpus: ["L4", "A100", "H100"],
+    target_gpu: "A100",
+    target_gpu_eligible: false,
+    estimated_hours: 3.0,
+    estimate_mode: "live",
+    estimate_rate_used: 1.5,
+  };
+  ctx.__state.lastQuotaFetchAt = 0;
+  getEl("sessionPill").onclick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(getEl("sessionText").textContent, "T4 运行中 · 已挂盘 · 剩约 3h");
+  assert.ok(!getEl("sessionText").textContent.includes("额度耗尽"));
+  assert.ok(!getEl("sessionPill").classList.contains("pill-warn-box"));
+  assert.ok(getEl("sessionDot").className.includes("dot-ok"));
+  assert.ok(getEl("accountPill").classList.contains("pill-warn-box"));
+  assert.ok(getEl("sessionPill").title.includes("目标 GPU (A100)：当前账号不可申请"));
+  assert.ok(getEl("sessionPill").title.includes("预计可用时长：约 3 小时"));
+
   // 4. document.hidden stops polling
   ctx.document.hidden = true;
   visibilityHandlers.forEach((fn) => fn());
@@ -971,6 +1003,7 @@ def test_observed_gpu_rates_guard_quota_epoch_and_route_redaction(
 
     # 3. Multi-session (assignmentsCount > 1) must NOT pollute observed_gpu_rates
     colab._status_cache = (time.time(), {"logged_in": True, "session_active": True, "session_hardware": "T4"})
+    colab.gpu_active = True
 
     async def multi_session_fetch(_cfg):
         return {
@@ -1000,7 +1033,7 @@ def test_observed_gpu_rates_guard_quota_epoch_and_route_redaction(
     asyncio.run(colab.get_quota_info(cfg, force=True))
     assert "T4" not in colab._observed_gpu_rates
 
-    # 5. _quota_epoch prevents an in-flight probe from populating cache after invalidate_quota_cache()
+    # 5. _quota_epoch rejects stale response AND prevents memory/disk observed_gpu_rates & cache writes
     probe_entered = asyncio.Event()
     probe_release = asyncio.Event()
 
@@ -1009,8 +1042,8 @@ def test_observed_gpu_rates_guard_quota_epoch_and_route_redaction(
         await probe_release.wait()
         return {
             "currentBalance": 0,
-            "consumptionRateHourly": 0,
-            "assignmentsCount": 0,
+            "consumptionRateHourly": 1.45,
+            "assignmentsCount": 1,
             "eligibleGpus": ["T4"],
             "freeCcuQuotaInfo": {"remainingTokens": "5000"},
         }
@@ -1023,11 +1056,23 @@ def test_observed_gpu_rates_guard_quota_epoch_and_route_redaction(
         colab.invalidate_quota_cache()
         probe_release.set()
         res = await task
-        assert res["available"] is True
+        assert res["available"] is False
+        assert res["reason"] == "stale"
         assert colab._quota_cache is None
         assert colab._last_failed_quota is None
+        assert "T4" not in colab._observed_gpu_rates
+        assert "observed_gpu_rates" not in reaper_mod.read_gpu_state()
 
     asyncio.run(run_epoch_race())
+
+    # 5b. No-invalidation control records observed rate normally
+    probe_entered.clear()
+    probe_release.set()
+    control_res = asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert control_res["available"] is True
+    assert control_res["estimate_mode"] == "live"
+    assert colab._observed_gpu_rates["T4"] == pytest.approx(1.45)
+    assert reaper_mod.read_gpu_state()["observed_gpu_rates"]["T4"] == pytest.approx(1.45)
 
     # 6. Outer exception fallback on GET /api/colab/quota redacts sensitive tokens
     async def boom_quota(_cfg, *, force: bool = False):
@@ -1041,4 +1086,431 @@ def test_observed_gpu_rates_guard_quota_epoch_and_route_redaction(
         assert body["available"] is False
         assert "ya29.LEAKED_ROUTE_TOKEN" not in body["error"]
         assert "[REDACTED]" in body["error"]
+
+
+# ==============================================================================
+# 12. Review fixes: config invalidation, legacy fallback, transient whoami,
+#     gpu_hardware gates, probe_setup_error fallback, queued waiter epoch,
+#     running T4 vs A100 target, and stop-all orphan timeout
+# ==============================================================================
+
+
+def test_put_config_quota_invalidation_for_proxy_gpu_and_unrelated(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    seen_proxies: list[str] = []
+
+    async def tracking_fetch(cfg: AppConfig):
+        seen_proxies.append(cfg.proxy_url)
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 0,
+            "eligibleGpus": ["T4", "L4"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4000"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", tracking_fetch)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        cur_cfg = cfg_mod.load_config().model_dump()
+
+        # Prime cache
+        r1 = client.get("/api/colab/quota")
+        assert r1.status_code == 200 and r1.json()["available"] is True
+        assert len(seen_proxies) == 1
+
+        # Cached on non-force GET
+        r2 = client.get("/api/colab/quota")
+        assert r2.status_code == 200 and len(seen_proxies) == 1
+
+        # Change only proxy_url while keeping gpu_type identical -> invalidates quota cache
+        cur_cfg["proxy_url"] = "http://127.0.0.1:8899"
+        p1 = client.put("/api/config", json=cur_cfg, headers=HDRS)
+        assert p1.status_code == 200
+        r3 = client.get("/api/colab/quota")
+        assert r3.status_code == 200 and len(seen_proxies) == 2
+        assert seen_proxies[-1] == "http://127.0.0.1:8899"
+
+        # Change unrelated field (download_dir / music_dir) -> keeps quota cache intact
+        cur_cfg["folders"]["music_dir"] = "music-v2"
+        p2 = client.put("/api/config", json=cur_cfg, headers=HDRS)
+        assert p2.status_code == 200
+        r4 = client.get("/api/colab/quota")
+        assert r4.status_code == 200 and len(seen_proxies) == 2
+
+        # Change gpu_type -> invalidates quota cache
+        cur_cfg["gpu_type"] = "L4"
+        p3 = client.put("/api/config", json=cur_cfg, headers=HDRS)
+        assert p3.status_code == 200
+        r5 = client.get("/api/colab/quota")
+        assert r5.status_code == 200 and len(seen_proxies) == 3
+        assert r5.json()["target_gpu"] == "L4"
+
+
+def test_probe_keyring_error_falls_back_to_legacy_and_never_writes_keyring(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+
+    colab: ColabManager = isolated_env["colab"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    cfg = cfg_mod.load_config().model_copy(update={"proxy_url": ""})
+    legacy_file = tmp_path / "legacy_creds.json"
+    legacy_file.write_text('{"token": "legacy-tok", "refresh_token": "legacy-rt"}', encoding="utf-8")
+
+    stub_pkg = tmp_path / "stub_legacy_site"
+    (stub_pkg / "colab_cli").mkdir(parents=True)
+    (stub_pkg / "google" / "auth" / "transport").mkdir(parents=True)
+    (stub_pkg / "google" / "oauth2").mkdir(parents=True)
+    (stub_pkg / "colab_cli" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "colab_cli" / "auth.py").write_text(
+        f"LEGACY_TOKEN_PATH = {json.dumps(str(legacy_file))}\n"
+        "def _get_token_from_keyring():\n"
+        "    raise RuntimeError('keyring backend locked')\n"
+        "def _save_token_to_keyring(_v):\n"
+        "    raise AssertionError('probe must never write back to keyring')\n",
+        encoding="utf-8",
+    )
+    (stub_pkg / "colab_cli" / "client.py").write_text(
+        "TUN_ENDPOINT = '/tun/m'\nclass Prod:\n    domain = 'https://colab.research.google.com'\n",
+        encoding="utf-8",
+    )
+    (stub_pkg / "google" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "google" / "auth" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "google" / "auth" / "transport" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "google" / "auth" / "transport" / "requests.py").write_text(
+        "class Request: pass\n"
+        "class _Resp:\n"
+        "    ok = True\n    status_code = 200\n    reason = 'OK'\n"
+        "    text = '{\"currentBalance\": 0, \"consumptionRateHourly\": 0, \"assignmentsCount\": 0, \"eligibleGpus\": [\"T4\"]}'\n"
+        "class AuthorizedSession:\n"
+        "    def __init__(self, creds):\n        assert creds.valid is True\n"
+        "    def get(self, *_a, **_kw):\n        return _Resp()\n",
+        encoding="utf-8",
+    )
+    (stub_pkg / "google" / "oauth2" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_pkg / "google" / "oauth2" / "credentials.py").write_text(
+        "class Credentials:\n"
+        "    def __init__(self):\n"
+        "        self.valid = False\n        self.expired = True\n        self.refresh_token = 'legacy-rt'\n"
+        "    def refresh(self, _req):\n        self.valid = True\n"
+        "    def to_json(self):\n        return '{\"token\": \"refreshed\"}'\n"
+        "    @classmethod\n    def from_authorized_user_info(cls, _info):\n        return cls()\n"
+        "    @classmethod\n    def from_authorized_user_file(cls, _path):\n        return cls()\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONPATH", str(stub_pkg))
+    monkeypatch.setattr(colab, "_resolve_colab_python", lambda _cfg=None: asyncio.sleep(0, result=sys.executable))
+
+    # Keyring failed + valid legacy file -> succeeds without calling _save_token_to_keyring
+    raw = asyncio.run(colab._fetch_raw_ccu_info(cfg))
+    assert raw["eligibleGpus"] == ["T4"]
+
+    # Keyring failed + no legacy file -> raises probe failure (not _ColabNotLoggedInError)
+    legacy_file.unlink()
+    with pytest.raises(RuntimeError, match="keyring backend locked"):
+        asyncio.run(colab._fetch_raw_ccu_info(cfg))
+
+
+def test_transient_whoami_failure_does_not_block_forced_quota_probe(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    colab._last_failed_status = (
+        time.time(),
+        {"installed": True, "logged_in": False, "error": "transient network hiccup"},
+    )
+    assert colab._is_known_logged_out() is False
+
+    called = {"n": 0}
+
+    async def fake_fetch(_cfg):
+        called["n"] += 1
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 0,
+            "eligibleGpus": ["T4"],
+            "freeCcuQuotaInfo": {"remainingTokens": "2000"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", fake_fetch)
+    res = asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert res["available"] is True
+    assert called["n"] == 1
+
+
+def test_probe_setup_error_clears_python_cache_and_falls_back_while_not_logged_in_does_not(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+
+    colab: ColabManager = isolated_env["colab"]
+    tmp_path: Path = isolated_env["tmp_path"]
+    cfg = cfg_mod.load_config().model_copy(update={"proxy_url": ""})
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    # Case A: python exists, imports fail with ModuleNotFoundError -> probe_setup_error -> fallback to `colab usage`
+    stub_missing = tmp_path / "stub_missing_site"
+    stub_missing.mkdir(parents=True)
+    (stub_missing / "colab_cli.py").write_text("raise ModuleNotFoundError('No module named colab_cli')\n", encoding="utf-8")
+
+    monkeypatch.setenv("PYTHONPATH", str(stub_missing))
+    colab._colab_python_cache = sys.executable
+    monkeypatch.setattr(colab, "_resolve_colab_python", lambda _cfg=None: asyncio.sleep(0, result=sys.executable))
+
+    usage_calls = {"n": 0}
+
+    async def fake_usage(_cfg, args, **_kw):
+        usage_calls["n"] += 1
+        assert args == ["usage"]
+        return 0, "Current balance: 10.00 compute units\nUsage rate: 2.00/hr\nActive assignments: 1\n"
+
+    monkeypatch.setattr(colab, "_run_simple", fake_usage)
+    raw = asyncio.run(colab._fetch_raw_ccu_info(cfg))
+    assert raw["_source"] == "colab_usage_cli"
+    assert usage_calls["n"] == 1
+    assert colab._colab_python_cache is None
+
+    # Case B: spawn FileNotFoundError -> clears cache & falls back to `colab usage`
+    colab._colab_python_cache = str(tmp_path / "missing_python.exe")
+    monkeypatch.setattr(
+        colab,
+        "_resolve_colab_python",
+        lambda _cfg=None: asyncio.sleep(0, result=str(tmp_path / "missing_python.exe")),
+    )
+    raw2 = asyncio.run(colab._fetch_raw_ccu_info(cfg))
+    assert raw2["_source"] == "colab_usage_cli"
+    assert usage_calls["n"] == 2
+    assert colab._colab_python_cache is None
+
+    # Case C: genuine `not_logged_in` must NOT fall back to `colab usage`
+    stub_logged_out = tmp_path / "stub_logged_out_site"
+    (stub_logged_out / "colab_cli").mkdir(parents=True)
+    (stub_logged_out / "google" / "auth" / "transport").mkdir(parents=True)
+    (stub_logged_out / "google" / "oauth2").mkdir(parents=True)
+    (stub_logged_out / "colab_cli" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_logged_out / "colab_cli" / "auth.py").write_text(
+        "LEGACY_TOKEN_PATH = '/nonexistent_missing'\n"
+        "def _get_token_from_keyring():\n    return None\n",
+        encoding="utf-8",
+    )
+    (stub_logged_out / "colab_cli" / "client.py").write_text("TUN_ENDPOINT='/tun/m'\nclass Prod:\n    domain='https://x'\n", encoding="utf-8")
+    (stub_logged_out / "google" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_logged_out / "google" / "auth" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_logged_out / "google" / "auth" / "transport" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_logged_out / "google" / "auth" / "transport" / "requests.py").write_text("class AuthorizedSession: pass\nclass Request: pass\n", encoding="utf-8")
+    (stub_logged_out / "google" / "oauth2" / "__init__.py").write_text("", encoding="utf-8")
+    (stub_logged_out / "google" / "oauth2" / "credentials.py").write_text("class Credentials: pass\n", encoding="utf-8")
+
+    monkeypatch.setenv("PYTHONPATH", str(stub_logged_out))
+    monkeypatch.setattr(colab, "_resolve_colab_python", lambda _cfg=None: asyncio.sleep(0, result=sys.executable))
+    q_logged_out = asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert q_logged_out["available"] is False
+    assert q_logged_out["reason"] == "not_logged_in"
+    assert usage_calls["n"] == 2
+
+
+def test_resolve_active_gpu_hardware_gates_block_stale_synthetic_and_orphan(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg = cfg_mod.load_config()
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    async def gpu_sample(_cfg):
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 1.6,
+            "assignmentsCount": 1,
+            "eligibleGpus": ["T4"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4000"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", gpu_sample)
+
+    # Stale snapshot (> 60s old)
+    colab.gpu_active = True
+    colab.orphan_endpoints = []
+    colab._status_cache_is_synthetic = False
+    colab._status_cache = (time.time() - 65.0, {"logged_in": True, "session_active": True, "session_hardware": "T4"})
+    asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert "T4" not in colab._observed_gpu_rates
+
+    # Synthetic snapshot
+    colab._status_cache = (time.time(), {"logged_in": True, "session_active": True, "session_hardware": "T4"})
+    colab._status_cache_is_synthetic = True
+    asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert "T4" not in colab._observed_gpu_rates
+
+    # Orphans present
+    colab._status_cache_is_synthetic = False
+    colab.orphan_endpoints = [{"endpoint": "m-s-orphan", "hardware": "L4"}]
+    asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert "T4" not in colab._observed_gpu_rates
+
+    # gpu_active is False
+    colab.orphan_endpoints = []
+    colab.gpu_active = False
+    asyncio.run(colab.get_quota_info(cfg, force=True))
+    assert "T4" not in colab._observed_gpu_rates
+    assert "observed_gpu_rates" not in reaper_mod.read_gpu_state()
+
+
+def test_queued_lock_waiter_with_old_config_rejected_after_invalidation(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    old_cfg = cfg_mod.load_config().model_copy(update={"proxy_url": "http://127.0.0.1:7001"})
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+
+    first_entered = asyncio.Event()
+    first_release = asyncio.Event()
+    probed_proxies: list[str] = []
+
+    async def gated_fetch(cfg: AppConfig):
+        probed_proxies.append(cfg.proxy_url)
+        if len(probed_proxies) == 1:
+            first_entered.set()
+            await first_release.wait()
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 0,
+            "eligibleGpus": ["T4"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4000"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", gated_fetch)
+
+    async def run_waiter_race() -> None:
+        t1 = asyncio.create_task(colab.get_quota_info(old_cfg, force=True))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+        # Waiter captures epoch BEFORE waiting on _quota_probe_lock
+        t2 = asyncio.create_task(colab.get_quota_info(old_cfg, force=True))
+        await asyncio.sleep(0.05)
+
+        # Config changes (invalidate_quota_cache bumps _quota_epoch)
+        colab.invalidate_quota_cache()
+        first_release.set()
+
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert r1["available"] is False and r1["reason"] == "stale"
+        assert r2["available"] is False and r2["reason"] == "stale"
+        # Waiter must reject immediately on acquiring lock without probing with old_cfg
+        assert len(probed_proxies) == 1
+        assert colab._quota_cache is None
+
+    asyncio.run(run_waiter_race())
+
+
+def test_running_t4_with_ineligible_target_gpu_a100_keeps_running_estimate(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    cfg_a100 = cfg_mod.load_config().model_copy(update={"gpu_type": "A100"})
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    colab.gpu_active = True
+    colab.orphan_endpoints = []
+    colab._status_cache_is_synthetic = False
+    colab._status_cache = (
+        time.time(),
+        {"logged_in": True, "session_active": True, "session_hardware": "T4"},
+    )
+
+    # Case A: live consumption rate > 0
+    async def running_live(_cfg):
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 1.5,
+            "assignmentsCount": 1,
+            "eligibleGpus": ["T4"],
+            "ineligibleGpus": ["L4", "A100", "H100"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4500"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", running_live)
+    q_live = asyncio.run(colab.get_quota_info(cfg_a100, force=True))
+    assert q_live["tier"] == "free"
+    assert q_live["target_gpu"] == "A100"
+    assert q_live["target_gpu_eligible"] is False
+    assert q_live["estimate_mode"] == "live"
+    assert q_live["estimated_hours"] == pytest.approx(3.0)
+
+    # Case B: consumption rate still 0 right after startup, falls back to running T4 rate (1.5 observed above)
+    async def running_zero_rate(_cfg):
+        return {
+            "currentBalance": 0,
+            "consumptionRateHourly": 0,
+            "assignmentsCount": 1,
+            "eligibleGpus": ["T4"],
+            "ineligibleGpus": ["L4", "A100", "H100"],
+            "freeCcuQuotaInfo": {"remainingTokens": "4500"},
+        }
+
+    monkeypatch.setattr(colab, "_fetch_raw_ccu_info", running_zero_rate)
+    q_startup = asyncio.run(colab.get_quota_info(cfg_a100, force=True))
+    assert q_startup["tier"] == "free"
+    assert q_startup["target_gpu"] == "A100"
+    assert q_startup["target_gpu_eligible"] is False
+    assert q_startup["estimate_mode"] == "observed_rate"
+    assert q_startup["estimate_rate_used"] == pytest.approx(1.5)
+    assert q_startup["estimated_hours"] == pytest.approx(3.0)
+
+
+def test_stop_all_orphan_timeout_clears_caches_emits_refresh_and_returns_504(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    colab: ColabManager = isolated_env["colab"]
+    hub: LogHub = isolated_env["hub"]
+    monkeypatch.setattr(colab, "is_installed", lambda: True)
+    monkeypatch.setattr(colab, "_resolve_colab_bin", lambda: "colab")
+
+    colab.drive_mounted = True
+    colab.orphan_endpoints = [
+        {"endpoint": "m-s-orphan-1", "hardware": "T4"},
+        {"endpoint": "m-s-orphan-2", "hardware": "L4"},
+    ]
+    colab._status_cache = (time.time(), {"logged_in": True, "session_active": True, "session_hardware": "T4"})
+    colab._quota_cache = (time.time(), {"available": True, "tier": "free", "target_gpu": "T4"})
+
+    events: list[str] = []
+    orig_emit = hub.emit_event
+    monkeypatch.setattr(hub, "emit_event", lambda name, data: (events.append(name), orig_emit(name, data)))
+
+    stopped_eps: list[str] = []
+
+    async def fake_stop_run(_cfg, args, **_kw):
+        if args == ["stop", "--all"]:
+            return 0, "Stopped managed sessions"
+        if args == ["sessions"]:
+            return 0, "[?] m-s-orphan-1 | Hardware: T4\n[?] m-s-orphan-2 | Hardware: L4"
+        if args[:2] == ["stop", "-s"]:
+            ep = args[2]
+            stopped_eps.append(ep)
+            if ep == "m-s-orphan-1":
+                raise TimeoutError("orphan stop timed out")
+            return 0, f"Stopped {ep}"
+        return 0, ""
+
+    monkeypatch.setattr(colab, "_run_simple", fake_stop_run)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/session/stop?stop_all=true", headers=HDRS)
+        assert r.status_code == 504
+        assert stopped_eps == ["m-s-orphan-1", "m-s-orphan-2"]
+        assert colab._quota_cache is None
+        assert colab._status_cache is None
+        assert colab.drive_mounted is False
+        assert colab.orphan_detected is True
+        assert [x["endpoint"] for x in colab.orphan_endpoints] == ["m-s-orphan-1"]
+        assert "status_refresh" in events
 

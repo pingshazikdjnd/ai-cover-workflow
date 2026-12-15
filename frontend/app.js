@@ -1245,7 +1245,8 @@ function buildQuotaTooltip(status, quota, mismatch) {
 
   if (quota.target_gpu_eligible === false) {
     lines.push(`目标 GPU (${targetGpu})：当前账号不可申请`);
-  } else if (quota.estimated_hours != null) {
+  }
+  if (quota.estimated_hours != null) {
     lines.push(
       quota.estimated_hours <= 0
         ? "预计可用时长：0 分钟（额度已耗尽）"
@@ -1323,20 +1324,22 @@ function renderQuotaPills() {
   const colabInstalled = status?.installed !== false;
   const colabChecking = colabInstalled && !!status?.checking;
   const colabErr = colabInstalled && !colabChecking && !status?.logged_in && !!status?.error;
-  const isQuotaExhausted = Boolean(
-    status?.logged_in && quota?.available && (quota.tier === "exhausted" || quota.target_gpu_eligible === false)
+  const hasQuota = Boolean(status?.logged_in && quota?.available);
+  const isBalanceExhausted = Boolean(
+    hasQuota && (quota.tier === "exhausted" || (quota.effective_cu != null && quota.effective_cu <= 0))
   );
+  const isTargetGpuIneligible = Boolean(hasQuota && quota.target_gpu_eligible === false);
   const isQuotaLow = Boolean(
-    status?.logged_in
-    && quota?.available
+    hasQuota
     && quota.estimated_hours != null
     && quota.estimated_hours >= 0
     && quota.estimated_hours < 0.5
   );
-  const quotaWarn = isQuotaExhausted || isQuotaLow;
+  const accountWarn = isBalanceExhausted || isTargetGpuIneligible || isQuotaLow;
+  const sessionWarn = isBalanceExhausted || isQuotaLow;
 
   $("accountDot").className = status?.logged_in
-    ? ((mismatch || quotaWarn) ? "dot dot-warn" : "dot dot-ok")
+    ? ((mismatch || accountWarn) ? "dot dot-warn" : "dot dot-ok")
     : colabChecking
       ? "dot dot-warn"
       : "dot dot-err";
@@ -1352,7 +1355,7 @@ function renderQuotaPills() {
           : "Colab 未登录";
 
   if (status?.logged_in && !status?.session_active && quota?.available) {
-    if (isQuotaExhausted) {
+    if (isBalanceExhausted || isTargetGpuIneligible) {
       accountTxt += " · GPU 额度不足";
     } else if (quota.tier === "paid") {
       accountTxt += ` · ${Number(quota.balance_cu || 0).toFixed(1)} CU`;
@@ -1367,7 +1370,7 @@ function renderQuotaPills() {
   $("accountPill").title = status?.logged_in
     ? buildQuotaTooltip(status, quota, mismatch)
     : accountTxt;
-  $("accountPill").classList.toggle("pill-warn-box", mismatch || quotaWarn);
+  $("accountPill").classList.toggle("pill-warn-box", mismatch || accountWarn);
   $("accountPill").classList.toggle("pill-clickable", !!status?.logged_in && !colabChecking);
 
   const hw = (status?.session_hardware || "").toUpperCase();
@@ -1379,16 +1382,16 @@ function renderQuotaPills() {
     } else {
       let sessTxt = `${hw || "GPU"} 运行中${status.drive_mounted ? " · 已挂盘" : ""}`;
       if (quota?.available) {
-        if (isQuotaExhausted) {
+        if (isBalanceExhausted) {
           sessTxt += " · GPU 额度耗尽";
         } else if (quota.estimated_hours != null && quota.estimated_hours > 0) {
           const dur = formatQuotaDurationShort(quota.estimated_hours);
           sessTxt += quota.estimate_mode === "live" ? ` · 剩约 ${dur}` : ` · 约剩 ${dur}`;
         }
       }
-      $("sessionDot").className = quotaWarn ? "dot dot-warn" : "dot dot-ok";
+      $("sessionDot").className = sessionWarn ? "dot dot-warn" : "dot dot-ok";
       $("sessionText").textContent = sessTxt;
-      $("sessionPill").classList.toggle("pill-warn-box", quotaWarn);
+      $("sessionPill").classList.toggle("pill-warn-box", sessionWarn);
     }
   } else {
     $("sessionDot").className = "dot dot-muted";

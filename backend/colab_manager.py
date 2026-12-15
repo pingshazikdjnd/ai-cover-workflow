@@ -177,22 +177,28 @@ _CCU_PROBE_SCRIPT = (
     "    from google.auth.transport.requests import AuthorizedSession, Request\n"
     "    from google.oauth2.credentials import Credentials\n"
     "    from colab_cli import auth, client\n"
+    "except (ImportError, ModuleNotFoundError) as exc:\n"
+    "    print(json.dumps({'ok': False, 'reason': 'probe_setup_error', 'error': _redact(exc)}, ensure_ascii=False))\n"
+    "    sys.exit(0)\n"
+    "try:\n"
     "    creds = None\n"
-    "    tok_json = auth._get_token_from_keyring()\n"
-    "    if tok_json:\n"
-    "        creds = Credentials.from_authorized_user_info(json.loads(tok_json))\n"
-    "    elif os.path.exists(auth.LEGACY_TOKEN_PATH):\n"
+    "    keyring_err = None\n"
+    "    try:\n"
+    "        tok_json = auth._get_token_from_keyring()\n"
+    "        if tok_json:\n"
+    "            creds = Credentials.from_authorized_user_info(json.loads(tok_json))\n"
+    "    except Exception as exc:\n"
+    "        keyring_err = exc\n"
+    "    if not creds and os.path.exists(auth.LEGACY_TOKEN_PATH):\n"
     "        creds = Credentials.from_authorized_user_file(auth.LEGACY_TOKEN_PATH)\n"
     "    if not creds:\n"
+    "        if keyring_err is not None:\n"
+    "            raise keyring_err\n"
     "        print(json.dumps({'ok': False, 'reason': 'not_logged_in', 'error': '尚未登录 Colab 账号'}, ensure_ascii=False))\n"
     "        sys.exit(0)\n"
     "    if not creds.valid:\n"
     "        if creds.expired and creds.refresh_token:\n"
     "            creds.refresh(Request())\n"
-    "            try:\n"
-    "                auth._save_token_to_keyring(creds.to_json())\n"
-    "            except Exception:\n"
-    "                pass\n"
     "        else:\n"
     "            print(json.dumps({'ok': False, 'reason': 'not_logged_in', 'error': 'Colab 登录凭据已失效'}, ensure_ascii=False))\n"
     "            sys.exit(0)\n"
@@ -1217,8 +1223,6 @@ class ColabManager:
         candidates: list[tuple[float, bool]] = []
         if self._status_cache and (now - self._status_cache[0]) < 60.0:
             candidates.append((self._status_cache[0], bool(self._status_cache[1].get("logged_in"))))
-        if self._last_failed_status and (now - self._last_failed_status[0]) < 15.0:
-            candidates.append((self._last_failed_status[0], False))
         if self._last_sessions_warn and (now - self._last_sessions_warn[0]) < 15.0:
             candidates.append((self._last_sessions_warn[0], bool(self._last_sessions_warn[1].get("logged_in"))))
         if not candidates:
@@ -1268,7 +1272,13 @@ class ColabManager:
             pass
 
     def _resolve_active_gpu_hardware(self) -> str:
-        if self._status_cache:
+        if (
+            self._status_cache
+            and (time.time() - self._status_cache[0]) < 60.0
+            and not self._status_cache_is_synthetic
+            and self.gpu_active
+            and not self.orphan_endpoints
+        ):
             cached = self._status_cache[1]
             if cached.get("session_active"):
                 hw = str(cached.get("session_hardware") or "").strip().upper()
@@ -1379,16 +1389,21 @@ class ColabManager:
         if not py_exe:
             return await self._fetch_usage_cli_fallback(cfg)
 
-        proc = await asyncio.create_subprocess_exec(
-            py_exe,
-            "-c",
-            _CCU_PROBE_SCRIPT,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=self._build_env(cfg),
-            limit=SUBPROC_LIMIT,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                py_exe,
+                "-c",
+                _CCU_PROBE_SCRIPT,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._build_env(cfg),
+                limit=SUBPROC_LIMIT,
+            )
+        except (FileNotFoundError, OSError):
+            self._colab_python_cache = None
+            return await self._fetch_usage_cli_fallback(cfg)
+
         self._live_procs.add(proc)
         lines: list[str] = []
 
@@ -1433,6 +1448,9 @@ class ColabManager:
 
         reason = str(parsed_obj.get("reason") or "")
         err_msg = _redact_sensitive_text(str(parsed_obj.get("error") or "获取 Colab 配额失败"))
+        if reason == "probe_setup_error":
+            self._colab_python_cache = None
+            return await self._fetch_usage_cli_fallback(cfg)
         if reason == "not_logged_in":
             raise _ColabNotLoggedInError(err_msg)
         raise RuntimeError(err_msg)
@@ -1481,17 +1499,23 @@ class ColabManager:
         else:
             effective_cu = None
 
-        if assignments_count == 1 and consumption_rate >= 0.3:
-            active_hw = self._resolve_active_gpu_hardware()
-            if active_hw:
-                self._record_observed_gpu_rate(active_hw, consumption_rate)
+        active_hw = self._resolve_active_gpu_hardware()
+        if assignments_count == 1 and consumption_rate >= 0.3 and active_hw:
+            self._record_observed_gpu_rate(active_hw, consumption_rate)
+
+        active_hw_usable = bool(active_hw and (active_hw not in ineligible_gpus))
+        has_running_session = (consumption_rate > 0) or active_hw_usable
 
         estimated_hours: Optional[float] = None
         estimate_mode = "none"
         estimate_rate_used: Optional[float] = None
 
-        if target_gpu_eligible is False or (effective_cu is not None and effective_cu <= 0):
-            estimated_hours = 0.0 if ((effective_cu is not None and effective_cu <= 0) or balance_cu <= 0) else None
+        if effective_cu is not None and effective_cu <= 0:
+            estimated_hours = 0.0
+            estimate_mode = "none"
+            estimate_rate_used = None
+        elif target_gpu_eligible is False and not has_running_session:
+            estimated_hours = 0.0 if balance_cu <= 0 else None
             estimate_mode = "none"
             estimate_rate_used = None
         elif effective_cu is not None and effective_cu > 0:
@@ -1499,27 +1523,31 @@ class ColabManager:
                 estimate_mode = "live"
                 estimate_rate_used = consumption_rate
                 estimated_hours = round(effective_cu / consumption_rate, 4)
-            elif target_gpu != "CPU":
-                obs_rate = self._get_observed_gpu_rate(target_gpu)
-                if obs_rate is not None and obs_rate > 0:
-                    estimate_mode = "observed_rate"
-                    estimate_rate_used = obs_rate
-                    estimated_hours = round(effective_cu / obs_rate, 4)
-                elif target_gpu in DEFAULT_GPU_HOURLY_RATES:
-                    def_rate = DEFAULT_GPU_HOURLY_RATES[target_gpu]
-                    estimate_mode = "default_rate"
-                    estimate_rate_used = def_rate
-                    estimated_hours = round(effective_cu / def_rate, 4)
+            else:
+                rate_gpu = active_hw if active_hw_usable else (target_gpu if target_gpu != "CPU" else "")
+                if rate_gpu:
+                    obs_rate = self._get_observed_gpu_rate(rate_gpu)
+                    if obs_rate is not None and obs_rate > 0:
+                        estimate_mode = "observed_rate"
+                        estimate_rate_used = obs_rate
+                        estimated_hours = round(effective_cu / obs_rate, 4)
+                    elif rate_gpu in DEFAULT_GPU_HOURLY_RATES:
+                        def_rate = DEFAULT_GPU_HOURLY_RATES[rate_gpu]
+                        estimate_mode = "default_rate"
+                        estimate_rate_used = def_rate
+                        estimated_hours = round(effective_cu / def_rate, 4)
 
         if balance_cu > 0:
             tier = "paid"
-        elif target_gpu_eligible is False:
+        elif effective_cu is not None and effective_cu <= 0:
+            tier = "exhausted"
+        elif target_gpu_eligible is False and not has_running_session:
             tier = "exhausted"
         elif effective_cu is not None:
-            tier = "exhausted" if effective_cu <= 0 else "free"
+            tier = "free"
         elif raw.get("_source") == "colab_usage_cli":
             tier = "unknown"
-        elif target_gpu_eligible is True or assignments_count > 0 or consumption_rate > 0:
+        elif has_running_session or target_gpu_eligible is True or assignments_count > 0:
             tier = "free"
         else:
             tier = "unknown"
@@ -1568,7 +1596,15 @@ class ColabManager:
                 if self._quota_cache[1].get("target_gpu") == target_gpu:
                     return self._copy_quota_payload(self._quota_cache[1])
 
+        epoch = self._quota_epoch
         async with self._quota_probe_lock:
+            if epoch != self._quota_epoch:
+                return self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="stale",
+                    error="配额状态已变更，请重试",
+                )
+
             if not force:
                 cached = self._get_cached_quota_non_force(target_gpu)
                 if cached is not None:
@@ -1584,7 +1620,6 @@ class ColabManager:
                     error="尚未登录 Colab 账号",
                 )
 
-            epoch = self._quota_epoch
             try:
                 if self._status_probe_lock.locked():
                     try:
@@ -1594,27 +1629,50 @@ class ColabManager:
                             return self._copy_quota_payload(self._quota_cache[1])
                     else:
                         self._status_probe_lock.release()
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
                 raw = await self._fetch_raw_ccu_info(cfg)
             except asyncio.CancelledError:
                 raise
             except _ColabNotLoggedInError as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
                 err_res = self._unavailable_quota_payload(
                     target_gpu=target_gpu,
                     reason="not_logged_in",
                     error=str(exc),
                 )
-                if epoch == self._quota_epoch:
-                    self._last_failed_quota = (time.time(), err_res)
+                self._last_failed_quota = (time.time(), err_res)
                 return self._copy_quota_payload(err_res)
             except Exception as exc:
+                if epoch != self._quota_epoch:
+                    return self._unavailable_quota_payload(
+                        target_gpu=target_gpu,
+                        reason="stale",
+                        error="配额状态已变更，请重试",
+                    )
                 err_res = self._unavailable_quota_payload(
                     target_gpu=target_gpu,
                     reason="probe_failed",
                     error=str(exc) or type(exc).__name__,
                 )
-                if epoch == self._quota_epoch:
-                    self._last_failed_quota = (time.time(), err_res)
+                self._last_failed_quota = (time.time(), err_res)
                 return self._copy_quota_payload(err_res)
+
+            if epoch != self._quota_epoch:
+                return self._unavailable_quota_payload(
+                    target_gpu=target_gpu,
+                    reason="stale",
+                    error="配额状态已变更，请重试",
+                )
 
             if not isinstance(raw, dict):
                 err_res = self._unavailable_quota_payload(
@@ -1622,14 +1680,12 @@ class ColabManager:
                     reason="probe_failed",
                     error="Colab 配额响应格式异常",
                 )
-                if epoch == self._quota_epoch:
-                    self._last_failed_quota = (time.time(), err_res)
+                self._last_failed_quota = (time.time(), err_res)
                 return self._copy_quota_payload(err_res)
 
             payload = self._build_quota_payload(raw, cfg)
-            if epoch == self._quota_epoch:
-                self._quota_cache = (time.time(), payload)
-                self._last_failed_quota = None
+            self._quota_cache = (time.time(), payload)
+            self._last_failed_quota = None
             return self._copy_quota_payload(payload)
 
     async def start_oauth_login(self, cfg: AppConfig, *, timeout: float = 300.0) -> dict[str, Any]:
@@ -1910,12 +1966,19 @@ class ColabManager:
 
         remaining_orphans: list[dict[str, str]] = []
         orphan_errs: list[str] = []
+        saw_orphan_timeout = False
         outputs: list[str] = [out.strip()] if (out or "").strip() else []
         for item in orphan_candidates:
             ep = (item.get("endpoint") or "").strip()
             if not ep:
                 continue
-            ep_rc, ep_out = await self._run_simple(cfg, ["stop", "-s", ep], timeout=30.0, stream_logs=True)
+            try:
+                ep_rc, ep_out = await self._run_simple(cfg, ["stop", "-s", ep], timeout=30.0, stream_logs=True)
+            except TimeoutError as exc:
+                saw_orphan_timeout = True
+                remaining_orphans.append(item)
+                orphan_errs.append(f"{ep} (timeout): {exc}")
+                continue
             if _is_stopped_ok(ep_rc, ep_out):
                 if (ep_out or "").strip():
                     outputs.append(ep_out.strip())
@@ -1934,7 +1997,10 @@ class ColabManager:
             self.invalidate_quota_cache()
             self.hub.emit_event("status_refresh", {})
             details = "; ".join(orphan_errs) if orphan_errs else sessions_check_err
-            raise RuntimeError(f"释放全部 Colab 会话未完全成功: {details}")
+            err_msg = f"释放全部 Colab 会话未完全成功: {details}"
+            if saw_orphan_timeout:
+                raise TimeoutError(err_msg)
+            raise RuntimeError(err_msg)
 
         self.drive_mounted = False
         self.orphan_endpoints = []
