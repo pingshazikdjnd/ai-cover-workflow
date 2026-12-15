@@ -36,6 +36,7 @@ def write_gpu_state(
     session_name: Optional[str] = None,
     reaper_started_ts: Optional[float] = None,
     clear_reaper: bool = False,
+    observed_gpu_rates: Optional[dict[str, float]] = None,
 ) -> dict[str, Any]:
     """Atomically merges updates into GPU_STATE_PATH without touching .tmp_uploads."""
     path = cfg_mod.GPU_STATE_PATH
@@ -67,6 +68,20 @@ def write_gpu_state(
             cur["reaper_started_ts"] = float(reaper_started_ts)
         elif "reaper_started_ts" not in cur:
             cur["reaper_started_ts"] = 0.0
+
+        if observed_gpu_rates is not None:
+            existing_rates = cur.get("observed_gpu_rates")
+            merged_rates: dict[str, float] = {}
+            if isinstance(existing_rates, dict):
+                for k, v in existing_rates.items():
+                    if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                        merged_rates[k.strip().upper()] = float(v)
+            for k, v in observed_gpu_rates.items():
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    clean_k = k.strip().upper()
+                    if clean_k and clean_k != "CPU":
+                        merged_rates[clean_k] = float(v)
+            cur["observed_gpu_rates"] = merged_rates
 
         tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:

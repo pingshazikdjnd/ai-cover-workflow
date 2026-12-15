@@ -251,6 +251,15 @@ code {
   max-width: 300px;
 }
 
+.pill.pill-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.pill.pill-clickable:hover {
+  border-color: var(--border-strong);
+}
+
 .pill > span:last-child {
   min-width: 0;
   overflow: hidden;
