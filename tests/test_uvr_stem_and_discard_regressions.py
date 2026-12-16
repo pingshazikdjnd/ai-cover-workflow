@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import types
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 
@@ -14,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import config as cfg_mod
+from backend import drive_manager as dm_mod
 from backend import server as srv_mod
 from backend.config import AppConfig, UVRModelsConfig, normalize_uvr_stem_tag, validate_uvr_stem_tag
 from backend.drive_manager import DriveManager
@@ -33,6 +35,9 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cfg_file.write_text(json.dumps(orig_cfg.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", cfg_file)
+    rclone_conf = tmp_path / "rclone.conf"
+    monkeypatch.setattr(cfg_mod, "RCLONE_CONF", rclone_conf)
+    monkeypatch.setattr(dm_mod, "RCLONE_CONF", rclone_conf)
     monkeypatch.setattr(cfg_mod, "GPU_STATE_PATH", tmp_path / ".gpu_state.json")
     monkeypatch.setattr(cfg_mod, "GPU_REAPER_LOG_PATH", tmp_path / ".gpu_reaper.log")
     monkeypatch.setattr(cfg_mod, "DOWNLOADS_DIR", dl_dir)
@@ -884,6 +889,426 @@ def test_fail_fast_misspelled_tag_and_unknown_model_runtime_tag_error(tmp_path: 
     assert "Accompaniment" in joined_b
 
 
+def test_model_instance_released_before_empty_cache_on_success_and_tag_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    for scenario in ("success", "tag_rejection"):
+        sub_root = tmp_path / scenario
+        drive_root = sub_root / "MyDrive"
+        music_dir = drive_root / "music" / "b1"
+        music_dir.mkdir(parents=True, exist_ok=True)
+        (music_dir / "s1.wav").write_bytes(b"RIFF" + b"\x16" * 4096)
+
+        model_refs: list[weakref.ref] = []
+        cache_clear_released: list[bool] = []
+
+        class WeakModelObj:
+            def __init__(self) -> None:
+                self.primary_stem_name = "Vocals"
+                self.secondary_stem_name = "Instrumental"
+                self.model_data = {"training": {"instruments": ["Vocals", "Instrumental"]}}
+                self.output_single_stem = None
+
+        class TrackedSeparator:
+            def __init__(self, model_file_dir: str, output_dir: str, output_format: str, output_single_stem: Optional[str] = None) -> None:
+                self.output_dir = Path(output_dir)
+                self.output_format = output_format.lower()
+                self.output_single_stem = output_single_stem
+                self.model_instance: Any = None
+
+            def load_model(self, model_filename: str) -> None:
+                obj = WeakModelObj()
+                model_refs.append(weakref.ref(obj))
+                self.model_instance = obj
+
+            def separate(self, input_audio_path: str) -> list[str]:
+                stem = Path(input_audio_path).stem
+                f1 = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+                f1.write_bytes(b"RIFF" + b"\x17" * 4096)
+                return [str(f1)]
+
+        ns = _load_worker_ns(sub_root, monkeypatch, TrackedSeparator)
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda _idx: "MockGPU",
+            empty_cache=lambda: cache_clear_released.append(model_refs[-1]() is None),
+        )
+        monkeypatch.setattr(ns["torch"], "cuda", fake_cuda)
+
+        if scenario == "success":
+            res = ns["run_stage"](
+                stage_idx=1,
+                stage_title="S1",
+                model_filename="m1.ckpt",
+                drive_root=drive_root,
+                input_dir=music_dir,
+                outer_output_dir=drive_root / "Vocal and Instrumental Separation",
+                batch_output_dir=drive_root / "Vocal and Instrumental Separation" / "b1",
+                primary_tokens=("(vocals)", "(vocal)"),
+                output_format="WAV",
+                overwrite=False,
+                discard_filtered=True,
+                stem_tag="Vocals",
+            )
+            assert res["processed"] == 1
+        else:
+            with pytest.raises(RuntimeError, match=r"可用标签为 \['Vocals', 'Instrumental'\]"):
+                ns["run_stage"](
+                    stage_idx=1,
+                    stage_title="S1",
+                    model_filename="m1.ckpt",
+                    drive_root=drive_root,
+                    input_dir=music_dir,
+                    outer_output_dir=drive_root / "Vocal and Instrumental Separation",
+                    batch_output_dir=drive_root / "Vocal and Instrumental Separation" / "b1",
+                    primary_tokens=("(vocals)", "(vocal)"),
+                    output_format="WAV",
+                    overwrite=False,
+                    discard_filtered=True,
+                    stem_tag="voclas",
+                )
+
+        assert cache_clear_released == [True], f"{scenario}: model_instance was still alive during torch.cuda.empty_cache()"
+
+
+def test_vocal_alias_aligns_to_vocals_and_sets_output_single_stem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    (music_dir / "s1.wav").write_bytes(b"RIFF" + b"\x18" * 4096)
+
+    seen_single_stems: list[tuple[Any, Any]] = []
+
+    class VocalsAliasSeparator:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str, output_single_stem: Optional[str] = None) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.output_single_stem = output_single_stem
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+                output_single_stem=self.output_single_stem,
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            seen_single_stems.append((self.output_single_stem, self.model_instance.output_single_stem))
+            stem = Path(input_audio_path).stem
+            f1 = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+            f1.write_bytes(b"RIFF" + b"\x19" * 4096)
+            return [str(f1)]
+
+    job_cfg = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={"stage1_stem_tag": "Vocal", "stage1_discard_filtered": True},
+    )
+    job_cfg["stages"] = [1]
+    ns = _load_worker_ns(tmp_path, monkeypatch, VocalsAliasSeparator, job_cfg)
+    ns["_run_main"]()
+    assert seen_single_stems == [("Vocals", "Vocals")]
+    assert len(list((drive_root / "Vocal and Instrumental Separation" / "b1").glob("*.wav"))) == 1
+
+    # Misspelled "Voclas" is still rejected fast before separate()
+    with pytest.raises(RuntimeError, match=r"Voclas.*Vocals.*Instrumental"):
+        ns["run_stage"](
+            stage_idx=1,
+            stage_title="S1",
+            model_filename="m1.ckpt",
+            drive_root=drive_root,
+            input_dir=music_dir,
+            outer_output_dir=drive_root / "Vocal and Instrumental Separation",
+            batch_output_dir=drive_root / "Vocal and Instrumental Separation" / "b1",
+            primary_tokens=("(vocals)", "(vocal)"),
+            output_format="WAV",
+            overwrite=False,
+            discard_filtered=True,
+            stem_tag="Voclas",
+        )
+
+
+def test_overwrite_stem_tag_change_replaces_old_primary_and_preserves_grouping_and_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    vocal_outer = drive_root / "Vocal and Instrumental Separation"
+    vocal_batch = vocal_outer / "b1"
+    deharm_outer = drive_root / "De-harmony"
+    deharm_batch = deharm_outer / "b1"
+    derev_outer = drive_root / "De-reverb"
+    derev_batch = derev_outer / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    (music_dir / "Song.wav").write_bytes(b"RIFF" + b"\x20" * 4096)
+
+    stage2_inputs_seen: list[str] = []
+
+    class DualStemSep:
+        fail_on_live = False
+
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str, output_single_stem: Optional[str] = None) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.output_single_stem = output_single_stem
+            self.model_filename = ""
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_filename = model_filename
+            if "dereverb" in model_filename:
+                pair = ["dry", "reverb"] if "dry" in model_filename else ["noreverb", "reverb"]
+                self.model_instance = types.SimpleNamespace(
+                    primary_stem_name=pair[0],
+                    secondary_stem_name=pair[1],
+                    model_data={"training": {"instruments": pair}},
+                )
+            else:
+                self.model_instance = types.SimpleNamespace(
+                    primary_stem_name="Vocals",
+                    secondary_stem_name="Instrumental",
+                    model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+                )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            if "karaoke" in self.model_filename:
+                stage2_inputs_seen.append(input_audio_path)
+                stems = ["Vocals", "Instrumental"]
+            elif "dereverb" in self.model_filename:
+                stems = ["dry", "reverb"] if "dry" in self.model_filename else ["noreverb", "reverb"]
+            else:
+                stems = ["Vocals", "Instrumental"]
+            out = []
+            for st in stems:
+                f = self.output_dir / f"{stem}_({st})_m.{self.output_format}"
+                f.write_bytes(b"RIFF" + b"\x21" * 4096)
+                out.append(str(f))
+            return out
+
+    # Part A: Stage 1 Vocals -> change stage1_stem_tag="Instrumental" with overwrite=True
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage1_discard_filtered": True})
+    job_cfg["stages"] = [1]
+    ns = _load_worker_ns(tmp_path, monkeypatch, DualStemSep, job_cfg)
+    ns["_run_main"]()
+    assert [p.name for p in vocal_batch.glob("*.wav")] == ["Song_(Vocals)_m.wav"]
+
+    job_cfg2 = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={"stage1_stem_tag": "Instrumental", "stage1_discard_filtered": True, "stage2_discard_filtered": True},
+    )
+    job_cfg2["overwrite"] = True
+    job_cfg2["stages"] = [1, 2]
+    ns["_TEST_JOB_CFG_PATH"].write_text(json.dumps(job_cfg2, ensure_ascii=False), encoding="utf-8")
+    ns["_run_main"]()
+    assert [p.name for p in vocal_batch.glob("*.wav")] == ["Song_(Instrumental)_m.wav"]
+    assert len(stage2_inputs_seen) == 1
+    assert [p.name for p in deharm_batch.glob("*.wav")] == ["Song_(Instrumental)_m_(Vocals)_m.wav"]
+
+    # Part B: Stage 3 file moved to 女声/ -> change stage3_stem_tag="dry" with overwrite=True keeps 女声/ & replaces old file
+    female_dir = derev_batch / "女声"
+    female_dir.mkdir(parents=True, exist_ok=True)
+    old_female = female_dir / "Song_(Instrumental)_m_(Vocals)_m_(noreverb)_m.wav"
+    old_female.write_bytes(b"RIFF" + b"\x22" * 4096)
+
+    ns["run_stage"](
+        stage_idx=3,
+        stage_title="S3",
+        model_filename="dereverb_dry_model.ckpt",
+        drive_root=drive_root,
+        input_dir=deharm_batch,
+        outer_output_dir=derev_outer,
+        batch_output_dir=derev_batch,
+        primary_tokens=("(noreverb)", "(no reverb)", "(dry)"),
+        output_format="WAV",
+        overwrite=True,
+        extra_skip_dirs=[derev_batch / "男声", female_dir],
+        discard_filtered=True,
+        stem_tag="dry",
+        extra_prior_tags=("Instrumental",),
+    )
+    assert [p.name for p in female_dir.glob("*.wav")] == ["Song_(Instrumental)_m_(Vocals)_m_(dry)_m.wav"]
+    assert not old_female.exists()
+    assert list(derev_batch.glob("*.wav")) == []
+
+    # Part C: Sibling guard with Song.wav and Song_(Live).wav in same batch
+    sub_c = tmp_path / "sibling_guard"
+    drive_c = sub_c / "MyDrive"
+    music_c = drive_c / "music" / "b1"
+    vocal_outer_c = drive_c / "Vocal and Instrumental Separation"
+    vocal_batch_c = vocal_outer_c / "b1"
+    music_c.mkdir(parents=True, exist_ok=True)
+    vocal_batch_c.mkdir(parents=True, exist_ok=True)
+    (music_c / "Song.wav").write_bytes(b"RIFF" + b"\x23" * 4096)
+    (music_c / "Song_(Live).wav").write_bytes(b"RIFF" + b"\x24" * 4096)
+    (vocal_batch_c / "Song_(Vocals)_m.wav").write_bytes(b"RIFF" + b"\x25" * 4096)
+    (vocal_batch_c / "Song_(Live)_(Vocals)_m.wav").write_bytes(b"RIFF" + b"\x26" * 4096)
+
+    call_idx = {"n": 0}
+
+    class SiblingSep(DualStemSep):
+        def separate(self, input_audio_path: str) -> list[str]:
+            call_idx["n"] += 1
+            if call_idx["n"] == 2:
+                raise RuntimeError("simulated error on second song")
+            return super().separate(input_audio_path)
+
+    ns_c = _load_worker_ns(sub_c, monkeypatch, SiblingSep)
+    res_c = ns_c["run_stage"](
+        stage_idx=1,
+        stage_title="S1",
+        model_filename="m1.ckpt",
+        drive_root=drive_c,
+        input_dir=music_c,
+        outer_output_dir=vocal_outer_c,
+        batch_output_dir=vocal_batch_c,
+        primary_tokens=("(vocals)", "(vocal)"),
+        output_format="WAV",
+        overwrite=True,
+        discard_filtered=True,
+        stem_tag="Instrumental",
+    )
+    assert res_c["processed"] == 1
+    assert res_c["failed"] == 1
+    names_c = sorted(p.name for p in vocal_batch_c.glob("*.wav"))
+    assert names_c == ["Song_(Instrumental)_m.wav", "Song_(Live)_(Vocals)_m.wav"]
+
+
+def test_isolated_prior_tags_and_unique_compact_names_with_140A_songs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    vocal_outer = drive_root / "Vocal and Instrumental Separation"
+    vocal_batch = vocal_outer / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+
+    stem_plain = "A" * 140
+    stem_lead = ("A" * 140) + "_(Lead)"
+    (music_dir / f"{stem_plain}.wav").write_bytes(b"RIFF" + b"\x27" * 4096)
+    (music_dir / f"{stem_lead}.wav").write_bytes(b"RIFF" + b"\x28" * 4096)
+
+    class LongModelSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_filename = ""
+            self.model_instance = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_filename = model_filename
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            f1 = self.output_dir / f"{stem}_(Vocals)_{Path(self.model_filename).stem}.{self.output_format}"
+            f1.write_bytes(b"RIFF" + b"\x29" * 4096)
+            return [str(f1)]
+
+    job_cfg = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={
+            "stage1_vocal_model": "very_long_roformer_separation_model_name_v2_final.ckpt",
+            "stage2_stem_tag": "Lead",
+            "stage1_discard_filtered": True,
+        },
+    )
+    job_cfg["stages"] = [1]
+    ns = _load_worker_ns(tmp_path, monkeypatch, LongModelSep, job_cfg)
+    ns["_run_main"]()
+
+    s1_files = sorted(p.name for p in vocal_batch.glob("*.wav"))
+    assert len(s1_files) == 2
+    assert s1_files[0] != s1_files[1]
+
+    # Remove the _(Lead) song's compacted output and rerun with overwrite=False:
+    # must skip only the existing song (1 skipped, 1 processed), NOT misidentify both as complete!
+    lead_out_name = ns["safe_target_filename"](
+        f"{stem_lead}_(Vocals)_very_long_roformer_separation_model_name_v2_final.wav",
+        stem_lead,
+        1,
+        ("(vocals)", "(vocal)"),
+        True,
+        extra_prior_tags=(),
+    )
+    (vocal_batch / lead_out_name).unlink()
+    ns["_run_main"]()
+    summary = ns["run_stage"](
+        stage_idx=1,
+        stage_title="S1",
+        model_filename="very_long_roformer_separation_model_name_v2_final.ckpt",
+        drive_root=drive_root,
+        input_dir=music_dir,
+        outer_output_dir=vocal_outer,
+        batch_output_dir=vocal_batch,
+        primary_tokens=("(vocals)", "(vocal)"),
+        output_format="WAV",
+        overwrite=False,
+        discard_filtered=True,
+        extra_prior_tags=(),
+    )
+    assert summary["skipped"] == 2 and summary["processed"] == 0
+
+    (vocal_batch / lead_out_name).unlink()
+    partial_summary = ns["run_stage"](
+        stage_idx=1,
+        stage_title="S1",
+        model_filename="very_long_roformer_separation_model_name_v2_final.ckpt",
+        drive_root=drive_root,
+        input_dir=music_dir,
+        outer_output_dir=vocal_outer,
+        batch_output_dir=vocal_batch,
+        primary_tokens=("(vocals)", "(vocal)"),
+        output_format="WAV",
+        overwrite=False,
+        discard_filtered=True,
+        extra_prior_tags=(),
+    )
+    assert partial_summary["skipped"] == 1
+    assert partial_summary["processed"] == 1
+
+
+def test_run_main_calls_os_sync_when_stage2_fails_after_stage1_processed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    (music_dir / "s1.wav").write_bytes(b"RIFF" + b"\x30" * 4096)
+
+    class S1PassS2FailSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            f1 = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+            f1.write_bytes(b"RIFF" + b"\x31" * 4096)
+            return [str(f1)]
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage2_stem_tag": "voclas"})
+    job_cfg["stages"] = [1, 2]
+    ns = _load_worker_ns(tmp_path, monkeypatch, S1PassS2FailSep, job_cfg)
+    sync_calls: list[int] = []
+    monkeypatch.setattr(ns["os"], "sync", lambda: sync_calls.append(1), raising=False)
+
+    with pytest.raises(RuntimeError, match=r"voclas"):
+        ns["_run_main"]()
+
+    assert sync_calls == [1]
+
+
 # ==============================================================================
 # 6. 前端 HTML/CSS/JS 与 README 回归检查
 # ==============================================================================
@@ -961,6 +1386,7 @@ const getEl = (id) => {
 };
 
 let nextPutMode = "ok";
+let deferredPutGate = null;
 const putBodies = [];
 const toasts = [];
 const ctx = {
@@ -989,6 +1415,11 @@ const ctx = {
       }
       const norm = JSON.parse(JSON.stringify(body));
       norm.uvr.stage1_stem_tag = norm.uvr.stage1_stem_tag.replace(/^\((.*)\)$/, "$1");
+      if (deferredPutGate) {
+        const gate = deferredPutGate;
+        deferredPutGate = null;
+        await gate.promise;
+      }
       return { ok: true, status: 200, json: async () => ({ config: norm, has_rclone_client_secret: false, reauth_required: false }) };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -999,7 +1430,7 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
 
 (async () => {
   ctx.__state.uvrChoices = {
-    stage1: [{ id: "m1", label: "M1" }],
+    stage1: [{ id: "m1", label: "M1" }, { id: "m1-alt", label: "M1 Alt" }],
     stage2: [{ id: "m2", label: "M2" }],
     stage3: [{ id: "m3", label: "M3" }],
   };
@@ -1029,6 +1460,10 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   ctx.syncConfigToUI(true);
   ctx.bindEvents();
 
+  // Normal choices add NO extra fallback options
+  assert.strictEqual(getEl("selStage1Model").children.length, 2);
+  assert(!getEl("selStage1Model").children.some((o) => o.textContent.includes("当前配置")));
+
   // Failure on PUT /api/config must NOT mutate in-memory state.config
   getEl("inpStage1StemTag").value = "bad/tag";
   getEl("chkStage2DiscardFiltered").checked = true;
@@ -1045,8 +1480,9 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
     return true;
   });
 
-  // Success writes back normalized config & syncs UI
+  // Success preserves unrelated downloadDirInput draft & normalizes unchanged tag
   nextPutMode = "ok";
+  getEl("downloadDirInput").value = "D:\\Unsaved\\DownloadDraft";
   getEl("inpStage1StemTag").value = " (Vocals) ";
   getEl("chkStage3DiscardFiltered").checked = true;
   await ctx.saveUvrConfig();
@@ -1054,14 +1490,51 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   assert.strictEqual(getEl("inpStage1StemTag").value, "Vocals");
   assert.strictEqual(ctx.__state.config.uvr.stage3_discard_filtered, true);
   assert.strictEqual(getEl("chkStage3DiscardFiltered").checked, true);
+  assert.strictEqual(getEl("downloadDirInput").value, "D:\\Unsaved\\DownloadDraft");
 
-  // btnSaveSettings preserves pending UVR inputs
+  // In-flight edits made during pending PUT /api/config are preserved while unchanged controls get normalized
+  let releaseDeferred;
+  deferredPutGate = { promise: new Promise((resolve) => { releaseDeferred = resolve; }) };
+  getEl("inpStage1StemTag").value = " (Vocals) ";
+  getEl("inpStage2StemTag").value = "Lead";
+  getEl("chkStage2DiscardFiltered").checked = false;
+  getEl("selStage1Model").value = "m1";
+  const savePromise = ctx.saveUvrConfig();
+  // Wait one microtask so saveUvrConfig enters fetch await
+  await Promise.resolve();
+  getEl("inpStage2StemTag").value = "Backing";
+  getEl("chkStage2DiscardFiltered").checked = true;
+  getEl("selStage1Model").value = "m1-alt";
+  releaseDeferred();
+  await savePromise;
+  assert.strictEqual(getEl("inpStage1StemTag").value, "Vocals");
+  assert.strictEqual(getEl("inpStage2StemTag").value, "Backing");
+  assert.strictEqual(getEl("chkStage2DiscardFiltered").checked, true);
+  assert.strictEqual(getEl("selStage1Model").value, "m1-alt");
+
+  // btnSaveSettings preserves pending UVR inputs AND retains off-list custom model IDs in config.json
   getEl("inpStage2StemTag").value = "Lead";
   getEl("chkStage1DiscardFiltered").checked = true;
   await getEl("btnSaveSettings").onclick();
   const lastPut = putBodies[putBodies.length - 1];
   assert.strictEqual(lastPut.uvr.stage2_stem_tag, "Lead");
   assert.strictEqual(lastPut.uvr.stage1_discard_filtered, true);
+
+  ctx.__state.config.uvr.stage1_vocal_model = "custom_s1_experimental.ckpt";
+  ctx.__state.config.uvr.stage2_karaoke_model = "custom_s2_experimental.ckpt";
+  ctx.__state.config.uvr.stage3_dereverb_model = "custom_s3_experimental.ckpt";
+  ctx.syncConfigToUI(true);
+  assert.strictEqual(getEl("selStage1Model").value, "custom_s1_experimental.ckpt");
+  assert.strictEqual(getEl("selStage2Model").value, "custom_s2_experimental.ckpt");
+  assert.strictEqual(getEl("selStage3Model").value, "custom_s3_experimental.ckpt");
+  assert(getEl("selStage1Model").children.some((o) => o.value === "custom_s1_experimental.ckpt" && o.textContent.includes("当前配置")));
+  getEl("cfgProxy").value = "http://127.0.0.1:7890";
+  await getEl("btnSaveSettings").onclick();
+  const customPut = putBodies[putBodies.length - 1];
+  assert.strictEqual(customPut.proxy_url, "http://127.0.0.1:7890");
+  assert.strictEqual(customPut.uvr.stage1_vocal_model, "custom_s1_experimental.ckpt");
+  assert.strictEqual(customPut.uvr.stage2_karaoke_model, "custom_s2_experimental.ckpt");
+  assert.strictEqual(customPut.uvr.stage3_dereverb_model, "custom_s3_experimental.ckpt");
 
   console.log("JS_UVR_UI_OK");
 })().catch((e) => { console.error(e); process.exit(1); });

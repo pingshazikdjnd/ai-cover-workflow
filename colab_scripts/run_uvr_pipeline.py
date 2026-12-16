@@ -228,16 +228,28 @@ def _compact_base_prefix(
     suffix_tail: str,
     extra_prior_tags: tuple[str, ...] = (),
 ) -> str:
-    base = _extract_song_base(input_stem, extra_prior_tags=extra_prior_tags)
+    base = (
+        input_stem
+        if stage_idx == 1
+        else _extract_song_base(input_stem, extra_prior_tags=extra_prior_tags)
+    )
     tail_bytes = len(suffix_tail.encode("utf-8"))
     tail_chars = len(suffix_tail)
     avail_bytes = MAX_OUT_UTF8_BYTES - tail_bytes
     avail_chars = MAX_OUT_CHARS - tail_chars
-    if len(base.encode("utf-8")) <= avail_bytes and len(base) <= avail_chars:
+    if (
+        stage_idx == 1
+        and base == input_stem
+        and len(base.encode("utf-8")) <= avail_bytes
+        and len(base) <= avail_chars
+    ):
         return base
-    h6 = hashlib.md5(base.encode("utf-8")).hexdigest()[:6]
-    short = _truncate_utf8(base, max(24, avail_bytes - 7), max(12, avail_chars - 7))
-    return f"{short}_{h6}"
+    h6 = hashlib.md5(input_stem.encode("utf-8")).hexdigest()[:6]
+    display_base = re.sub(r"_[0-9a-f]{6}$", "", base) if stage_idx > 1 else base
+    if not display_base:
+        display_base = base
+    short = _truncate_utf8(display_base, max(24, avail_bytes - 7), max(12, avail_chars - 7))
+    return f"{short}_{h6}" if short else h6
 
 
 def safe_target_filename(
@@ -276,30 +288,48 @@ def _matches_stage_output(
     stage_idx: int,
     expected_ext: str | None = None,
     extra_prior_tags: tuple[str, ...] = (),
+    any_stem_tag: bool = False,
+    sibling_stems: set[str] | None = None,
 ) -> bool:
     p = Path(filename)
     if expected_ext is not None and p.suffix.lower() != expected_ext.lower():
         return False
+    if any_stem_tag and sibling_stems:
+        for sib in sibling_stems:
+            if len(sib) > len(input_stem) and filename.startswith(f"{sib}_("):
+                return False
     if filename.startswith(input_stem):
         rest = filename[len(input_stem):]
         leading_tag = _extract_leading_stem_tag(rest)
-        if leading_tag is not None:
-            if _stem_matches_tokens(leading_tag, primary_tokens):
+        if any_stem_tag:
+            rest_stem = p.stem[len(input_stem):] if p.stem.startswith(input_stem) else ""
+            if (
+                leading_tag is not None
+                and leading_tag.strip()
+                and re.match(r"^_\([^)]+\)(?:_.*)?$", rest_stem)
+            ):
                 return True
         else:
-            rest_low = rest.lower()
-            if rest_low.startswith("_(") and any(rest_low.startswith(f"_{tok}") for tok in primary_tokens):
-                return True
+            if leading_tag is not None:
+                if _stem_matches_tokens(leading_tag, primary_tokens):
+                    return True
+            else:
+                rest_low = rest.lower()
+                if rest_low.startswith("_(") and any(rest_low.startswith(f"_{tok}") for tok in primary_tokens):
+                    return True
     m_compact = re.search(rf"_\(([^)]+)\)_s{stage_idx}$", p.stem, re.IGNORECASE)
     if m_compact:
         raw_tag = m_compact.group(1)
-        if _stem_matches_tokens(raw_tag, primary_tokens):
+        tag_ok = bool(raw_tag.strip()) if any_stem_tag else _stem_matches_tokens(raw_tag, primary_tokens)
+        if tag_ok:
             tail = f"_({raw_tag})_s{stage_idx}{p.suffix}"
             compact_prefix = _compact_base_prefix(
                 input_stem, stage_idx, tail, extra_prior_tags=extra_prior_tags
             ).lower()
             if p.stem.lower() == f"{compact_prefix}_({raw_tag.lower()})_s{stage_idx}":
                 return True
+    if any_stem_tag:
+        return False
     stem_low = p.stem.lower()
     for tok in primary_tokens:
         tail = f"_{tok}_s{stage_idx}{p.suffix}"
@@ -318,6 +348,8 @@ def find_existing_outputs(
     stage_idx: int,
     expected_ext: str | None = None,
     extra_prior_tags: tuple[str, ...] = (),
+    any_stem_tag: bool = False,
+    sibling_stems: set[str] | None = None,
 ) -> list[Path]:
     found: list[Path] = []
     for d in check_dirs:
@@ -334,6 +366,8 @@ def find_existing_outputs(
                     stage_idx,
                     expected_ext=expected_ext,
                     extra_prior_tags=extra_prior_tags,
+                    any_stem_tag=any_stem_tag,
+                    sibling_stems=sibling_stems,
                 )
             ):
                 found.append(f)
@@ -439,6 +473,7 @@ def run_stage(
     failed_files: list[str] = []
     written_files: list[dict] = []
     outer_written_files: list[dict] = []
+    mi = None
     try:
         separator.load_model(model_filename=model_filename)
         model_stems, is_complete_known = _inspect_model_stems(separator)
@@ -449,14 +484,19 @@ def run_stage(
                 (s for s in model_stems if _norm_stem_key(s) == _norm_stem_key(cleaned_stem_tag)),
                 None,
             )
+            if matched_native is None:
+                matched_native = next(
+                    (s for s in model_stems if _stem_matches_tokens(s, primary_tokens)),
+                    None,
+                )
             if matched_native is not None:
                 if matched_native != cleaned_stem_tag:
                     log(f"[保留标签] 已自动对齐模型原生标签: {cleaned_stem_tag} -> {matched_native}")
-                    if discard_filtered:
-                        if hasattr(separator, "output_single_stem"):
-                            separator.output_single_stem = matched_native
-                        if mi is not None and hasattr(mi, "output_single_stem"):
-                            mi.output_single_stem = matched_native
+                if discard_filtered:
+                    if hasattr(separator, "output_single_stem"):
+                        separator.output_single_stem = matched_native
+                    if mi is not None and hasattr(mi, "output_single_stem"):
+                        mi.output_single_stem = matched_native
             elif is_complete_known:
                 raise RuntimeError(
                     f"当前模型不支持保留标签「{cleaned_stem_tag}」，可用标签为 {model_stems}，请检查「保留标签」设置"
@@ -478,6 +518,7 @@ def run_stage(
                 if mi is not None and hasattr(mi, "output_single_stem"):
                     mi.output_single_stem = matched_default
 
+        mi = None
         log(f"模型加载完成 ({time.time() - t0:.1f}s)，待处理 {len(todo)}/{len(inputs)} 首。")
 
         for idx, audio_path in enumerate(todo, start=1):
@@ -490,6 +531,7 @@ def run_stage(
 
             work_input: Path | None = None
             try:
+                sibling_stems = {p.stem for p in inputs if p.stem != audio_path.stem} if overwrite else None
                 existing_before = (
                     find_existing_outputs(
                         audio_path.stem,
@@ -498,6 +540,8 @@ def run_stage(
                         stage_idx,
                         expected_ext=None,
                         extra_prior_tags=extra_prior_tags,
+                        any_stem_tag=True,
+                        sibling_stems=sibling_stems,
                     )
                     if overwrite
                     else []
@@ -613,6 +657,7 @@ def run_stage(
                 if work_input is not None:
                     work_input.unlink(missing_ok=True)
     finally:
+        mi = None
         del separator
         gc.collect()
         if torch.cuda.is_available():
@@ -646,7 +691,9 @@ def _run_main() -> None:
     s1_stem_tag = _clean_stem_tag(str(uvr.get("stage1_stem_tag") or ""))
     s2_stem_tag = _clean_stem_tag(str(uvr.get("stage2_stem_tag") or ""))
     s3_stem_tag = _clean_stem_tag(str(uvr.get("stage3_stem_tag") or ""))
-    extra_prior_tags = tuple(dict.fromkeys(t for t in (s1_stem_tag, s2_stem_tag, s3_stem_tag) if t))
+    s1_prior_tags: tuple[str, ...] = ()
+    s2_prior_tags = tuple(t for t in (s1_stem_tag,) if t)
+    s3_prior_tags = tuple(dict.fromkeys(t for t in (s1_stem_tag, s2_stem_tag) if t))
 
     s1_tokens = _build_stage_primary_tokens(1, s1_stem_tag, ("(vocals)", "(vocal)"))
     s2_tokens = _build_stage_primary_tokens(2, s2_stem_tag, ("(vocals)", "(vocal)"))
@@ -667,93 +714,100 @@ def _run_main() -> None:
     derev_outer = root / folders["dereverb_dir"].strip("/")
     derev_batch = derev_outer / batch_name
 
-    summary = {}
-    if 1 in stages:
-        summary["stage1"] = run_stage(
-            stage_idx=1,
-            stage_title="人声 / 伴奏分离 (BS-Roformer-Viperx-1297)",
-            model_filename=uvr["stage1_vocal_model"],
-            drive_root=root,
-            input_dir=music_batch,
-            outer_output_dir=vocal_outer,
-            batch_output_dir=vocal_batch,
-            primary_tokens=s1_tokens,
-            output_format=uvr["output_format"],
-            overwrite=overwrite,
-            discard_filtered=s1_discard,
-            stem_tag=s1_stem_tag,
-            extra_prior_tags=extra_prior_tags,
+    summary: dict[str, dict] = {}
+    synced = False
+    try:
+        if 1 in stages:
+            summary["stage1"] = run_stage(
+                stage_idx=1,
+                stage_title="人声 / 伴奏分离 (BS-Roformer-Viperx-1297)",
+                model_filename=uvr["stage1_vocal_model"],
+                drive_root=root,
+                input_dir=music_batch,
+                outer_output_dir=vocal_outer,
+                batch_output_dir=vocal_batch,
+                primary_tokens=s1_tokens,
+                output_format=uvr["output_format"],
+                overwrite=overwrite,
+                discard_filtered=s1_discard,
+                stem_tag=s1_stem_tag,
+                extra_prior_tags=s1_prior_tags,
+            )
+
+        if 2 in stages:
+            summary["stage2"] = run_stage(
+                stage_idx=2,
+                stage_title="去和声 (BS Roformer Karaoke by Anvuew)",
+                model_filename=uvr["stage2_karaoke_model"],
+                drive_root=root,
+                input_dir=vocal_batch,
+                outer_output_dir=deharm_outer,
+                batch_output_dir=deharm_batch,
+                primary_tokens=s2_tokens,
+                output_format=uvr["output_format"],
+                overwrite=overwrite,
+                discard_filtered=s2_discard,
+                stem_tag=s2_stem_tag,
+                extra_prior_tags=s2_prior_tags,
+            )
+
+        if 3 in stages:
+            summary["stage3"] = run_stage(
+                stage_idx=3,
+                stage_title="去混响 (MelBand Roformer De-Reverb by Anvuew)",
+                model_filename=uvr["stage3_dereverb_model"],
+                drive_root=root,
+                input_dir=deharm_batch,
+                outer_output_dir=derev_outer,
+                batch_output_dir=derev_batch,
+                primary_tokens=s3_tokens,
+                output_format=uvr["output_format"],
+                overwrite=overwrite,
+                extra_skip_dirs=[derev_batch / "男声", derev_batch / "女声"],
+                discard_filtered=s3_discard,
+                stem_tag=s3_stem_tag,
+                extra_prior_tags=s3_prior_tags,
+            )
+
+        all_failed_files: list[str] = []
+        all_written_files: list[dict] = []
+        all_outer_written_files: list[dict] = []
+        any_processed = False
+        for st_res in summary.values():
+            all_failed_files.extend(st_res.get("failed_files") or [])
+            all_written_files.extend(st_res.get("written_files") or [])
+            all_outer_written_files.extend(st_res.get("outer_written_files") or [])
+            if st_res.get("processed", 0) > 0:
+                any_processed = True
+
+        if any_processed:
+            if hasattr(os, "sync"):
+                os.sync()
+            synced = True
+            time.sleep(1.5)
+
+        print("___JSON_START___", flush=True)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "batch_name": batch_name,
+                    "summary": summary,
+                    "written_files": all_written_files,
+                    "outer_written_files": all_outer_written_files,
+                    "partial_failure": bool(all_failed_files),
+                    "failed_count": len(all_failed_files),
+                    "failed_files": all_failed_files,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
         )
-
-    if 2 in stages:
-        summary["stage2"] = run_stage(
-            stage_idx=2,
-            stage_title="去和声 (BS Roformer Karaoke by Anvuew)",
-            model_filename=uvr["stage2_karaoke_model"],
-            drive_root=root,
-            input_dir=vocal_batch,
-            outer_output_dir=deharm_outer,
-            batch_output_dir=deharm_batch,
-            primary_tokens=s2_tokens,
-            output_format=uvr["output_format"],
-            overwrite=overwrite,
-            discard_filtered=s2_discard,
-            stem_tag=s2_stem_tag,
-            extra_prior_tags=extra_prior_tags,
-        )
-
-    if 3 in stages:
-        summary["stage3"] = run_stage(
-            stage_idx=3,
-            stage_title="去混响 (MelBand Roformer De-Reverb by Anvuew)",
-            model_filename=uvr["stage3_dereverb_model"],
-            drive_root=root,
-            input_dir=deharm_batch,
-            outer_output_dir=derev_outer,
-            batch_output_dir=derev_batch,
-            primary_tokens=s3_tokens,
-            output_format=uvr["output_format"],
-            overwrite=overwrite,
-            extra_skip_dirs=[derev_batch / "男声", derev_batch / "女声"],
-            discard_filtered=s3_discard,
-            stem_tag=s3_stem_tag,
-            extra_prior_tags=extra_prior_tags,
-        )
-
-    all_failed_files: list[str] = []
-    all_written_files: list[dict] = []
-    all_outer_written_files: list[dict] = []
-    any_processed = False
-    for st_res in summary.values():
-        all_failed_files.extend(st_res.get("failed_files") or [])
-        all_written_files.extend(st_res.get("written_files") or [])
-        all_outer_written_files.extend(st_res.get("outer_written_files") or [])
-        if st_res.get("processed", 0) > 0:
-            any_processed = True
-
-    if any_processed:
-        if hasattr(os, "sync"):
-            os.sync()
-        time.sleep(1.5)
-
-    print("___JSON_START___", flush=True)
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "batch_name": batch_name,
-                "summary": summary,
-                "written_files": all_written_files,
-                "outer_written_files": all_outer_written_files,
-                "partial_failure": bool(all_failed_files),
-                "failed_count": len(all_failed_files),
-                "failed_files": all_failed_files,
-            },
-            ensure_ascii=False,
-        ),
-        flush=True,
-    )
-    print("___JSON_END___", flush=True)
+        print("___JSON_END___", flush=True)
+    finally:
+        if not synced and any(st_res.get("processed", 0) > 0 for st_res in summary.values()):
+            if hasattr(os, "sync"):
+                os.sync()
 
 
 def main() -> None:

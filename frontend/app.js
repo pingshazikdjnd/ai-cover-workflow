@@ -3073,6 +3073,75 @@ async function uploadSongs() {
   }
 }
 
+function captureUvrControlSnapshot() {
+  return {
+    stage1Model: $("selStage1Model") ? $("selStage1Model").value : undefined,
+    stage2Model: $("selStage2Model") ? $("selStage2Model").value : undefined,
+    stage3Model: $("selStage3Model") ? $("selStage3Model").value : undefined,
+    outputFormat: $("selUvrFormat") ? $("selUvrFormat").value : undefined,
+    autoStop: $("chkUvrAutoStop") ? !!$("chkUvrAutoStop").checked : undefined,
+    stage1StemTag: $("inpStage1StemTag") ? String($("inpStage1StemTag").value ?? "") : undefined,
+    stage2StemTag: $("inpStage2StemTag") ? String($("inpStage2StemTag").value ?? "") : undefined,
+    stage3StemTag: $("inpStage3StemTag") ? String($("inpStage3StemTag").value ?? "") : undefined,
+    stage1DiscardFiltered: $("chkStage1DiscardFiltered") ? !!$("chkStage1DiscardFiltered").checked : undefined,
+    stage2DiscardFiltered: $("chkStage2DiscardFiltered") ? !!$("chkStage2DiscardFiltered").checked : undefined,
+    stage3DiscardFiltered: $("chkStage3DiscardFiltered") ? !!$("chkStage3DiscardFiltered").checked : undefined,
+  };
+}
+
+function buildStageModelOptions(choices, currentModel) {
+  const opts = (choices || []).map((x) => ({ value: x.id, label: x.label }));
+  const cur = typeof currentModel === "string" ? currentModel : "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: `${cur}（当前配置）` });
+  }
+  return opts;
+}
+
+function syncUvrConfigToUI(cfg, submittedSnapshot = null) {
+  if (!cfg) return;
+  const uvr = cfg.uvr || {};
+  const canApply = (el, snapVal, isCheck = false) => {
+    if (!el) return false;
+    if (!submittedSnapshot) return true;
+    const curVal = isCheck ? !!el.checked : String(el.value ?? "");
+    return curVal === snapVal;
+  };
+  if (canApply($("selStage1Model"), submittedSnapshot?.stage1Model)) {
+    populateSelect($("selStage1Model"), buildStageModelOptions(state.uvrChoices.stage1, uvr.stage1_vocal_model), uvr.stage1_vocal_model);
+  }
+  if (canApply($("selStage2Model"), submittedSnapshot?.stage2Model)) {
+    populateSelect($("selStage2Model"), buildStageModelOptions(state.uvrChoices.stage2, uvr.stage2_karaoke_model), uvr.stage2_karaoke_model);
+  }
+  if (canApply($("selStage3Model"), submittedSnapshot?.stage3Model)) {
+    populateSelect($("selStage3Model"), buildStageModelOptions(state.uvrChoices.stage3, uvr.stage3_dereverb_model), uvr.stage3_dereverb_model);
+  }
+  if (canApply($("selUvrFormat"), submittedSnapshot?.outputFormat)) {
+    $("selUvrFormat").value = uvr.output_format || "WAV";
+  }
+  if (canApply($("chkUvrAutoStop"), submittedSnapshot?.autoStop, true)) {
+    $("chkUvrAutoStop").checked = !!cfg.auto_stop_after_uvr;
+  }
+  if (canApply($("inpStage1StemTag"), submittedSnapshot?.stage1StemTag)) {
+    $("inpStage1StemTag").value = uvr.stage1_stem_tag || "";
+  }
+  if (canApply($("inpStage2StemTag"), submittedSnapshot?.stage2StemTag)) {
+    $("inpStage2StemTag").value = uvr.stage2_stem_tag || "";
+  }
+  if (canApply($("inpStage3StemTag"), submittedSnapshot?.stage3StemTag)) {
+    $("inpStage3StemTag").value = uvr.stage3_stem_tag || "";
+  }
+  if (canApply($("chkStage1DiscardFiltered"), submittedSnapshot?.stage1DiscardFiltered, true)) {
+    $("chkStage1DiscardFiltered").checked = !!uvr.stage1_discard_filtered;
+  }
+  if (canApply($("chkStage2DiscardFiltered"), submittedSnapshot?.stage2DiscardFiltered, true)) {
+    $("chkStage2DiscardFiltered").checked = !!uvr.stage2_discard_filtered;
+  }
+  if (canApply($("chkStage3DiscardFiltered"), submittedSnapshot?.stage3DiscardFiltered, true)) {
+    $("chkStage3DiscardFiltered").checked = !!uvr.stage3_discard_filtered;
+  }
+}
+
 function applyUvrInputsToConfig(targetCfg) {
   if (!targetCfg) return targetCfg;
   if (!targetCfg.uvr || typeof targetCfg.uvr !== "object") targetCfg.uvr = {};
@@ -3092,6 +3161,7 @@ function applyUvrInputsToConfig(targetCfg) {
 
 async function saveUvrConfig() {
   if (!state.config) return;
+  const submittedSnapshot = captureUvrControlSnapshot();
   const nextCfg = applyUvrInputsToConfig(structuredClone(state.config));
   const res = await api("/api/config", {
     method: "PUT",
@@ -3101,7 +3171,7 @@ async function saveUvrConfig() {
   if (res && res.config) {
     state.config = res.config;
     state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
-    syncConfigToUI(false);
+    syncUvrConfigToUI(res.config, submittedSnapshot);
   }
 }
 
@@ -3363,17 +3433,7 @@ async function downloadOutputs() {
 function syncConfigToUI(isInitial = false) {
   const cfg = state.config;
   if (!cfg) return;
-  populateSelect($("selStage1Model"), (state.uvrChoices.stage1 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage1_vocal_model);
-  populateSelect($("selStage2Model"), (state.uvrChoices.stage2 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage2_karaoke_model);
-  populateSelect($("selStage3Model"), (state.uvrChoices.stage3 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage3_dereverb_model);
-  $("selUvrFormat").value = cfg.uvr.output_format || "WAV";
-  $("chkUvrAutoStop").checked = !!cfg.auto_stop_after_uvr;
-  if ($("inpStage1StemTag")) $("inpStage1StemTag").value = cfg.uvr?.stage1_stem_tag || "";
-  if ($("inpStage2StemTag")) $("inpStage2StemTag").value = cfg.uvr?.stage2_stem_tag || "";
-  if ($("inpStage3StemTag")) $("inpStage3StemTag").value = cfg.uvr?.stage3_stem_tag || "";
-  if ($("chkStage1DiscardFiltered")) $("chkStage1DiscardFiltered").checked = !!cfg.uvr?.stage1_discard_filtered;
-  if ($("chkStage2DiscardFiltered")) $("chkStage2DiscardFiltered").checked = !!cfg.uvr?.stage2_discard_filtered;
-  if ($("chkStage3DiscardFiltered")) $("chkStage3DiscardFiltered").checked = !!cfg.uvr?.stage3_discard_filtered;
+  syncUvrConfigToUI(cfg);
   $("chkApplioAutoStop").checked = !!cfg.auto_stop_after_applio;
 
   if (isInitial) {
