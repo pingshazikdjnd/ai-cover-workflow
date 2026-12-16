@@ -230,20 +230,61 @@
               <div class="progress-strip hidden" id="batchStageStrip"></div>
 
               <details class="subtle-collapse">
-                <summary>高级选项（修改 3 个分离模型 / 单阶段勾选 / 强制覆盖）</summary>
+                <summary>高级选项（分离模型 / 保留标签 / 不保留滤项 / 单阶段勾选 / 强制覆盖）</summary>
                 <div class="uvr-adv">
                   <div class="uvr-adv-row">
                     <label class="checkbox-inline"><input type="checkbox" id="chkStage1" checked /> 1. 人声分离</label>
                     <select id="selStage1Model" class="input input-sm"></select>
+                    <input
+                      type="text"
+                      id="inpStage1StemTag"
+                      class="input input-sm uvr-stem-input"
+                      list="uvrStemTagHints"
+                      maxlength="64"
+                      placeholder="留空自动（Vocals）"
+                      title="留空自动匹配内置默认标签；更换新分离模型时可填写模型实际输出的目标标签（不含括号）"
+                      aria-label="阶段 1 保留标签"
+                    />
+                    <label class="checkbox-inline uvr-discard-chk"><input type="checkbox" id="chkStage1DiscardFiltered" /> 不保留滤项（伴奏）</label>
                   </div>
                   <div class="uvr-adv-row">
                     <label class="checkbox-inline"><input type="checkbox" id="chkStage2" checked /> 2. 去和声</label>
                     <select id="selStage2Model" class="input input-sm"></select>
+                    <input
+                      type="text"
+                      id="inpStage2StemTag"
+                      class="input input-sm uvr-stem-input"
+                      list="uvrStemTagHints"
+                      maxlength="64"
+                      placeholder="留空自动（Vocals）"
+                      title="留空自动匹配内置默认标签；更换新分离模型时可填写模型实际输出的目标标签（不含括号）"
+                      aria-label="阶段 2 保留标签"
+                    />
+                    <label class="checkbox-inline uvr-discard-chk"><input type="checkbox" id="chkStage2DiscardFiltered" /> 不保留滤项（和声）</label>
                   </div>
                   <div class="uvr-adv-row">
                     <label class="checkbox-inline"><input type="checkbox" id="chkStage3" checked /> 3. 去混响</label>
                     <select id="selStage3Model" class="input input-sm"></select>
+                    <input
+                      type="text"
+                      id="inpStage3StemTag"
+                      class="input input-sm uvr-stem-input"
+                      list="uvrStemTagHints"
+                      maxlength="64"
+                      placeholder="留空自动（noreverb / dry）"
+                      title="留空自动匹配内置默认标签；更换新分离模型时可填写模型实际输出的目标标签（不含括号）"
+                      aria-label="阶段 3 保留标签"
+                    />
+                    <label class="checkbox-inline uvr-discard-chk"><input type="checkbox" id="chkStage3DiscardFiltered" /> 不保留滤项（混响）</label>
                   </div>
+                  <datalist id="uvrStemTagHints">
+                    <option value="Vocals"></option>
+                    <option value="Instrumental"></option>
+                    <option value="noreverb"></option>
+                    <option value="No Reverb"></option>
+                    <option value="dry"></option>
+                    <option value="Other"></option>
+                  </datalist>
                   <div class="options-bar">
                     <label class="inline-field">
                       <span>格式</span>
@@ -256,6 +297,7 @@
                     <label class="checkbox-inline"><input type="checkbox" id="chkUvrOverwrite" /> 覆盖已有重跑</label>
                     <label class="checkbox-inline"><input type="checkbox" id="chkUvrAutoStop" /> 分离完自动释放 GPU</label>
                   </div>
+                  <div class="uvr-adv-note muted">勾选“不保留滤项”仅输出目标单轨，不向外层目录写入伴奏/和声/混响；“保留标签”留空时自动匹配默认轨，更换不同输出标签的新模型时直接填写即可（如曾跳过滤项后想补产出，请同时勾选“覆盖已有重跑”）。</div>
                 </div>
               </details>
             </section>

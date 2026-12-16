@@ -54,11 +54,55 @@ class DriveFolderConfig(BaseModel):
         return self
 
 
+def normalize_uvr_stem_tag(v: str) -> str:
+    s = v.strip()
+    if len(s) >= 2 and (
+        (s.startswith("(") and s.endswith(")"))
+        or (s.startswith("（") and s.endswith("）"))
+    ):
+        s = s[1:-1].strip()
+    return s
+
+
+def validate_uvr_stem_tag(v: str, stage_label: str) -> str:
+    if not isinstance(v, str):
+        raise ValueError(f"{stage_label}保留标签必须是字符串")
+    if any(ord(ch) < 32 for ch in v):
+        raise ValueError(f"{stage_label}保留标签不能包含换行或控制字符")
+    cleaned = normalize_uvr_stem_tag(v)
+    if not cleaned:
+        return ""
+    if len(cleaned) > 64:
+        raise ValueError(f"{stage_label}保留标签长度不能超过 64 个字符")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"{stage_label}保留标签不能包含路径分隔符（/、\\）或 ..")
+    if any(ch in cleaned for ch in ("(", ")", "（", "）")):
+        raise ValueError(f"{stage_label}保留标签无需填写括号（请直接填写标签名，如 Vocals 或 noreverb）")
+    return cleaned
+
+
 class UVRModelsConfig(BaseModel):
     stage1_vocal_model: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
     stage2_karaoke_model: str = "bs_roformer_karaoke_anvuew.ckpt"
     stage3_dereverb_model: str = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
     output_format: Literal["WAV", "FLAC", "MP3"] = "WAV"
+    stage1_discard_filtered: bool = False
+    stage2_discard_filtered: bool = False
+    stage3_discard_filtered: bool = False
+    stage1_stem_tag: str = ""
+    stage2_stem_tag: str = ""
+    stage3_stem_tag: str = ""
+
+    @field_validator("stage1_stem_tag", "stage2_stem_tag", "stage3_stem_tag", mode="before")
+    @classmethod
+    def _normalize_stem_tag(cls, v: object) -> str:
+        if v is None:
+            return ""
+        if not isinstance(v, str):
+            raise ValueError("UVR 保留标签必须是字符串")
+        if any(ord(ch) < 32 for ch in v):
+            return v
+        return normalize_uvr_stem_tag(v)
 
 
 class HFModelRepoItem(BaseModel):

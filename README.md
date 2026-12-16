@@ -81,9 +81,9 @@ flowchart LR
 | 目录路径 | 用途说明 |
 | :--- | :--- |
 | `MyDrive/music/<批次名>/` | 原曲入口（可手动传云盘，或在控制台第 1 步直传） |
-| `MyDrive/Vocal and Instrumental Separation/` | 第 1 步伴奏留外层，人声自动归入 `/<批次名>/` |
-| `MyDrive/De-harmony/` | 第 2 步和声留外层，主唱自动归入 `/<批次名>/` |
-| `MyDrive/De-reverb/` | 第 3 步混响留外层，干音归入 `/<批次名>/`，人工分组后移入 `女声/` 与 `男声/` |
+| `MyDrive/Vocal and Instrumental Separation/` | 第 1 步伴奏留外层，人声自动归入 `/<批次名>/`（若高级选项勾选该阶段「不保留滤项」，则外层目录不会写入副轨） |
+| `MyDrive/De-harmony/` | 第 2 步和声留外层，主唱自动归入 `/<批次名>/`（若高级选项勾选该阶段「不保留滤项」，则外层目录不会写入副轨） |
+| `MyDrive/De-reverb/` | 第 3 步混响留外层，干音归入 `/<批次名>/`，人工分组后移入 `女声/` 与 `男声/`（若高级选项勾选该阶段「不保留滤项」，则外层目录不会写入副轨） |
 | `MyDrive/ApplioBackup/` | 存放训练好的 RVC/Applio 模型（每个模型一个子目录，含 `.pth` 与 `.index`） |
 | `MyDrive/推理后音频/<批次名>/` | 女声批与男声批翻唱成品统一汇总输出目录 |
 

@@ -133,7 +133,27 @@ async function api(url, opts = {}) {
   headers.set("X-Client-Id", CLIENT_ID);
   const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || data.error || `请求失败 (${res.status})`);
+  if (!res.ok) {
+    let errMsg = data.error;
+    if (Array.isArray(data.detail)) {
+      errMsg = data.detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+            return loc ? `${loc}: ${item.msg || JSON.stringify(item)}` : (item.msg || JSON.stringify(item));
+          }
+          return String(item);
+        })
+        .filter(Boolean)
+        .join("；");
+    } else if (typeof data.detail === "string") {
+      errMsg = data.detail;
+    } else if (data.detail && typeof data.detail === "object") {
+      errMsg = data.detail.message || data.detail.msg || JSON.stringify(data.detail);
+    }
+    throw new Error(errMsg || `请求失败 (${res.status})`);
+  }
   return data;
 }
 
@@ -3053,18 +3073,36 @@ async function uploadSongs() {
   }
 }
 
+function applyUvrInputsToConfig(targetCfg) {
+  if (!targetCfg) return targetCfg;
+  if (!targetCfg.uvr || typeof targetCfg.uvr !== "object") targetCfg.uvr = {};
+  if ($("selStage1Model") && $("selStage1Model").value) targetCfg.uvr.stage1_vocal_model = $("selStage1Model").value;
+  if ($("selStage2Model") && $("selStage2Model").value) targetCfg.uvr.stage2_karaoke_model = $("selStage2Model").value;
+  if ($("selStage3Model") && $("selStage3Model").value) targetCfg.uvr.stage3_dereverb_model = $("selStage3Model").value;
+  if ($("selUvrFormat") && $("selUvrFormat").value) targetCfg.uvr.output_format = $("selUvrFormat").value;
+  if ($("chkUvrAutoStop")) targetCfg.auto_stop_after_uvr = !!$("chkUvrAutoStop").checked;
+  if ($("inpStage1StemTag")) targetCfg.uvr.stage1_stem_tag = String($("inpStage1StemTag").value ?? "").trim();
+  if ($("inpStage2StemTag")) targetCfg.uvr.stage2_stem_tag = String($("inpStage2StemTag").value ?? "").trim();
+  if ($("inpStage3StemTag")) targetCfg.uvr.stage3_stem_tag = String($("inpStage3StemTag").value ?? "").trim();
+  if ($("chkStage1DiscardFiltered")) targetCfg.uvr.stage1_discard_filtered = !!$("chkStage1DiscardFiltered").checked;
+  if ($("chkStage2DiscardFiltered")) targetCfg.uvr.stage2_discard_filtered = !!$("chkStage2DiscardFiltered").checked;
+  if ($("chkStage3DiscardFiltered")) targetCfg.uvr.stage3_discard_filtered = !!$("chkStage3DiscardFiltered").checked;
+  return targetCfg;
+}
+
 async function saveUvrConfig() {
   if (!state.config) return;
-  state.config.uvr.stage1_vocal_model = $("selStage1Model").value;
-  state.config.uvr.stage2_karaoke_model = $("selStage2Model").value;
-  state.config.uvr.stage3_dereverb_model = $("selStage3Model").value;
-  state.config.uvr.output_format = $("selUvrFormat").value;
-  state.config.auto_stop_after_uvr = $("chkUvrAutoStop").checked;
-  await api("/api/config", {
+  const nextCfg = applyUvrInputsToConfig(structuredClone(state.config));
+  const res = await api("/api/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(state.config),
+    body: JSON.stringify(nextCfg),
   });
+  if (res && res.config) {
+    state.config = res.config;
+    state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
+    syncConfigToUI(false);
+  }
 }
 
 async function runUvr() {
@@ -3330,6 +3368,12 @@ function syncConfigToUI(isInitial = false) {
   populateSelect($("selStage3Model"), (state.uvrChoices.stage3 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage3_dereverb_model);
   $("selUvrFormat").value = cfg.uvr.output_format || "WAV";
   $("chkUvrAutoStop").checked = !!cfg.auto_stop_after_uvr;
+  if ($("inpStage1StemTag")) $("inpStage1StemTag").value = cfg.uvr?.stage1_stem_tag || "";
+  if ($("inpStage2StemTag")) $("inpStage2StemTag").value = cfg.uvr?.stage2_stem_tag || "";
+  if ($("inpStage3StemTag")) $("inpStage3StemTag").value = cfg.uvr?.stage3_stem_tag || "";
+  if ($("chkStage1DiscardFiltered")) $("chkStage1DiscardFiltered").checked = !!cfg.uvr?.stage1_discard_filtered;
+  if ($("chkStage2DiscardFiltered")) $("chkStage2DiscardFiltered").checked = !!cfg.uvr?.stage2_discard_filtered;
+  if ($("chkStage3DiscardFiltered")) $("chkStage3DiscardFiltered").checked = !!cfg.uvr?.stage3_discard_filtered;
   $("chkApplioAutoStop").checked = !!cfg.auto_stop_after_applio;
 
   if (isInitial) {
@@ -4616,7 +4660,7 @@ function bindEvents() {
       const added = addHfRepoToDraft($("cfgHfRepoNewName")?.value || "", pendingUrl);
       if (!added) return;
     }
-    const cfg = structuredClone(state.config);
+    const cfg = applyUvrInputsToConfig(structuredClone(state.config));
     cfg.proxy_url = $("cfgProxy").value.trim();
     cfg.gpu_type = $("cfgGpu").value;
     cfg.download_dir = $("cfgDownloadDir").value.trim();

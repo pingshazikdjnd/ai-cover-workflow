@@ -46,6 +46,7 @@ from backend.config import (
     consume_config_warning,
     load_config,
     save_config,
+    validate_uvr_stem_tag,
 )
 from backend.jobs import JobState, LogHub
 from backend.proc_utils import kill_pid_tree_sync, kill_proc_tree_async
@@ -864,6 +865,12 @@ async def update_config(new_cfg: AppConfig) -> dict[str, Any]:
     )
     if any(not str(v or "").strip("/") or not str(v or "").strip() for v in folder_values):
         raise HTTPException(status_code=400, detail="Google Drive 各阶段目录名不能为空，请填写有效文件夹名。")
+    try:
+        new_cfg.uvr.stage1_stem_tag = validate_uvr_stem_tag(new_cfg.uvr.stage1_stem_tag, "阶段 1（人声分离）")
+        new_cfg.uvr.stage2_stem_tag = validate_uvr_stem_tag(new_cfg.uvr.stage2_stem_tag, "阶段 2（去和声）")
+        new_cfg.uvr.stage3_stem_tag = validate_uvr_stem_tag(new_cfg.uvr.stage3_stem_tag, "阶段 3（去混响）")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     download_dir_raw = (new_cfg.download_dir or "").strip()
     if download_dir_raw:
         try:

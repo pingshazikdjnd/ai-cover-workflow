@@ -878,9 +878,43 @@ code {
 
 .uvr-adv-row {
   display: grid;
-  grid-template-columns: 132px 1fr;
+  grid-template-columns: 124px minmax(190px, 1.35fr) minmax(135px, 0.9fr) auto;
   gap: 10px;
   align-items: center;
+}
+
+.uvr-adv-row > * {
+  min-width: 0;
+}
+
+.uvr-stem-input {
+  width: 100%;
+}
+
+.uvr-discard-chk {
+  white-space: nowrap;
+}
+
+.uvr-adv-note {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+
+@media (max-width: 960px) {
+  .uvr-adv-row {
+    grid-template-columns: 124px 1fr;
+  }
+  .uvr-adv-row .uvr-stem-input,
+  .uvr-adv-row .uvr-discard-chk {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 720px) {
+  .uvr-adv-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .options-bar {
