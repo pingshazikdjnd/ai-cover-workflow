@@ -348,13 +348,15 @@ def _matches_stage_output(
             ):
                 return True
         else:
-            if leading_tag is not None:
-                if _stem_matches_tokens(leading_tag, primary_tokens):
-                    return True
-            else:
-                rest_low = rest.lower()
-                if rest_low.startswith("_(") and any(rest_low.startswith(f"_{tok}") for tok in primary_tokens):
-                    return True
+            rest_stem = p.stem[len(input_stem):] if p.stem.startswith(input_stem) else ""
+            if not re.match(r"^_\([^)]+\)_\(", rest_stem):
+                if leading_tag is not None:
+                    if _stem_matches_tokens(leading_tag, primary_tokens):
+                        return True
+                else:
+                    rest_low = rest.lower()
+                    if rest_low.startswith("_(") and any(rest_low.startswith(f"_{tok}") for tok in primary_tokens):
+                        return True
     stem_low = p.stem.lower()
     m_compact = re.search(rf"_\(([^)]+)\)_s{stage_idx}$", p.stem, re.IGNORECASE)
     if m_compact:

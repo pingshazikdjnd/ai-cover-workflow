@@ -1615,6 +1615,186 @@ def test_in_batch_sibling_song_and_song_vocals_resume_isolated(
     ]
 
 
+def test_off_batch_sibling_residue_not_skipped_on_resume(tmp_path: Path, monkeypatch, capsys):
+    """[P2-1] Song_(Vocals)_(Vocals)_m1.wav left by a removed sibling must not skip Song.wav on overwrite=False."""
+    drive_root = tmp_path / "drive"
+    raw_batch = drive_root / "music" / "b1"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    raw_batch.mkdir(parents=True, exist_ok=True)
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+
+    (raw_batch / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 2048)
+    residue = vocal_batch / "Song_(Vocals)_(Vocals)_m1.wav"
+    residue.write_bytes(b"RIFF" + b"\x12" * 4096)
+
+    class VocalSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            out_f = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+            out_f.write_bytes(b"RIFF" + b"\x15" * 4096)
+            return [str(out_f)]
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage1_discard_filtered": True})
+    job_cfg["stages"] = [1]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, VocalSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage1"]["skipped"] == 0
+    assert result["summary"]["stage1"]["processed"] == 1
+    assert residue.exists()
+    assert (vocal_batch / "Song_(Vocals)_m1.wav").exists()
+
+
+def test_manual_bare_stem_filename_still_resumes_on_overwrite_false(tmp_path: Path, monkeypatch, capsys):
+    """[P2-1] Manually named Song_(Vocals).wav without model suffix must still resume on overwrite=False."""
+    drive_root = tmp_path / "drive"
+    raw_batch = drive_root / "music" / "b1"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    raw_batch.mkdir(parents=True, exist_ok=True)
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+
+    (raw_batch / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 2048)
+    (vocal_batch / "Song_(Vocals).wav").write_bytes(b"RIFF" + b"\x12" * 4096)
+
+    sep_calls = 0
+
+    class NeverSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+
+        def load_model(self, model_filename: str) -> None:
+            raise AssertionError("Should skip on existing Song_(Vocals).wav without loading model")
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            nonlocal sep_calls
+            sep_calls += 1
+            return []
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage1_discard_filtered": True})
+    job_cfg["stages"] = [1]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, NeverSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage1"]["skipped"] == 1
+    assert result["summary"]["stage1"]["processed"] == 0
+    assert sep_calls == 0
+
+
+def test_legacy_long_song_md5_base_compact_stage3_resumes(tmp_path: Path, monkeypatch, capsys):
+    """[P2-1] Legacy ultra-long Stage 3 compact filename hashed with md5(base)[:6] resumes cleanly."""
+    drive_root = tmp_path / "drive"
+    harm_batch = drive_root / "De-harmony" / "b1"
+    derev_batch = drive_root / "De-reverb" / "b1"
+    harm_batch.mkdir(parents=True, exist_ok=True)
+    derev_batch.mkdir(parents=True, exist_ok=True)
+
+    long_song = "超长测试曲目名称" * 10
+    s2_input = harm_batch / f"{long_song}_(Vocals)_model1_(Vocals)_model2.wav"
+    s2_input.write_bytes(b"RIFF" + b"\x11" * 2048)
+
+    # Probe _legacy_compact_base_prefix so we materialize the exact md5(base)[:6] legacy filename
+    class NeverSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+
+        def load_model(self, model_filename: str) -> None:
+            raise AssertionError("Legacy md5(base)[:6] compact Stage 3 output should trigger resume skip")
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            return []
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage3_discard_filtered": True})
+    job_cfg["stages"] = [3]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, NeverSep, job_cfg)
+
+    tail = "_(noreverb)_s3.wav"
+    legacy_prefix = ns["_legacy_compact_base_prefix"](s2_input.stem, 3, tail)
+    assert re.search(r"_[0-9a-f]{6}$", legacy_prefix), f"Expected hashed legacy prefix, got {legacy_prefix}"
+    legacy_out = derev_batch / f"{legacy_prefix}{tail}"
+    legacy_out.write_bytes(b"RIFF" + b"\x16" * 4096)
+
+    result = _run_main_json(ns, capsys)
+    assert result["summary"]["stage3"]["skipped"] == 1
+    assert result["summary"]["stage3"]["processed"] == 0
+    assert sorted(p.name for p in derev_batch.glob("*.wav")) == [legacy_out.name]
+
+
+def test_model_filename_with_later_parens_replaced_on_overwrite(tmp_path: Path, monkeypatch, capsys):
+    """[P2-1] Old output Song_(Vocals)_roformer_(v2).wav is recognized and replaced on overwrite=True tag switch."""
+    drive_root = tmp_path / "drive"
+    raw_batch = drive_root / "music" / "b1"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    raw_batch.mkdir(parents=True, exist_ok=True)
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+
+    (raw_batch / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 2048)
+    old_file = vocal_batch / "Song_(Vocals)_roformer_(v2).wav"
+    old_file.write_bytes(b"RIFF" + b"\x12" * 4096)
+
+    class InstSep:
+        def __init__(
+            self,
+            model_file_dir: str,
+            output_dir: str,
+            output_format: str,
+            output_single_stem: str | None = None,
+        ) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.output_single_stem = output_single_stem
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            p1 = self.output_dir / f"{stem}_(Vocals)_roformer_(v2).{self.output_format}"
+            p2 = self.output_dir / f"{stem}_(Instrumental)_roformer_(v2).{self.output_format}"
+            p1.write_bytes(b"RIFF" + b"\x21" * 4096)
+            p2.write_bytes(b"RIFF" + b"\x22" * 4096)
+            return [str(p1), str(p2)]
+
+    job_cfg = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={
+            "stage1_discard_filtered": True,
+            "stage1_stem_tag": "Instrumental",
+        },
+    )
+    job_cfg["stages"] = [1]
+    job_cfg["overwrite"] = True
+    ns = _load_worker_ns(tmp_path, monkeypatch, InstSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage1"]["processed"] == 1
+    assert not old_file.exists()
+    assert sorted(p.name for p in vocal_batch.glob("*.wav")) == [
+        "Song_(Instrumental)_roformer_(v2).wav",
+    ]
+
+
 # ==============================================================================
 # 6. 前端 HTML/CSS/JS 与 README 回归检查
 # ==============================================================================
