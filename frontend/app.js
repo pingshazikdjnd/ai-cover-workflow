@@ -133,7 +133,27 @@ async function api(url, opts = {}) {
   headers.set("X-Client-Id", CLIENT_ID);
   const res = await fetch(url, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || data.error || `请求失败 (${res.status})`);
+  if (!res.ok) {
+    let errMsg = data.error;
+    if (Array.isArray(data.detail)) {
+      errMsg = data.detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+            return loc ? `${loc}: ${item.msg || JSON.stringify(item)}` : (item.msg || JSON.stringify(item));
+          }
+          return String(item);
+        })
+        .filter(Boolean)
+        .join("；");
+    } else if (typeof data.detail === "string") {
+      errMsg = data.detail;
+    } else if (data.detail && typeof data.detail === "object") {
+      errMsg = data.detail.message || data.detail.msg || JSON.stringify(data.detail);
+    }
+    throw new Error(errMsg || `请求失败 (${res.status})`);
+  }
   return data;
 }
 
@@ -3053,18 +3073,107 @@ async function uploadSongs() {
   }
 }
 
+function captureUvrControlSnapshot() {
+  return {
+    stage1Model: $("selStage1Model") ? String($("selStage1Model").value ?? "") : undefined,
+    stage2Model: $("selStage2Model") ? String($("selStage2Model").value ?? "") : undefined,
+    stage3Model: $("selStage3Model") ? String($("selStage3Model").value ?? "") : undefined,
+    outputFormat: $("selUvrFormat") ? String($("selUvrFormat").value ?? "") : undefined,
+    autoStop: $("chkUvrAutoStop") ? !!$("chkUvrAutoStop").checked : undefined,
+    stage1StemTag: $("inpStage1StemTag") ? String($("inpStage1StemTag").value ?? "") : undefined,
+    stage2StemTag: $("inpStage2StemTag") ? String($("inpStage2StemTag").value ?? "") : undefined,
+    stage3StemTag: $("inpStage3StemTag") ? String($("inpStage3StemTag").value ?? "") : undefined,
+    stage1DiscardFiltered: $("chkStage1DiscardFiltered") ? !!$("chkStage1DiscardFiltered").checked : undefined,
+    stage2DiscardFiltered: $("chkStage2DiscardFiltered") ? !!$("chkStage2DiscardFiltered").checked : undefined,
+    stage3DiscardFiltered: $("chkStage3DiscardFiltered") ? !!$("chkStage3DiscardFiltered").checked : undefined,
+  };
+}
+
+function buildStageModelOptions(choices, currentModel) {
+  const opts = (choices || []).map((x) => ({ value: x.id, label: x.label }));
+  const cur = typeof currentModel === "string" ? currentModel : "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: `${cur}（当前配置）` });
+  }
+  return opts;
+}
+
+function syncUvrConfigToUI(cfg, submittedSnapshot = null) {
+  if (!cfg) return;
+  const uvr = cfg.uvr || {};
+  const canApply = (el, snapVal, isCheck = false) => {
+    if (!el) return false;
+    if (!submittedSnapshot) return true;
+    const curVal = isCheck ? !!el.checked : String(el.value ?? "");
+    return curVal === snapVal;
+  };
+  if (canApply($("selStage1Model"), submittedSnapshot?.stage1Model)) {
+    populateSelect($("selStage1Model"), buildStageModelOptions(state.uvrChoices.stage1, uvr.stage1_vocal_model), uvr.stage1_vocal_model);
+  }
+  if (canApply($("selStage2Model"), submittedSnapshot?.stage2Model)) {
+    populateSelect($("selStage2Model"), buildStageModelOptions(state.uvrChoices.stage2, uvr.stage2_karaoke_model), uvr.stage2_karaoke_model);
+  }
+  if (canApply($("selStage3Model"), submittedSnapshot?.stage3Model)) {
+    populateSelect($("selStage3Model"), buildStageModelOptions(state.uvrChoices.stage3, uvr.stage3_dereverb_model), uvr.stage3_dereverb_model);
+  }
+  if (canApply($("selUvrFormat"), submittedSnapshot?.outputFormat)) {
+    $("selUvrFormat").value = uvr.output_format || "WAV";
+  }
+  if (canApply($("chkUvrAutoStop"), submittedSnapshot?.autoStop, true)) {
+    $("chkUvrAutoStop").checked = !!cfg.auto_stop_after_uvr;
+  }
+  if (canApply($("inpStage1StemTag"), submittedSnapshot?.stage1StemTag)) {
+    $("inpStage1StemTag").value = uvr.stage1_stem_tag || "";
+  }
+  if (canApply($("inpStage2StemTag"), submittedSnapshot?.stage2StemTag)) {
+    $("inpStage2StemTag").value = uvr.stage2_stem_tag || "";
+  }
+  if (canApply($("inpStage3StemTag"), submittedSnapshot?.stage3StemTag)) {
+    $("inpStage3StemTag").value = uvr.stage3_stem_tag || "";
+  }
+  if (canApply($("chkStage1DiscardFiltered"), submittedSnapshot?.stage1DiscardFiltered, true)) {
+    $("chkStage1DiscardFiltered").checked = !!uvr.stage1_discard_filtered;
+  }
+  if (canApply($("chkStage2DiscardFiltered"), submittedSnapshot?.stage2DiscardFiltered, true)) {
+    $("chkStage2DiscardFiltered").checked = !!uvr.stage2_discard_filtered;
+  }
+  if (canApply($("chkStage3DiscardFiltered"), submittedSnapshot?.stage3DiscardFiltered, true)) {
+    $("chkStage3DiscardFiltered").checked = !!uvr.stage3_discard_filtered;
+  }
+}
+
+function applyUvrInputsToConfig(targetCfg) {
+  if (!targetCfg) return targetCfg;
+  if (!targetCfg.uvr || typeof targetCfg.uvr !== "object") targetCfg.uvr = {};
+  if ($("selStage1Model") && $("selStage1Model").value) targetCfg.uvr.stage1_vocal_model = $("selStage1Model").value;
+  if ($("selStage2Model") && $("selStage2Model").value) targetCfg.uvr.stage2_karaoke_model = $("selStage2Model").value;
+  if ($("selStage3Model") && $("selStage3Model").value) targetCfg.uvr.stage3_dereverb_model = $("selStage3Model").value;
+  if ($("selUvrFormat") && $("selUvrFormat").value) targetCfg.uvr.output_format = $("selUvrFormat").value;
+  if ($("chkUvrAutoStop")) targetCfg.auto_stop_after_uvr = !!$("chkUvrAutoStop").checked;
+  if ($("inpStage1StemTag")) targetCfg.uvr.stage1_stem_tag = String($("inpStage1StemTag").value ?? "").trim();
+  if ($("inpStage2StemTag")) targetCfg.uvr.stage2_stem_tag = String($("inpStage2StemTag").value ?? "").trim();
+  if ($("inpStage3StemTag")) targetCfg.uvr.stage3_stem_tag = String($("inpStage3StemTag").value ?? "").trim();
+  if ($("chkStage1DiscardFiltered")) targetCfg.uvr.stage1_discard_filtered = !!$("chkStage1DiscardFiltered").checked;
+  if ($("chkStage2DiscardFiltered")) targetCfg.uvr.stage2_discard_filtered = !!$("chkStage2DiscardFiltered").checked;
+  if ($("chkStage3DiscardFiltered")) targetCfg.uvr.stage3_discard_filtered = !!$("chkStage3DiscardFiltered").checked;
+  return targetCfg;
+}
+
 async function saveUvrConfig() {
-  if (!state.config) return;
-  state.config.uvr.stage1_vocal_model = $("selStage1Model").value;
-  state.config.uvr.stage2_karaoke_model = $("selStage2Model").value;
-  state.config.uvr.stage3_dereverb_model = $("selStage3Model").value;
-  state.config.uvr.output_format = $("selUvrFormat").value;
-  state.config.auto_stop_after_uvr = $("chkUvrAutoStop").checked;
-  await api("/api/config", {
+  if (!state.config) return null;
+  const submittedSnapshot = captureUvrControlSnapshot();
+  const nextCfg = applyUvrInputsToConfig(structuredClone(state.config));
+  const res = await api("/api/config", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(state.config),
+    body: JSON.stringify(nextCfg),
   });
+  if (res && res.config) {
+    state.config = res.config;
+    state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
+    syncUvrConfigToUI(res.config, submittedSnapshot);
+  }
+  return res?.config || nextCfg;
 }
 
 async function runUvr() {
@@ -3078,7 +3187,7 @@ async function runUvr() {
   state.inFlightAction = true;
   resetProgressCtx("uvr", stages.length, 1);
   try {
-    await saveUvrConfig();
+    const savedCfg = await saveUvrConfig();
     if (state.config) state.config.last_batch = state.activeBatch;
     await api("/api/uvr/run", {
       method: "POST",
@@ -3087,7 +3196,7 @@ async function runUvr() {
         batch_name: state.activeBatch,
         stages,
         overwrite: $("chkUvrOverwrite").checked,
-        auto_stop: $("chkUvrAutoStop").checked,
+        auto_stop: savedCfg ? !!savedCfg.auto_stop_after_uvr : $("chkUvrAutoStop").checked,
       }),
     });
     toast("三段分离已启动，请看右侧实时日志");
@@ -3325,11 +3434,7 @@ async function downloadOutputs() {
 function syncConfigToUI(isInitial = false) {
   const cfg = state.config;
   if (!cfg) return;
-  populateSelect($("selStage1Model"), (state.uvrChoices.stage1 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage1_vocal_model);
-  populateSelect($("selStage2Model"), (state.uvrChoices.stage2 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage2_karaoke_model);
-  populateSelect($("selStage3Model"), (state.uvrChoices.stage3 || []).map((x) => ({ value: x.id, label: x.label })), cfg.uvr.stage3_dereverb_model);
-  $("selUvrFormat").value = cfg.uvr.output_format || "WAV";
-  $("chkUvrAutoStop").checked = !!cfg.auto_stop_after_uvr;
+  syncUvrConfigToUI(cfg);
   $("chkApplioAutoStop").checked = !!cfg.auto_stop_after_applio;
 
   if (isInitial) {
@@ -4616,7 +4721,7 @@ function bindEvents() {
       const added = addHfRepoToDraft($("cfgHfRepoNewName")?.value || "", pendingUrl);
       if (!added) return;
     }
-    const cfg = structuredClone(state.config);
+    const cfg = applyUvrInputsToConfig(structuredClone(state.config));
     cfg.proxy_url = $("cfgProxy").value.trim();
     cfg.gpu_type = $("cfgGpu").value;
     cfg.download_dir = $("cfgDownloadDir").value.trim();
