@@ -252,6 +252,44 @@ def _compact_base_prefix(
     return f"{short}_{h6}" if short else h6
 
 
+def _legacy_compact_base_prefix(
+    input_stem: str,
+    stage_idx: int,
+    suffix_tail: str,
+    extra_prior_tags: tuple[str, ...] = (),
+) -> str:
+    base = _extract_song_base(input_stem, extra_prior_tags=extra_prior_tags)
+    tail_bytes = len(suffix_tail.encode("utf-8"))
+    tail_chars = len(suffix_tail)
+    avail_bytes = MAX_OUT_UTF8_BYTES - tail_bytes
+    avail_chars = MAX_OUT_CHARS - tail_chars
+    if len(base.encode("utf-8")) <= avail_bytes and len(base) <= avail_chars:
+        return base
+    h6 = hashlib.md5(base.encode("utf-8")).hexdigest()[:6]
+    short = _truncate_utf8(base, max(24, avail_bytes - 7), max(12, avail_chars - 7))
+    return f"{short}_{h6}" if short else h6
+
+
+def _has_legacy_prefix_collision(
+    legacy_prefix: str,
+    input_stem: str,
+    stage_idx: int,
+    tail: str,
+    sibling_stems: set[str] | None,
+    extra_prior_tags: tuple[str, ...],
+) -> bool:
+    if not sibling_stems:
+        return False
+    return any(
+        other != input_stem
+        and _legacy_compact_base_prefix(
+            other, stage_idx, tail, extra_prior_tags=extra_prior_tags
+        ).lower()
+        == legacy_prefix
+        for other in sibling_stems
+    )
+
+
 def safe_target_filename(
     out_name: str,
     input_stem: str,
@@ -294,7 +332,7 @@ def _matches_stage_output(
     p = Path(filename)
     if expected_ext is not None and p.suffix.lower() != expected_ext.lower():
         return False
-    if any_stem_tag and sibling_stems:
+    if sibling_stems:
         for sib in sibling_stems:
             if len(sib) > len(input_stem) and filename.startswith(f"{sib}_("):
                 return False
@@ -306,7 +344,7 @@ def _matches_stage_output(
             if (
                 leading_tag is not None
                 and leading_tag.strip()
-                and re.match(r"^_\([^)]+\)(?:_.*)?$", rest_stem)
+                and re.match(r"^_\([^)]+\)_(?!\().+$", rest_stem)
             ):
                 return True
         else:
@@ -317,6 +355,7 @@ def _matches_stage_output(
                 rest_low = rest.lower()
                 if rest_low.startswith("_(") and any(rest_low.startswith(f"_{tok}") for tok in primary_tokens):
                     return True
+    stem_low = p.stem.lower()
     m_compact = re.search(rf"_\(([^)]+)\)_s{stage_idx}$", p.stem, re.IGNORECASE)
     if m_compact:
         raw_tag = m_compact.group(1)
@@ -326,11 +365,19 @@ def _matches_stage_output(
             compact_prefix = _compact_base_prefix(
                 input_stem, stage_idx, tail, extra_prior_tags=extra_prior_tags
             ).lower()
-            if p.stem.lower() == f"{compact_prefix}_({raw_tag.lower()})_s{stage_idx}":
+            tag_tail_low = f"_({raw_tag.lower()})_s{stage_idx}"
+            if stem_low == f"{compact_prefix}{tag_tail_low}":
                 return True
+            if stage_idx > 1:
+                legacy_prefix = _legacy_compact_base_prefix(
+                    input_stem, stage_idx, tail, extra_prior_tags=extra_prior_tags
+                ).lower()
+                if stem_low == f"{legacy_prefix}{tag_tail_low}" and not _has_legacy_prefix_collision(
+                    legacy_prefix, input_stem, stage_idx, tail, sibling_stems, extra_prior_tags
+                ):
+                    return True
     if any_stem_tag:
         return False
-    stem_low = p.stem.lower()
     for tok in primary_tokens:
         tail = f"_{tok}_s{stage_idx}{p.suffix}"
         compact_prefix = _compact_base_prefix(
@@ -338,6 +385,14 @@ def _matches_stage_output(
         ).lower()
         if stem_low == f"{compact_prefix}_{tok}_s{stage_idx}":
             return True
+        if stage_idx > 1:
+            legacy_prefix = _legacy_compact_base_prefix(
+                input_stem, stage_idx, tail, extra_prior_tags=extra_prior_tags
+            ).lower()
+            if stem_low == f"{legacy_prefix}_{tok}_s{stage_idx}" and not _has_legacy_prefix_collision(
+                legacy_prefix, input_stem, stage_idx, tail, sibling_stems, extra_prior_tags
+            ):
+                return True
     return False
 
 
@@ -427,6 +482,7 @@ def run_stage(
     todo: list[Path] = []
     skipped = 0
     for f in inputs:
+        resume_siblings = {p.stem for p in inputs if p.stem != f.stem}
         if not overwrite and find_existing_outputs(
             f.stem,
             check_dirs,
@@ -434,6 +490,7 @@ def run_stage(
             stage_idx,
             expected_ext=expected_ext,
             extra_prior_tags=extra_prior_tags,
+            sibling_stems=resume_siblings,
         ):
             log(f"  [跳过/断点续跑] 已存在目标人声: {f.name}")
             skipped += 1

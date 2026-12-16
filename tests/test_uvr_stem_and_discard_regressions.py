@@ -149,6 +149,15 @@ def _make_base_job_cfg(drive_root: Path, batch: str = "b1", uvr_overrides: dict[
     }
 
 
+def _run_main_json(ns: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    capsys.readouterr()
+    ns["_run_main"]()
+    out = capsys.readouterr().out
+    start = out.index("___JSON_START___") + len("___JSON_START___")
+    end = out.index("___JSON_END___")
+    return json.loads(out[start:end].strip())
+
+
 # ==============================================================================
 # 1. 配置兼容性、归一化与服务端校验
 # ==============================================================================
@@ -1310,6 +1319,303 @@ def test_run_main_calls_os_sync_when_stage2_fails_after_stage1_processed(
 
 
 # ==============================================================================
+# 5b. fda23b3 审查修复：存量旧压缩兼容、any_stem_tag 防误删、同批次续跑隔离
+# ==============================================================================
+
+
+def test_legacy_stage3_unhashed_compact_resume_preserves_grouped_female_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    drive_root = tmp_path / "MyDrive"
+    deh_batch = drive_root / "De-harmony" / "b1"
+    der_batch = drive_root / "De-reverb" / "b1"
+    der_female = der_batch / "女声"
+    deh_batch.mkdir(parents=True, exist_ok=True)
+    der_female.mkdir(parents=True, exist_ok=True)
+
+    (deh_batch / "周杰伦 - 晴天_(Vocals)_m1_(Vocals)_m2.wav").write_bytes(b"RIFF" + b"\x10" * 4096)
+    legacy_out = der_female / "周杰伦 - 晴天_(noreverb)_s3.wav"
+    legacy_out.write_bytes(b"RIFF" + b"\x20" * 4096)
+
+    separate_calls: list[str] = []
+
+    class ShouldNotRunSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            pass
+
+        def load_model(self, model_filename: str) -> None:
+            raise AssertionError("should not load model when legacy compacted output exists")
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            separate_calls.append(input_audio_path)
+            return []
+
+    job_cfg = _make_base_job_cfg(drive_root)
+    job_cfg["stages"] = [3]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, ShouldNotRunSep, job_cfg)
+    summary = ns["run_stage"](
+        stage_idx=3,
+        stage_title="S3",
+        model_filename="dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
+        drive_root=drive_root,
+        input_dir=deh_batch,
+        outer_output_dir=drive_root / "De-reverb",
+        batch_output_dir=der_batch,
+        primary_tokens=("(noreverb)", "(no reverb)", "(dry)"),
+        output_format="WAV",
+        overwrite=False,
+        extra_skip_dirs=[der_batch / "男声", der_female],
+    )
+
+    assert summary["skipped"] == 1
+    assert summary["processed"] == 0
+    assert separate_calls == []
+    assert legacy_out.exists()
+    assert list(der_batch.glob("*.wav")) == []
+
+
+def test_legacy_stage3_unhashed_compact_overwrite_preserves_grouping_and_replaces_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    drive_root = tmp_path / "MyDrive"
+    deh_batch = drive_root / "De-harmony" / "b1"
+    der_batch = drive_root / "De-reverb" / "b1"
+    der_female = der_batch / "女声"
+    deh_batch.mkdir(parents=True, exist_ok=True)
+    der_female.mkdir(parents=True, exist_ok=True)
+
+    (deh_batch / "周杰伦 - 晴天_(Vocals)_m1_(Vocals)_m2.wav").write_bytes(b"RIFF" + b"\x10" * 4096)
+    legacy_old = der_female / "周杰伦 - 晴天_(noreverb)_s3.wav"
+    legacy_old.write_bytes(b"RIFF" + b"\x20" * 4096)
+
+    class DrySep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="dry",
+                secondary_stem_name="reverb",
+                model_data={"training": {"instruments": ["dry", "reverb"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            f_dry = self.output_dir / f"{stem}_(dry)_m_dry.{self.output_format}"
+            f_rev = self.output_dir / f"{stem}_(reverb)_m_dry.{self.output_format}"
+            f_dry.write_bytes(b"RIFF" + b"\x31" * 4096)
+            f_rev.write_bytes(b"RIFF" + b"\x32" * 4096)
+            return [str(f_dry), str(f_rev)]
+
+    job_cfg = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={"stage3_stem_tag": "dry", "stage3_discard_filtered": False},
+    )
+    job_cfg["stages"] = [3]
+    job_cfg["overwrite"] = True
+    ns = _load_worker_ns(tmp_path, monkeypatch, DrySep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage3"]["processed"] == 1
+    assert not legacy_old.exists()
+    female_files = sorted(p.name for p in der_female.glob("*.wav"))
+    assert len(female_files) == 1
+    assert "(dry)" in female_files[0]
+    assert list(der_batch.glob("*.wav")) == []
+
+
+def test_legacy_compact_prefix_sibling_collision_guard_in_stage2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    drive_root = tmp_path / "MyDrive"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    deh_batch = drive_root / "De-harmony" / "b1"
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+    deh_batch.mkdir(parents=True, exist_ok=True)
+
+    (vocal_batch / "Song_(Lead)_m1.wav").write_bytes(b"RIFF" + b"\x11" * 4096)
+    (vocal_batch / "Song_(Lead)_(Lead)_m1.wav").write_bytes(b"RIFF" + b"\x12" * 4096)
+    (deh_batch / "Song_(Vocals)_s2.wav").write_bytes(b"RIFF" + b"\x13" * 4096)
+
+    processed_names: list[str] = []
+
+    class Stage2Sep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Backing",
+                model_data={"training": {"instruments": ["Vocals", "Backing"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            processed_names.append(stem)
+            out_f = self.output_dir / f"{stem}_(Vocals)_m2.{self.output_format}"
+            out_f.write_bytes(b"RIFF" + b"\x14" * 4096)
+            return [str(out_f)]
+
+    job_cfg = _make_base_job_cfg(
+        drive_root,
+        uvr_overrides={"stage1_stem_tag": "Lead", "stage2_discard_filtered": True},
+    )
+    job_cfg["stages"] = [2]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, Stage2Sep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage2"]["skipped"] == 0
+    assert result["summary"]["stage2"]["processed"] == 2
+    assert len(processed_names) == 2
+
+
+def test_off_batch_sibling_song_not_deleted_or_misgrouped_on_stage3_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    drive_root = tmp_path / "MyDrive"
+    deh_batch = drive_root / "De-harmony" / "b1"
+    der_batch = drive_root / "De-reverb" / "b1"
+    der_female = der_batch / "女声"
+    deh_batch.mkdir(parents=True, exist_ok=True)
+    der_female.mkdir(parents=True, exist_ok=True)
+
+    (deh_batch / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 4096)
+    off_batch_sibling = der_female / "Song_(Live)_(noreverb)_m.wav"
+    off_batch_sibling.write_bytes(b"RIFF" + b"\x22" * 4096)
+
+    class DereverbSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="noreverb",
+                secondary_stem_name="reverb",
+                model_data={"training": {"instruments": ["noreverb", "reverb"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            out_f = self.output_dir / f"{stem}_(noreverb)_m3.{self.output_format}"
+            out_f.write_bytes(b"RIFF" + b"\x33" * 4096)
+            return [str(out_f)]
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage3_discard_filtered": True})
+    job_cfg["stages"] = [3]
+    job_cfg["overwrite"] = True
+    ns = _load_worker_ns(tmp_path, monkeypatch, DereverbSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage3"]["processed"] == 1
+    assert off_batch_sibling.exists()
+    assert [p.name for p in der_female.glob("*.wav")] == ["Song_(Live)_(noreverb)_m.wav"]
+    assert [p.name for p in der_batch.glob("*.wav")] == ["Song_(noreverb)_m3.wav"]
+
+
+def test_bare_manual_filename_not_deleted_on_stage1_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+
+    (music_dir / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 4096)
+    manual_bare = vocal_batch / "Song_(Live).wav"
+    manual_bare.write_bytes(b"RIFF" + b"\x22" * 4096)
+
+    class VocalSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            stem = Path(input_audio_path).stem
+            out_f = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+            out_f.write_bytes(b"RIFF" + b"\x33" * 4096)
+            return [str(out_f)]
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage1_discard_filtered": True})
+    job_cfg["stages"] = [1]
+    job_cfg["overwrite"] = True
+    ns = _load_worker_ns(tmp_path, monkeypatch, VocalSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage1"]["processed"] == 1
+    assert manual_bare.exists()
+    assert sorted(p.name for p in vocal_batch.glob("*.wav")) == ["Song_(Live).wav", "Song_(Vocals)_m1.wav"]
+
+
+def test_in_batch_sibling_song_and_song_vocals_resume_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    drive_root = tmp_path / "MyDrive"
+    music_dir = drive_root / "music" / "b1"
+    vocal_batch = drive_root / "Vocal and Instrumental Separation" / "b1"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    vocal_batch.mkdir(parents=True, exist_ok=True)
+
+    (music_dir / "Song.wav").write_bytes(b"RIFF" + b"\x11" * 4096)
+    (music_dir / "Song_(Vocals).wav").write_bytes(b"RIFF" + b"\x12" * 4096)
+    (vocal_batch / "Song_(Vocals)_(Vocals)_m1.wav").write_bytes(b"RIFF" + b"\x13" * 4096)
+
+    sep_calls = 0
+
+    class VocalSep:
+        def __init__(self, model_file_dir: str, output_dir: str, output_format: str) -> None:
+            self.output_dir = Path(output_dir)
+            self.output_format = output_format.lower()
+            self.model_instance: Any = None
+
+        def load_model(self, model_filename: str) -> None:
+            self.model_instance = types.SimpleNamespace(
+                primary_stem_name="Vocals",
+                secondary_stem_name="Instrumental",
+                model_data={"training": {"instruments": ["Vocals", "Instrumental"]}},
+            )
+
+        def separate(self, input_audio_path: str) -> list[str]:
+            nonlocal sep_calls
+            sep_calls += 1
+            stem = Path(input_audio_path).stem
+            out_f = self.output_dir / f"{stem}_(Vocals)_m1.{self.output_format}"
+            out_f.write_bytes(b"RIFF" + b"\x14" * 4096)
+            return [str(out_f)]
+
+    job_cfg = _make_base_job_cfg(drive_root, uvr_overrides={"stage1_discard_filtered": True})
+    job_cfg["stages"] = [1]
+    job_cfg["overwrite"] = False
+    ns = _load_worker_ns(tmp_path, monkeypatch, VocalSep, job_cfg)
+    result = _run_main_json(ns, capsys)
+
+    assert result["summary"]["stage1"]["skipped"] == 1
+    assert result["summary"]["stage1"]["processed"] == 1
+    assert sep_calls == 1
+    assert sorted(p.name for p in vocal_batch.glob("*.wav")) == [
+        "Song_(Vocals)_(Vocals)_m1.wav",
+        "Song_(Vocals)_m1.wav",
+    ]
+
+
+# ==============================================================================
 # 6. 前端 HTML/CSS/JS 与 README 回归检查
 # ==============================================================================
 
@@ -1388,6 +1694,7 @@ const getEl = (id) => {
 let nextPutMode = "ok";
 let deferredPutGate = null;
 const putBodies = [];
+const uvrRunBodies = [];
 const toasts = [];
 const ctx = {
   console, setTimeout, clearTimeout, setInterval, clearInterval, URL, Headers,
@@ -1421,6 +1728,10 @@ const ctx = {
         await gate.promise;
       }
       return { ok: true, status: 200, json: async () => ({ config: norm, has_rclone_client_secret: false, reauth_required: false }) };
+    }
+    if (url === "/api/uvr/run" && opts.method === "POST") {
+      uvrRunBodies.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   },
@@ -1535,6 +1846,42 @@ vm.runInContext(src.replace(/init\(\);\s*$/, "\nthis.__state = state;"), ctx);
   assert.strictEqual(customPut.uvr.stage1_vocal_model, "custom_s1_experimental.ckpt");
   assert.strictEqual(customPut.uvr.stage2_karaoke_model, "custom_s2_experimental.ckpt");
   assert.strictEqual(customPut.uvr.stage3_dereverb_model, "custom_s3_experimental.ckpt");
+
+  // [P2-1] captureUvrControlSnapshot normalizes undefined/null select values so server config still syncs
+  ctx.syncConfigToUI(true);
+  ctx.__state.config.uvr.stage1_vocal_model = "m1";
+  ctx.__state.config.uvr.output_format = "WAV";
+  getEl("selStage1Model").value = undefined;
+  getEl("selUvrFormat").value = null;
+  await ctx.saveUvrConfig();
+  assert.strictEqual(getEl("selStage1Model").value, "m1");
+  assert.strictEqual(getEl("selUvrFormat").value, "WAV");
+
+  // [P2-2] runUvr sends auto_stop matching the persisted saveUvrConfig payload even if user toggles chkUvrAutoStop mid-PUT
+  ctx.__state.activeBatch = "b1";
+  getEl("chkStage1").checked = true;
+  getEl("chkStage2").checked = false;
+  getEl("chkStage3").checked = false;
+  getEl("chkUvrOverwrite").checked = false;
+  getEl("chkUvrAutoStop").checked = false;
+  let releaseUvrPut;
+  deferredPutGate = { promise: new Promise((resolve) => { releaseUvrPut = resolve; }) };
+  const runPromise1 = ctx.runUvr();
+  await Promise.resolve();
+  getEl("chkUvrAutoStop").checked = true;
+  releaseUvrPut();
+  await runPromise1;
+  assert.strictEqual(uvrRunBodies[0].auto_stop, false);
+
+  getEl("chkUvrAutoStop").checked = true;
+  let releaseUvrPut2;
+  deferredPutGate = { promise: new Promise((resolve) => { releaseUvrPut2 = resolve; }) };
+  const runPromise2 = ctx.runUvr();
+  await Promise.resolve();
+  getEl("chkUvrAutoStop").checked = false;
+  releaseUvrPut2();
+  await runPromise2;
+  assert.strictEqual(uvrRunBodies[1].auto_stop, true);
 
   console.log("JS_UVR_UI_OK");
 })().catch((e) => { console.error(e); process.exit(1); });

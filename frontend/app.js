@@ -3075,10 +3075,10 @@ async function uploadSongs() {
 
 function captureUvrControlSnapshot() {
   return {
-    stage1Model: $("selStage1Model") ? $("selStage1Model").value : undefined,
-    stage2Model: $("selStage2Model") ? $("selStage2Model").value : undefined,
-    stage3Model: $("selStage3Model") ? $("selStage3Model").value : undefined,
-    outputFormat: $("selUvrFormat") ? $("selUvrFormat").value : undefined,
+    stage1Model: $("selStage1Model") ? String($("selStage1Model").value ?? "") : undefined,
+    stage2Model: $("selStage2Model") ? String($("selStage2Model").value ?? "") : undefined,
+    stage3Model: $("selStage3Model") ? String($("selStage3Model").value ?? "") : undefined,
+    outputFormat: $("selUvrFormat") ? String($("selUvrFormat").value ?? "") : undefined,
     autoStop: $("chkUvrAutoStop") ? !!$("chkUvrAutoStop").checked : undefined,
     stage1StemTag: $("inpStage1StemTag") ? String($("inpStage1StemTag").value ?? "") : undefined,
     stage2StemTag: $("inpStage2StemTag") ? String($("inpStage2StemTag").value ?? "") : undefined,
@@ -3160,7 +3160,7 @@ function applyUvrInputsToConfig(targetCfg) {
 }
 
 async function saveUvrConfig() {
-  if (!state.config) return;
+  if (!state.config) return null;
   const submittedSnapshot = captureUvrControlSnapshot();
   const nextCfg = applyUvrInputsToConfig(structuredClone(state.config));
   const res = await api("/api/config", {
@@ -3173,6 +3173,7 @@ async function saveUvrConfig() {
     state.hasRcloneClientSecret = Boolean(res.has_rclone_client_secret);
     syncUvrConfigToUI(res.config, submittedSnapshot);
   }
+  return res?.config || nextCfg;
 }
 
 async function runUvr() {
@@ -3186,7 +3187,7 @@ async function runUvr() {
   state.inFlightAction = true;
   resetProgressCtx("uvr", stages.length, 1);
   try {
-    await saveUvrConfig();
+    const savedCfg = await saveUvrConfig();
     if (state.config) state.config.last_batch = state.activeBatch;
     await api("/api/uvr/run", {
       method: "POST",
@@ -3195,7 +3196,7 @@ async function runUvr() {
         batch_name: state.activeBatch,
         stages,
         overwrite: $("chkUvrOverwrite").checked,
-        auto_stop: $("chkUvrAutoStop").checked,
+        auto_stop: savedCfg ? !!savedCfg.auto_stop_after_uvr : $("chkUvrAutoStop").checked,
       }),
     });
     toast("三段分离已启动，请看右侧实时日志");
