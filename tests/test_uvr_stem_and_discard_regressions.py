@@ -1703,8 +1703,9 @@ def test_legacy_long_song_md5_base_compact_stage3_resumes(tmp_path: Path, monkey
     harm_batch.mkdir(parents=True, exist_ok=True)
     derev_batch.mkdir(parents=True, exist_ok=True)
 
-    long_song = "超长测试曲目名称" * 10
+    long_song = "超长测试曲目名称" * 7
     s2_input = harm_batch / f"{long_song}_(Vocals)_model1_(Vocals)_model2.wav"
+    assert len(s2_input.name.encode("utf-8")) <= 255
     s2_input.write_bytes(b"RIFF" + b"\x11" * 2048)
 
     # Probe _legacy_compact_base_prefix so we materialize the exact md5(base)[:6] legacy filename
