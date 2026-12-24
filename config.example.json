@@ -37,8 +37,16 @@
   "hf_model_repo": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main",
   "hf_model_repos": [
     {
-      "name": "默认示例仓库",
+      "name": "明前奶绿",
       "url": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
+    },
+    {
+      "name": "恬豆发芽了-营业",
+      "url": "https://huggingface.co/nigeiwoguolai/tian_dou_fa_ya_le_ying_ye/tree/main"
+    },
+    {
+      "name": "恬豆发芽了-豆姐 v2",
+      "url": "https://huggingface.co/nigeiwoguolai/tiandoufayaledoujie_v2/tree/main"
     }
   ],
   "download_dir": ""

@@ -13,6 +13,20 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 DEFAULT_HF_MODEL_REPO = "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main"
+DEFAULT_HF_MODEL_REPOS: tuple[dict[str, str], ...] = (
+    {
+        "name": "明前奶绿",
+        "url": "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main",
+    },
+    {
+        "name": "恬豆发芽了-营业",
+        "url": "https://huggingface.co/nigeiwoguolai/tian_dou_fa_ya_le_ying_ye/tree/main",
+    },
+    {
+        "name": "恬豆发芽了-豆姐 v2",
+        "url": "https://huggingface.co/nigeiwoguolai/tiandoufayaledoujie_v2/tree/main",
+    },
+)
 MAX_HF_MODEL_REPOS = 50
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -162,11 +176,14 @@ class AppConfig(BaseModel):
             return data
         out = dict(data)
         if "hf_model_repos" not in out:
-            raw_default = out.get("hf_model_repo", DEFAULT_HF_MODEL_REPO)
-            default_url = raw_default.strip() if isinstance(raw_default, str) else ""
-            if isinstance(raw_default, str):
-                out["hf_model_repo"] = default_url
-            out["hf_model_repos"] = [{"name": "", "url": default_url}] if default_url else []
+            if "hf_model_repo" not in out:
+                out["hf_model_repos"] = [dict(item) for item in DEFAULT_HF_MODEL_REPOS]
+            else:
+                raw_default = out.get("hf_model_repo")
+                default_url = raw_default.strip() if isinstance(raw_default, str) else ""
+                if isinstance(raw_default, str):
+                    out["hf_model_repo"] = default_url
+                out["hf_model_repos"] = [{"name": "", "url": default_url}] if default_url else []
         return out
 
     @model_validator(mode="after")
@@ -220,63 +237,107 @@ def consume_config_warning() -> Optional[str]:
     return msg
 
 
-def load_config() -> AppConfig:
+def _save_config_unlocked(cfg: AppConfig) -> AppConfig:
+    payload = json.dumps(cfg.model_dump(), ensure_ascii=False, indent=2)
+    tmp_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{uuid.uuid4().hex}.tmp")
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return cfg
+
+
+def _load_config_from_disk_unlocked() -> AppConfig:
     global _CONFIG_LOAD_WARNING
+    try:
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = dict(raw)
+            if "hf_model_repos" in raw:
+                raw_repos = raw["hf_model_repos"]
+                if isinstance(raw_repos, list):
+                    cleaned_repos = []
+                    for entry in raw_repos:
+                        try:
+                            cleaned_repos.append(HFModelRepoItem.model_validate(entry).model_dump())
+                        except Exception:
+                            continue
+                    raw["hf_model_repos"] = cleaned_repos
+                else:
+                    raw.pop("hf_model_repos", None)
+            if "hf_model_repos" not in raw:
+                raw_default = raw.get("hf_model_repo")
+                if isinstance(raw_default, str) and raw_default.strip():
+                    try:
+                        HFModelRepoItem.model_validate({"name": "", "url": raw_default})
+                    except Exception:
+                        raw["hf_model_repo"] = ""
+                        raw["hf_model_repos"] = []
+        return AppConfig.model_validate(raw)
+    except Exception as exc:
+        bak_path = CONFIG_PATH.with_name("config.json.bak")
+        try:
+            if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_size > 0:
+                shutil.copyfile(CONFIG_PATH, bak_path)
+        except Exception:
+            pass
+        _CONFIG_LOAD_WARNING = (
+            f"读取 config.json 失败（已保留原文件并备份为 config.json.bak），"
+            f"当前临时使用默认配置：{exc}"
+        )
+        return AppConfig()
+
+
+def load_config() -> AppConfig:
     with _CONFIG_LOCK:
         if CONFIG_PATH.exists():
-            try:
-                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    raw = dict(raw)
-                    if "hf_model_repos" in raw:
-                        raw_repos = raw["hf_model_repos"]
-                        if isinstance(raw_repos, list):
-                            cleaned_repos = []
-                            for entry in raw_repos:
-                                try:
-                                    cleaned_repos.append(HFModelRepoItem.model_validate(entry).model_dump())
-                                except Exception:
-                                    continue
-                            raw["hf_model_repos"] = cleaned_repos
-                        else:
-                            raw.pop("hf_model_repos", None)
-                    if "hf_model_repos" not in raw:
-                        raw_default = raw.get("hf_model_repo")
-                        if isinstance(raw_default, str) and raw_default.strip():
-                            try:
-                                HFModelRepoItem.model_validate({"name": "", "url": raw_default})
-                            except Exception:
-                                raw["hf_model_repo"] = ""
-                                raw["hf_model_repos"] = []
-                return AppConfig.model_validate(raw)
-            except Exception as exc:
-                bak_path = CONFIG_PATH.with_name("config.json.bak")
-                try:
-                    if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_size > 0:
-                        shutil.copyfile(CONFIG_PATH, bak_path)
-                except Exception:
-                    pass
-                _CONFIG_LOAD_WARNING = (
-                    f"读取 config.json 失败（已保留原文件并备份为 config.json.bak），"
-                    f"当前临时使用默认配置：{exc}"
-                )
-                return AppConfig()
-    cfg = AppConfig()
-    save_config(cfg)
-    return cfg
+            return _load_config_from_disk_unlocked()
+        cfg = AppConfig()
+        return _save_config_unlocked(cfg)
 
 
 def save_config(cfg: AppConfig) -> AppConfig:
-    payload = json.dumps(cfg.model_dump(), ensure_ascii=False, indent=2)
-    tmp_path = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{uuid.uuid4().hex}.tmp")
     with _CONFIG_LOCK:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with tmp_path.open("w", encoding="utf-8", newline="\n") as fp:
-                fp.write(payload)
-                fp.flush()
-                os.fsync(fp.fileno())
-            os.replace(tmp_path, CONFIG_PATH)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-    return cfg
+        return _save_config_unlocked(cfg)
+
+
+def auto_fill_hf_repo_name(repo_url: str, suggested_name: str) -> tuple[bool, AppConfig]:
+    """Atomically fills a blank remark name for an already-saved HF repo without overwriting manual names."""
+    from backend.hf_manager import normalize_hf_repo_identity
+
+    clean_name = (suggested_name or "").strip()
+    norm_target = normalize_hf_repo_identity(repo_url)
+    with _CONFIG_LOCK:
+        if not CONFIG_PATH.exists():
+            return False, AppConfig()
+        cfg = _load_config_from_disk_unlocked()
+        if not clean_name or not norm_target:
+            return False, cfg
+        changed = False
+        for item in cfg.hf_model_repos:
+            if normalize_hf_repo_identity(item.url) == norm_target:
+                if not (item.name or "").strip():
+                    try:
+                        validated = HFModelRepoItem(name=clean_name, url=item.url)
+                    except Exception:
+                        return False, cfg
+                    if validated.name:
+                        item.name = validated.name
+                        changed = True
+                break
+        if changed:
+            _save_config_unlocked(cfg)
+        return changed, cfg
+
+
+def update_download_dir(download_dir: str) -> AppConfig:
+    """Atomically updates only download_dir on the latest on-disk config."""
+    with _CONFIG_LOCK:
+        cfg = _load_config_from_disk_unlocked() if CONFIG_PATH.exists() else AppConfig()
+        cfg.download_dir = download_dir
+        return _save_config_unlocked(cfg)

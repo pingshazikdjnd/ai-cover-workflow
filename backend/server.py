@@ -34,7 +34,7 @@ from starlette.datastructures import Headers
 from backend.colab_manager import ColabManager, _redact_sensitive_text
 from backend.drive_manager import AUDIO_EXTS, DriveManager, parse_drive_folder_id, parse_drive_folder_ref, validate_local_target_dir
 from backend.gpu_reaper import read_gpu_state, spawn_detached_gpu_reaper
-from backend.hf_manager import EPOCH_RE, inspect_hf_repo, normalize_hf_repo_identity, parse_hf_url
+from backend.hf_manager import EPOCH_RE, inspect_hf_repo, normalize_hf_repo_identity, parse_hf_url, suggest_hf_repo_name
 from backend.config import (
     AppConfig,
     COLAB_SCRIPTS_DIR,
@@ -43,9 +43,11 @@ from backend.config import (
     HFModelRepoItem,
     MAX_HF_MODEL_REPOS,
     UPLOAD_TMP_DIR,
+    auto_fill_hf_repo_name,
     consume_config_warning,
     load_config,
     save_config,
+    update_download_dir,
     validate_uvr_stem_tag,
 )
 from backend.jobs import JobState, LogHub
@@ -708,6 +710,7 @@ class HFImportRequest(BaseModel):
     overwrite: bool = False
     auto_stop: bool = False
     save_to_repos: bool = False
+    repo_name: str = ""
 
 
 class PickFolderRequest(BaseModel):
@@ -2259,7 +2262,32 @@ async def inspect_hf_models(req: HFInspectRequest) -> dict[str, Any]:
     touch_activity()
     cfg = load_config()
     try:
-        return await inspect_hf_repo(cfg, req.repo_url)
+        result = await inspect_hf_repo(cfg, req.repo_url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    suggested_name = (result.get("suggested_repo_name") or "").strip()
+    auto_filled = False
+    if suggested_name:
+        try:
+            auto_filled, updated_cfg = auto_fill_hf_repo_name(req.repo_url, suggested_name)
+        except Exception as exc:
+            hub.log(f"自动补填仓库备注名保存失败（不影响本次模型解析）：{exc}", level="warn")
+            result["auto_fill_error"] = str(exc)
+        else:
+            if auto_filled:
+                result["auto_filled_repo_name"] = True
+                result["hf_model_repos"] = [item.model_dump() for item in updated_cfg.hf_model_repos]
+    if not auto_filled:
+        result["auto_filled_repo_name"] = False
+    return result
+
+
+@app.post("/api/hf/suggest-name")
+async def suggest_hf_models_name(req: HFInspectRequest) -> dict[str, Any]:
+    touch_activity()
+    cfg = load_config()
+    try:
+        return await suggest_hf_repo_name(cfg, req.repo_url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -2291,10 +2319,12 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
 
         cfg = load_config()
         clean_repo_url = req.repo_url.strip()
+        clean_repo_name = (req.repo_name or "").replace("\r", " ").replace("\n", " ").strip()[:64]
         repo_saved = False
+        repo_name_updated = False
         if req.save_to_repos and clean_repo_url:
             try:
-                new_item = HFModelRepoItem(name="", url=clean_repo_url)
+                new_item = HFModelRepoItem(name=clean_repo_name, url=clean_repo_url)
             except (ValidationError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=f"模型仓库地址格式无效：{exc}")
             norm_target = normalize_hf_repo_identity(new_item.url)
@@ -2314,9 +2344,17 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
                         f"已保存的模型仓库列表已达上限 ({MAX_HF_MODEL_REPOS} 条)，未自动追加：{new_item.url}",
                         level="warn",
                     )
-            elif not (cfg.hf_model_repo or "").strip():
-                cfg.hf_model_repo = matched_existing.url
-                save_config(cfg)
+            else:
+                cfg_dirty = False
+                if not (matched_existing.name or "").strip() and new_item.name:
+                    matched_existing.name = new_item.name
+                    repo_name_updated = True
+                    cfg_dirty = True
+                if not (cfg.hf_model_repo or "").strip():
+                    cfg.hf_model_repo = matched_existing.url
+                    cfg_dirty = True
+                if cfg_dirty:
+                    save_config(cfg)
         revision = (req.revision or ref.revision or "main").strip()
         backup_dir = cfg.folders.applio_backup_dir.strip("/")
 
@@ -2365,6 +2403,7 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
         "hf_model_repo": cfg.hf_model_repo,
         "hf_model_repos": [item.model_dump() for item in cfg.hf_model_repos],
         "repo_saved": repo_saved,
+        "repo_name_updated": repo_name_updated,
     }
 
 
@@ -2504,8 +2543,7 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
                 raise HTTPException(status_code=400, detail=str(exc))
             chosen = str(validated_chosen)
             if req.save_as_default:
-                cfg.download_dir = chosen
-                save_config(cfg)
+                update_download_dir(chosen)
         return {"ok": True, "path": chosen, "cancelled": not bool(chosen)}
 
 
