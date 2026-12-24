@@ -478,7 +478,7 @@ def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() ->
     assert sem_en["name_source"] == "heading"
     assert "Trained on 45 minutes" in sem_en["repo_description"]
 
-    # 3. Generic H1 + custom tags -> skips generic heading and system tags
+    # 3. Generic H1 (including bare Chinese "模型") + custom tags -> skips generic heading and system tags
     tags_readme = (
         "---\n"
         "license: mit\n"
@@ -495,6 +495,11 @@ def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() ->
     sem_tags = extract_hf_repo_semantics(tags_readme, None, "demo/jay_model")
     assert sem_tags["suggested_repo_name"] == "周杰伦 · 男声"
     assert sem_tags["name_source"] == "tags"
+
+    for bare_generic in ("模型", "音色模型", "声音模型"):
+        sem_bare = extract_hf_repo_semantics(f"# {bare_generic}\n", None, "demo/plain")
+        assert sem_bare["suggested_repo_name"] == ""
+        assert sem_bare["name_source"] == ""
 
     # 4. Frontmatter explicit title wins over heading
     fm_readme = "---\ntitle: \"Ado Japanese Voice (RVC v2)\"\n---\n# Some Heading\n"
@@ -612,6 +617,36 @@ def test_inspect_auto_fills_blank_name_preserves_manual_and_suggest_name_endpoin
         assert [it.model_dump() for it in cfg_mod.load_config().hf_model_repos] == before_repos
 
 
+def test_inspect_subdirectory_url_falls_back_to_root_readme(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    fetched_readmes: list[str] = []
+
+    def fake_tree(_cfg, _repo_id, _rev, tree_path="", _api_host="huggingface.co"):
+        assert tree_path == "初音未来"
+        # Subtree listing does NOT contain repo-root README.md
+        return [
+            {"type": "file", "path": "初音未来/miku_200e.pth", "size": 50 * 1024 * 1024},
+            {"type": "file", "path": "初音未来/miku.index", "size": 5 * 1024 * 1024},
+        ]
+
+    def fake_readme(_cfg, _repo_id, _rev, readme_path="README.md", _api_host="huggingface.co"):
+        fetched_readmes.append(readme_path)
+        if readme_path == "README.md":
+            return "# 二次元声库合集\n包含多个日系虚拟歌手 RVC 模型。\n"
+        raise urllib.error.HTTPError("https://huggingface.co", 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(hf_mod, "_fetch_tree_sync", fake_tree)
+    monkeypatch.setattr(hf_mod, "_fetch_readme_sync", fake_readme)
+
+    res = asyncio.run(
+        hf_mod.inspect_hf_repo(AppConfig(), "https://huggingface.co/demo/collection/tree/main/初音未来")
+    )
+    assert fetched_readmes == ["README.md"]
+    assert res["suggested_repo_name"] == "二次元声库合集 - 初音未来"
+    assert res["name_source"] == "heading"
+
+
 def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_manual(
     isolated_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -663,11 +698,14 @@ def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_ma
             headers=HDRS,
         )
         assert r1.status_code == 200, r1.text
-        _wait_for_job(hub, r1.json()["job"]["id"])
+        d1 = r1.json()
+        assert d1["repo_saved"] is True
+        assert d1["repo_name_updated"] is False
+        _wait_for_job(hub, d1["job"]["id"])
         saved_new = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_new)
         assert saved_new.name == "星尘 Minus（RVC v2）"
 
-        # 2. Existing blank-named repo gets backfilled
+        # 2. Existing blank-named repo gets backfilled and reports repo_name_updated=True
         r2 = client.post(
             "/api/applio/import-hf",
             json={
@@ -680,11 +718,14 @@ def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_ma
             headers=HDRS,
         )
         assert r2.status_code == 200, r2.text
-        _wait_for_job(hub, r2.json()["job"]["id"])
+        d2 = r2.json()
+        assert d2["repo_saved"] is False
+        assert d2["repo_name_updated"] is True
+        _wait_for_job(hub, d2["job"]["id"])
         saved_blank = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_blank)
         assert saved_blank.name == "自动补填名"
 
-        # 3. Existing manually-named repo is never overwritten
+        # 3. Existing manually-named repo is never overwritten and repo_name_updated=False
         r3 = client.post(
             "/api/applio/import-hf",
             json={
@@ -697,7 +738,10 @@ def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_ma
             headers=HDRS,
         )
         assert r3.status_code == 200, r3.text
-        _wait_for_job(hub, r3.json()["job"]["id"])
+        d3 = r3.json()
+        assert d3["repo_saved"] is False
+        assert d3["repo_name_updated"] is False
+        _wait_for_job(hub, d3["job"]["id"])
         saved_manual = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_manual)
         assert saved_manual.name == "保留手动名"
 
@@ -715,12 +759,15 @@ const assert = require("assert");
 
 const appJs = fs.readFileSync(process.argv[1], "utf8");
 
+const elMap = new Map();
 function makeEl(id, tag = "div") {
+  let _id = id;
   const classes = new Set();
   const children = [];
   const listeners = {};
-  return {
-    id,
+  const el = {
+    get id() { return _id; },
+    set id(v) { _id = v; if (v) elMap.set(v, el); },
     tagName: tag.toUpperCase(),
     type: "",
     value: "",
@@ -768,9 +815,10 @@ function makeEl(id, tag = "div") {
     scrollIntoView: () => {},
     remove: () => {},
   };
+  if (_id) elMap.set(_id, el);
+  return el;
 }
 
-const elMap = new Map();
 function getEl(id) {
   if (!elMap.has(id)) elMap.set(id, makeEl(id));
   return elMap.get(id);
@@ -869,6 +917,23 @@ const sandbox = {
       };
     }
     if (url === "/api/applio/import-hf") {
+      if (body.repo_url === "https://huggingface.co/singer/backfill_open/tree/main") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            job: { id: "job-2" },
+            hf_model_repo: "https://huggingface.co/singer/backfill_open/tree/main",
+            hf_model_repos: [
+              { name: "导入回填新备注", url: "https://huggingface.co/singer/backfill_open/tree/main" },
+              { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+            ],
+            repo_saved: false,
+            repo_name_updated: true,
+          }),
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -880,6 +945,7 @@ const sandbox = {
             { name: "明前奶绿音色模型（RVC v2）", url: "https://huggingface.co/singer/blank_repo/tree/main" },
           ],
           repo_saved: true,
+          repo_name_updated: false,
         }),
       };
     }
@@ -946,6 +1012,47 @@ getEl("settingsModal").classList.add("hidden");
   getEl("cfgHfRepoNewName").value = "";
   await getEl("btnAutoDetectCfgHfRepoName").onclick();
   assert.strictEqual(getEl("cfgHfRepoNewName").value, "Hatsune Miku RVC v2");
+
+  // 5. Open settings modal with active inline edit on row 1: inspect auto-fill on row 0 preserves row 1 edit text
+  getEl("settingsModal").classList.remove("hidden");
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+    { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  T.state.settingsHfEditIdx = 1;
+  T.renderSettingsHfReposList();
+  getEl("cfgHfEditName_1").value = "正在编辑未保存的新备注";
+  getEl("cfgHfEditUrl_1").value = "https://huggingface.co/singer/manual_repo/tree/v2";
+  await T.inspectHfRepo("https://huggingface.co/singer/blank_repo/tree/main", "quick", true, false);
+  assert.strictEqual(T.state.settingsHfReposDraft[0].name, "明前奶绿音色模型（RVC v2）");
+  assert.strictEqual(T.state.settingsHfEditIdx, 1);
+  assert.strictEqual(getEl("cfgHfEditName_1").value, "正在编辑未保存的新备注");
+  assert.strictEqual(getEl("cfgHfEditUrl_1").value, "https://huggingface.co/singer/manual_repo/tree/v2");
+
+  // 6. Open settings modal with active inline edit on row 1: importHfModels backfill (repo_name_updated=true) syncs row 0 draft without erasing row 1 edit
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/backfill_open/tree/main" },
+    { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  T.state.settingsHfEditIdx = 1;
+  T.renderSettingsHfReposList();
+  getEl("cfgHfEditName_1").value = "另一行编辑草稿";
+  T.state.hfInspect = {
+    input_url: "https://huggingface.co/singer/backfill_open/tree/main",
+    canonical_url: "https://huggingface.co/singer/backfill_open/tree/main",
+    revision: "main",
+    suggested_repo_name: "导入回填新备注",
+  };
+  T.state.hfSelectedFiles = new Set(["m.pth"]);
+  getEl("hfTargetFolder").value = "backfill_open";
+  getEl("chkHfSaveRepo").checked = true;
+  await T.importHfModels(false);
+  assert.strictEqual(T.state.settingsHfReposDraft[0].name, "导入回填新备注");
+  assert.strictEqual(T.state.settingsHfEditIdx, 1);
+  assert.strictEqual(getEl("cfgHfEditName_1").value, "另一行编辑草稿");
+
   console.log("FRONTEND_HF_AUTO_NAME_OK");
 })().catch((err) => {
   console.error(err);

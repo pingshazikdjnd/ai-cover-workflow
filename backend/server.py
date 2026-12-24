@@ -2315,6 +2315,7 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
         clean_repo_url = req.repo_url.strip()
         clean_repo_name = (req.repo_name or "").replace("\r", " ").replace("\n", " ").strip()[:64]
         repo_saved = False
+        repo_name_updated = False
         if req.save_to_repos and clean_repo_url:
             try:
                 new_item = HFModelRepoItem(name=clean_repo_name, url=clean_repo_url)
@@ -2341,6 +2342,7 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
                 cfg_dirty = False
                 if not (matched_existing.name or "").strip() and new_item.name:
                     matched_existing.name = new_item.name
+                    repo_name_updated = True
                     cfg_dirty = True
                 if not (cfg.hf_model_repo or "").strip():
                     cfg.hf_model_repo = matched_existing.url
@@ -2395,6 +2397,7 @@ async def import_hf_models(req: HFImportRequest) -> dict[str, Any]:
         "hf_model_repo": cfg.hf_model_repo,
         "hf_model_repos": [item.model_dump() for item in cfg.hf_model_repos],
         "repo_saved": repo_saved,
+        "repo_name_updated": repo_name_updated,
     }
 
 

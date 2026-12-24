@@ -2900,7 +2900,7 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "", force = false, u
           && data.suggested_repo_name
         ) {
           state.settingsHfReposDraft[draftIdx].name = data.suggested_repo_name;
-          renderSettingsHfReposList();
+          renderSettingsHfReposListPreservingEdit();
         }
       }
       renderHfQuickRepoSelect();
@@ -2986,21 +2986,14 @@ async function importHfModels(requireQuickRepo = false) {
         const isModalClosed = !settingsModalEl || settingsModalEl.classList.contains("hidden");
         if (isModalClosed) {
           initSettingsHfReposDraft();
-        } else if (res?.repo_saved) {
+        } else if (res?.repo_saved || res?.repo_name_updated) {
           const savedItem = res.hf_model_repos.find(
             (it) => it?.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it?.url) === usedNorm)
           ) || { name: "", url: usedUrl };
-          const alreadyInDraft = state.settingsHfReposDraft.some(
+          const existingDraftIdx = state.settingsHfReposDraft.findIndex(
             (it) => it.url === usedUrl || (usedNorm && normalizeHfRepoIdentity(it.url) === usedNorm)
           );
-          if (!alreadyInDraft) {
-            const editIdx = state.settingsHfEditIdx;
-            const pendingEdit = editIdx !== -1
-              ? {
-                  name: $(`cfgHfEditName_${editIdx}`)?.value ?? "",
-                  url: $(`cfgHfEditUrl_${editIdx}`)?.value ?? "",
-                }
-              : null;
+          if (existingDraftIdx === -1 && res?.repo_saved) {
             state.settingsHfReposDraft.push({
               name: savedItem.name || "",
               url: savedItem.url || usedUrl,
@@ -3008,11 +3001,16 @@ async function importHfModels(requireQuickRepo = false) {
             if (!state.settingsHfDefaultUrl) {
               state.settingsHfDefaultUrl = state.config.hf_model_repo || savedItem.url || usedUrl;
             }
-            renderSettingsHfReposList();
-            if (pendingEdit && editIdx !== -1) {
-              if ($(`cfgHfEditName_${editIdx}`)) $(`cfgHfEditName_${editIdx}`).value = pendingEdit.name;
-              if ($(`cfgHfEditUrl_${editIdx}`)) $(`cfgHfEditUrl_${editIdx}`).value = pendingEdit.url;
-            }
+            renderSettingsHfReposListPreservingEdit();
+          } else if (
+            existingDraftIdx !== -1
+            && res?.repo_name_updated
+            && state.settingsHfEditIdx !== existingDraftIdx
+            && !(state.settingsHfReposDraft[existingDraftIdx].name || "").trim()
+            && (savedItem.name || "").trim()
+          ) {
+            state.settingsHfReposDraft[existingDraftIdx].name = savedItem.name.trim();
+            renderSettingsHfReposListPreservingEdit();
           }
         }
       }
@@ -3794,6 +3792,25 @@ function commitActiveSettingsHfEdit() {
   return true;
 }
 
+function renderSettingsHfReposListPreservingEdit() {
+  const editIdx = state.settingsHfEditIdx;
+  const pendingEdit = editIdx !== -1
+    ? {
+        name: $(`cfgHfEditName_${editIdx}`)?.value ?? null,
+        url: $(`cfgHfEditUrl_${editIdx}`)?.value ?? null,
+      }
+    : null;
+  renderSettingsHfReposList();
+  if (pendingEdit && state.settingsHfEditIdx === editIdx) {
+    if (pendingEdit.name !== null && $(`cfgHfEditName_${editIdx}`)) {
+      $(`cfgHfEditName_${editIdx}`).value = pendingEdit.name;
+    }
+    if (pendingEdit.url !== null && $(`cfgHfEditUrl_${editIdx}`)) {
+      $(`cfgHfEditUrl_${editIdx}`).value = pendingEdit.url;
+    }
+  }
+}
+
 function renderSettingsHfReposList() {
   const list = $("cfgHfRepoList");
   if (!list) return;
@@ -3937,7 +3954,7 @@ function renderSettingsHfReposList() {
           && !(state.settingsHfReposDraft[matchedIdx].name || "").trim()
         ) {
           state.settingsHfReposDraft[matchedIdx].name = detected;
-          renderSettingsHfReposList();
+          renderSettingsHfReposListPreservingEdit();
           toast(`已识别备注名：${detected}（点击底部「保存设置」后生效）`);
         }
       };

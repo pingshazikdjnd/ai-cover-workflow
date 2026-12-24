@@ -56,6 +56,9 @@ _GENERIC_HEADINGS = {
     "说明",
     "简介",
     "介绍",
+    "模型",
+    "音色模型",
+    "声音模型",
     "模型说明",
     "模型简介",
     "模型介绍",
@@ -759,6 +762,8 @@ async def inspect_hf_repo(cfg: AppConfig, raw_url: str) -> dict[str, Any]:
             if item.get("type") == "file" and str(item.get("path") or "").strip("/").lower() == "readme.md":
                 readme_entry_path = str(item.get("path") or "").strip("/")
                 break
+        if not readme_entry_path and tree_path:
+            readme_entry_path = "README.md"
 
     readme_text = ""
     if readme_entry_path:
