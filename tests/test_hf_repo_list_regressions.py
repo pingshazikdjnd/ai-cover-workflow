@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +13,17 @@ from fastapi.testclient import TestClient
 
 from backend import config as cfg_mod
 from backend import drive_manager as dm_mod
+from backend import hf_manager as hf_mod
 from backend import server as srv_mod
-from backend.config import AppConfig, HFModelRepoItem, MAX_HF_MODEL_REPOS
+from backend.config import (
+    AppConfig,
+    DEFAULT_HF_MODEL_REPO,
+    DEFAULT_HF_MODEL_REPOS,
+    HFModelRepoItem,
+    MAX_HF_MODEL_REPOS,
+)
 from backend.drive_manager import DriveManager
-from backend.hf_manager import normalize_hf_repo_identity
+from backend.hf_manager import extract_hf_repo_semantics, normalize_hf_repo_identity
 from backend.jobs import LogHub
 
 HDRS = {"X-Requested-With": "ai-cover-console"}
@@ -414,3 +424,541 @@ def test_import_hf_save_to_repos_respects_default_and_deduplicates(
         assert r5.status_code == 400
         assert len(hub.jobs) == jobs_before_bad
         assert [it.url for it in cfg_mod.load_config().hf_model_repos] == [url_c]
+
+
+def test_default_hf_model_repos_include_three_presets_and_example_matches() -> None:
+    fresh = AppConfig()
+    assert fresh.hf_model_repo == DEFAULT_HF_MODEL_REPO
+    assert [it.model_dump() for it in fresh.hf_model_repos] == [dict(x) for x in DEFAULT_HF_MODEL_REPOS]
+    assert [it.name for it in fresh.hf_model_repos] == [
+        "明前奶绿",
+        "恬豆发芽了-营业",
+        "恬豆发芽了-豆姐 v2",
+    ]
+    assert [it.url for it in fresh.hf_model_repos] == [
+        "https://huggingface.co/nigeiwoguolai/mingqiannailv/tree/main",
+        "https://huggingface.co/nigeiwoguolai/tian_dou_fa_ya_le_ying_ye/tree/main",
+        "https://huggingface.co/nigeiwoguolai/tiandoufayaledoujie_v2/tree/main",
+    ]
+
+    example_path = Path(__file__).resolve().parent.parent / "config.example.json"
+    example_raw = json.loads(example_path.read_text(encoding="utf-8"))
+    example_cfg = AppConfig.model_validate(example_raw)
+    assert [it.model_dump() for it in example_cfg.hf_model_repos] == [dict(x) for x in DEFAULT_HF_MODEL_REPOS]
+    assert example_cfg.hf_model_repo == DEFAULT_HF_MODEL_REPO
+
+
+def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() -> None:
+    # 1. Real-world Chinese Model Card (mingqiannailv style)
+    zh_readme = (
+        "---\n"
+        "license: cc-by-nc-4.0\n"
+        "language:\n"
+        "- zh\n"
+        "pipeline_tag: audio-to-audio\n"
+        "tags:\n"
+        "- 明前奶绿\n"
+        "---\n"
+        "# 明前奶绿音色模型（RVC v2）\n\n"
+        "基于[明前奶绿歌声数据集 v2](https://huggingface.co/datasets/x/y)训练的 RVC v2 声音转换模型。\n"
+    )
+    sem_zh = extract_hf_repo_semantics(zh_readme, None, "nigeiwoguolai/mingqiannailv")
+    assert sem_zh["suggested_repo_name"] == "明前奶绿音色模型（RVC v2）"
+    assert sem_zh["name_source"] == "heading"
+    assert "明前奶绿歌声数据集 v2" in sem_zh["repo_description"]
+
+    # 2. English Model Card with badge image and markdown link in H1
+    en_readme = (
+        "![banner](https://example.com/banner.png)\n"
+        "# [Hatsune Miku](https://example.com) **RVC v2 (40k)** ![badge](https://img.shields.io/a)\n\n"
+        "Trained on 45 minutes of clean Japanese vocal stems using RMVPE.\n"
+    )
+    sem_en = extract_hf_repo_semantics(en_readme, None, "demo/miku_rvc")
+    assert sem_en["suggested_repo_name"] == "Hatsune Miku RVC v2 (40k)"
+    assert sem_en["name_source"] == "heading"
+    assert "Trained on 45 minutes" in sem_en["repo_description"]
+
+    # 3. Generic H1 + custom tags -> skips generic heading and system tags
+    tags_readme = (
+        "---\n"
+        "license: mit\n"
+        "tags:\n"
+        "  - rvc\n"
+        "  - audio-to-audio\n"
+        "  - zh\n"
+        "  - license:mit\n"
+        "  - 周杰伦\n"
+        "  - 男声\n"
+        "---\n"
+        "# Model Card\n"
+    )
+    sem_tags = extract_hf_repo_semantics(tags_readme, None, "demo/jay_model")
+    assert sem_tags["suggested_repo_name"] == "周杰伦 · 男声"
+    assert sem_tags["name_source"] == "tags"
+
+    # 4. Frontmatter explicit title wins over heading
+    fm_readme = "---\ntitle: \"Ado Japanese Voice (RVC v2)\"\n---\n# Some Heading\n"
+    sem_fm = extract_hf_repo_semantics(fm_readme, None, "demo/ado")
+    assert sem_fm["suggested_repo_name"] == "Ado Japanese Voice (RVC v2)"
+    assert sem_fm["name_source"] == "frontmatter"
+
+    # 5. Prose-only README falls back to concise summary clause
+    prose_readme = "这是一个清澈女声日系流行翻唱音色模型，推荐索引率 0.4。\n"
+    sem_prose = extract_hf_repo_semantics(prose_readme, None, "demo/singer_x")
+    assert sem_prose["suggested_repo_name"] == "这是一个清澈女声日系流行翻唱音色模型"
+    assert sem_prose["name_source"] == "summary"
+
+    # 6. License-only empty README returns blank (does not pollute with redundant slug)
+    empty_readme = "---\nlicense: cc-by-nc-4.0\n---\n"
+    sem_empty = extract_hf_repo_semantics(
+        empty_readme,
+        {"cardData": {"license": "cc-by-nc-4.0"}, "tags": ["license:cc-by-nc-4.0", "region:us"]},
+        "nigeiwoguolai/tian_dou_fa_ya_le_ying_ye",
+    )
+    assert sem_empty["suggested_repo_name"] == ""
+    assert sem_empty["name_source"] == ""
+
+    # 7. Subpath combines with root README title unless from_subpath_readme=True
+    sem_sub = extract_hf_repo_semantics(
+        "# 二次元声库合集\n",
+        None,
+        "demo/collection",
+        subpath="初音未来",
+        from_subpath_readme=False,
+    )
+    assert sem_sub["suggested_repo_name"] == "二次元声库合集 - 初音未来"
+    sem_sub_own = extract_hf_repo_semantics(
+        "# 初音未来专属声库\n",
+        None,
+        "demo/collection",
+        subpath="初音未来",
+        from_subpath_readme=True,
+    )
+    assert sem_sub_own["suggested_repo_name"] == "初音未来专属声库"
+
+    # 8. Overlong heading is cleanly bounded <= 64 chars with no newlines
+    long_readme = f"# {'超长歌手音色模型介绍名称' * 10}\n"
+    sem_long = extract_hf_repo_semantics(long_readme, None, "demo/long")
+    assert 0 < len(sem_long["suggested_repo_name"]) <= 64
+    assert "\n" not in sem_long["suggested_repo_name"]
+
+
+def test_inspect_auto_fills_blank_name_preserves_manual_and_suggest_name_endpoint(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url_blank = "https://huggingface.co/singer/blank_repo/tree/main"
+    url_manual = "https://huggingface.co/singer/manual_repo/tree/main"
+    url_meta_only = "https://huggingface.co/singer/meta_only/tree/main"
+
+    cfg_mod.save_config(
+        AppConfig(
+            download_dir=str(isolated_env["dl_dir"]),
+            hf_model_repo=url_blank,
+            hf_model_repos=[
+                HFModelRepoItem(name="", url=url_blank),
+                HFModelRepoItem(name="我的手动备注", url=url_manual),
+            ],
+        )
+    )
+
+    def fake_tree(_cfg, repo_id, _rev, _tree_path="", _api_host="huggingface.co"):
+        return [
+            {"type": "file", "path": "README.md", "size": 256},
+            {"type": "file", "path": "voice_200e.pth", "size": 50 * 1024 * 1024},
+            {"type": "file", "path": "voice.index", "size": 5 * 1024 * 1024},
+        ]
+
+    def fake_readme(_cfg, repo_id, _rev, _readme_path="README.md", _api_host="huggingface.co"):
+        if repo_id == "singer/blank_repo":
+            return "# 洛天依清唱音色（RVC v2）\n高质量干音训练。\n"
+        if repo_id == "singer/manual_repo":
+            return "# 另一个标题\n"
+        raise urllib.error.HTTPError("https://huggingface.co", 404, "Not Found", {}, None)
+
+    def fake_meta(_cfg, repo_id, _api_host="huggingface.co"):
+        if repo_id == "singer/meta_only":
+            return {"tags": ["audio-to-audio", "region:us", "花谱 KAF"], "cardData": {}}
+        return {}
+
+    monkeypatch.setattr(hf_mod, "_fetch_tree_sync", fake_tree)
+    monkeypatch.setattr(hf_mod, "_fetch_readme_sync", fake_readme)
+    monkeypatch.setattr(hf_mod, "_fetch_model_meta_sync", fake_meta)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        # 1. Inspecting blank-named saved repo auto-fills and persists its remark name
+        r1 = client.post("/api/hf/inspect", json={"repo_url": url_blank}, headers=HDRS)
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["suggested_repo_name"] == "洛天依清唱音色（RVC v2）"
+        assert d1["auto_filled_repo_name"] is True
+        assert d1["hf_model_repos"][0]["name"] == "洛天依清唱音色（RVC v2）"
+        assert cfg_mod.load_config().hf_model_repos[0].name == "洛天依清唱音色（RVC v2）"
+
+        # 2. Inspecting manually-named saved repo NEVER overwrites manual name
+        r2 = client.post("/api/hf/inspect", json={"repo_url": url_manual}, headers=HDRS)
+        assert r2.status_code == 200, r2.text
+        d2 = r2.json()
+        assert d2["suggested_repo_name"] == "另一个标题"
+        assert d2["auto_filled_repo_name"] is False
+        assert cfg_mod.load_config().hf_model_repos[1].name == "我的手动备注"
+
+        # 3. /api/hf/suggest-name falls back to model metadata tags when README is 404, without mutating config
+        before_repos = [it.model_dump() for it in cfg_mod.load_config().hf_model_repos]
+        r3 = client.post("/api/hf/suggest-name", json={"repo_url": url_meta_only}, headers=HDRS)
+        assert r3.status_code == 200, r3.text
+        d3 = r3.json()
+        assert d3["suggested_repo_name"] == "花谱 KAF"
+        assert d3["name_source"] == "tags"
+        assert [it.model_dump() for it in cfg_mod.load_config().hf_model_repos] == before_repos
+
+
+def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_manual(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    colab = isolated_env["colab"]
+    gdrive = isolated_env["gdrive"]
+    hub = isolated_env["hub"]
+
+    url_manual = "https://huggingface.co/singer/keep_manual/tree/main"
+    url_blank = "https://huggingface.co/singer/fill_blank/tree/main"
+    url_new = "https://huggingface.co/singer/brand_new/tree/main"
+    cfg_mod.save_config(
+        AppConfig(
+            download_dir=str(isolated_env["dl_dir"]),
+            hf_model_repo=url_manual,
+            hf_model_repos=[
+                HFModelRepoItem(name="保留手动名", url=url_manual),
+                HFModelRepoItem(name="", url=url_blank),
+            ],
+        )
+    )
+
+    async def fake_ready(*_a, **_kw):
+        return None
+
+    async def fake_exec(_cfg, _script, payload, **_kw):
+        return {
+            "saved_files": [Path(f).name for f in payload["files"]],
+            "written_files": [{"rel_path": Path(f).name, "size": 64} for f in payload["files"]],
+        }
+
+    async def fake_verify(*_a, **_kw):
+        return True
+
+    monkeypatch.setattr(colab, "ensure_ready", fake_ready)
+    monkeypatch.setattr(colab, "exec_json_script", fake_exec)
+    monkeypatch.setattr(gdrive, "wait_for_remote_files", fake_verify)
+
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        # 1. New repo saved with suggested repo_name
+        r1 = client.post(
+            "/api/applio/import-hf",
+            json={
+                "repo_url": url_new,
+                "folder_name": "new_dir",
+                "files": ["voice.pth"],
+                "save_to_repos": True,
+                "repo_name": "星尘 Minus（RVC v2）",
+            },
+            headers=HDRS,
+        )
+        assert r1.status_code == 200, r1.text
+        _wait_for_job(hub, r1.json()["job"]["id"])
+        saved_new = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_new)
+        assert saved_new.name == "星尘 Minus（RVC v2）"
+
+        # 2. Existing blank-named repo gets backfilled
+        r2 = client.post(
+            "/api/applio/import-hf",
+            json={
+                "repo_url": url_blank,
+                "folder_name": "blank_dir",
+                "files": ["voice.pth"],
+                "save_to_repos": True,
+                "repo_name": "自动补填名",
+            },
+            headers=HDRS,
+        )
+        assert r2.status_code == 200, r2.text
+        _wait_for_job(hub, r2.json()["job"]["id"])
+        saved_blank = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_blank)
+        assert saved_blank.name == "自动补填名"
+
+        # 3. Existing manually-named repo is never overwritten
+        r3 = client.post(
+            "/api/applio/import-hf",
+            json={
+                "repo_url": url_manual,
+                "folder_name": "manual_dir",
+                "files": ["voice.pth"],
+                "save_to_repos": True,
+                "repo_name": "试图覆盖名",
+            },
+            headers=HDRS,
+        )
+        assert r3.status_code == 200, r3.text
+        _wait_for_job(hub, r3.json()["job"]["id"])
+        saved_manual = next(it for it in cfg_mod.load_config().hf_model_repos if it.url == url_manual)
+        assert saved_manual.name == "保留手动名"
+
+
+def test_frontend_hf_repo_auto_detect_and_auto_fill_integration() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not available in PATH")
+
+    app_js_path = Path(__file__).resolve().parent.parent / "frontend" / "app.js"
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appJs = fs.readFileSync(process.argv[1], "utf8");
+
+function makeEl(id, tag = "div") {
+  const classes = new Set();
+  const children = [];
+  const listeners = {};
+  return {
+    id,
+    tagName: tag.toUpperCase(),
+    type: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    hidden: false,
+    open: false,
+    textContent: "",
+    title: "",
+    placeholder: "",
+    maxLength: 0,
+    dataset: {},
+    style: {},
+    children,
+    options: [],
+    className: "",
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+      contains: (c) => classes.has(c),
+    },
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    dispatchEvent: (ev) => {
+      (listeners[ev.type] || []).forEach((fn) => fn(ev));
+    },
+    appendChild: (ch) => {
+      children.push(ch);
+      if (ch.tagName === "OPTION") {
+        // track options on select
+      }
+      return ch;
+    },
+    set innerHTML(_v) {
+      children.length = 0;
+    },
+    get innerHTML() {
+      return "";
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    focus: () => {},
+    scrollIntoView: () => {},
+    remove: () => {},
+  };
+}
+
+const elMap = new Map();
+function getEl(id) {
+  if (!elMap.has(id)) elMap.set(id, makeEl(id));
+  return elMap.get(id);
+}
+
+const fetches = [];
+const toasts = [];
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  structuredClone,
+  Headers,
+  URL,
+  URLSearchParams,
+  EventSource: function () {
+    return { addEventListener() {}, close() {} };
+  },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  window: {
+    location: { origin: "http://127.0.0.1:8765", hostname: "127.0.0.1" },
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  },
+  document: {
+    documentElement: { getAttribute: () => "light", setAttribute: () => {} },
+    getElementById: (id) => getEl(id),
+    createElement: (tag) => makeEl("", tag),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {},
+    body: makeEl("body", "body"),
+  },
+  fetch: async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    fetches.push({ url, method: opts.method || "GET", body });
+    if (url === "/api/config") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          config: {
+            hf_model_repo: "https://huggingface.co/singer/blank_repo/tree/main",
+            hf_model_repos: [
+              { name: "", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+              { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+            ],
+            folders: {},
+            uvr: {},
+          },
+        }),
+      };
+    }
+    if (url === "/api/hf/inspect") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          input_url: body.repo_url,
+          repo_id: "singer/blank_repo",
+          revision: "main",
+          canonical_url: "https://huggingface.co/singer/blank_repo/tree/main",
+          suggested_folder_name: "blank_repo",
+          suggested_repo_name: "明前奶绿音色模型（RVC v2）",
+          repo_description: "基于明前奶绿数据集训练",
+          name_source: "heading",
+          auto_filled_repo_name: true,
+          hf_model_repos: [
+            { name: "明前奶绿音色模型（RVC v2）", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+            { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+          ],
+          folders: [],
+          files: [{ path: "m.pth", name: "m.pth", folder: "", ext: ".pth", size: 1024, size_mb: 0.1, is_training_weight: false }],
+          recommended_pth: "m.pth",
+          recommended_index: "",
+          recommended_files: ["m.pth"],
+        }),
+      };
+    }
+    if (url === "/api/hf/suggest-name") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          repo_id: "singer/demo",
+          suggested_repo_name: "Hatsune Miku RVC v2",
+          repo_description: "Vocal model",
+          name_source: "heading",
+        }),
+      };
+    }
+    if (url === "/api/applio/import-hf") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          job: { id: "job-1" },
+          hf_model_repo: "https://huggingface.co/singer/blank_repo/tree/main",
+          hf_model_repos: [
+            { name: "明前奶绿音色模型（RVC v2）", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+          ],
+          repo_saved: true,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  },
+};
+sandbox.globalThis = sandbox;
+const ctx = vm.createContext(sandbox);
+const testableSrc = appJs.replace(
+  /init\(\);\s*$/,
+  "\nglobalThis.__test = { state, bindEvents, inspectHfRepo, importHfModels, initSettingsHfReposDraft, renderSettingsHfReposList, detectHfRepoName };"
+);
+vm.runInContext(testableSrc, ctx);
+
+const T = ctx.__test;
+T.bindEvents();
+T.state.status = { logged_in: true };
+T.state.config = {
+  hf_model_repo: "https://huggingface.co/singer/blank_repo/tree/main",
+  hf_model_repos: [
+    { name: "", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+    { name: "手动备注", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+  ],
+};
+getEl("settingsModal").classList.add("hidden");
+
+(async () => {
+  // 1. Inspecting blank-named repo syncs auto-filled remark name into state.config, summary & quick select
+  await T.inspectHfRepo("https://huggingface.co/singer/blank_repo/tree/main", "quick", true, false);
+  assert.strictEqual(T.state.config.hf_model_repos[0].name, "明前奶绿音色模型（RVC v2）");
+  assert.ok(getEl("hfInspectSummary").textContent.includes("识别备注：明前奶绿音色模型（RVC v2）"));
+  assert.strictEqual(getEl("hfInspectSummary").title, "基于明前奶绿数据集训练");
+  const quickOptLabels = getEl("hfQuickRepoSelect").children.map((o) => o.textContent);
+  assert.ok(quickOptLabels[0].startsWith("明前奶绿音色模型（RVC v2） · "));
+
+  // 2. importHfModels passes suggested_repo_name as repo_name when save_to_repos=true
+  getEl("chkHfSaveRepo").checked = true;
+  await T.importHfModels(false);
+  const importCall = fetches.find((f) => f.url === "/api/applio/import-hf");
+  assert.ok(importCall);
+  assert.strictEqual(importCall.body.save_to_repos, true);
+  assert.strictEqual(importCall.body.repo_name, "明前奶绿音色模型（RVC v2）");
+
+  // 3. Settings modal per-row auto-detect button appears only on blank-named row and fills draft name
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/demo/tree/main" },
+    { name: "已有手工名", url: "https://huggingface.co/singer/manual_repo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  const rows = getEl("cfgHfRepoList").children;
+  assert.strictEqual(rows.length, 2);
+  const row0Buttons = rows[0].children[1].children;
+  const row1Buttons = rows[1].children[1].children;
+  const autoBtn0 = row0Buttons.find((b) => b.textContent === "自动识别");
+  const autoBtn1 = row1Buttons.find((b) => b.textContent === "自动识别");
+  assert.ok(autoBtn0, "Blank-named row should expose 自动识别 button");
+  assert.strictEqual(autoBtn1, undefined, "Manually-named row should not show row-level 自动识别 button");
+  await autoBtn0.onclick();
+  assert.strictEqual(T.state.settingsHfReposDraft[0].name, "Hatsune Miku RVC v2");
+  assert.strictEqual(T.state.settingsHfReposDraft[1].name, "已有手工名");
+
+  // 4. Clicking Settings top-row 自动识别 button calls /api/hf/suggest-name and populates cfgHfRepoNewName
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/singer/demo/tree/main";
+  getEl("cfgHfRepoNewName").value = "";
+  await getEl("btnAutoDetectCfgHfRepoName").onclick();
+  assert.strictEqual(getEl("cfgHfRepoNewName").value, "Hatsune Miku RVC v2");
+  console.log("FRONTEND_HF_AUTO_NAME_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", harness, str(app_js_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "FRONTEND_HF_AUTO_NAME_OK" in proc.stdout

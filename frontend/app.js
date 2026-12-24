@@ -2802,10 +2802,14 @@ function applyHfInspectData(data, toastMsg = "") {
   const idxCnt = (data.files || []).filter((f) => f.ext === ".index").length;
   const zipCnt = (data.files || []).filter((f) => f.ext === ".zip").length;
   const parts = [`仓库：${data.repo_id} (${data.revision})`];
+  if (data.suggested_repo_name) parts.push(`识别备注：${data.suggested_repo_name}`);
   if (pthCnt) parts.push(`${pthCnt} 个 .pth`);
   if (idxCnt) parts.push(`${idxCnt} 个 .index`);
   if (zipCnt) parts.push(`${zipCnt} 个 .zip`);
-  if ($("hfInspectSummary")) $("hfInspectSummary").textContent = parts.join(" · ");
+  if ($("hfInspectSummary")) {
+    $("hfInspectSummary").textContent = parts.join(" · ");
+    $("hfInspectSummary").title = data.repo_description || "";
+  }
 
   const folderWrap = $("hfFolderFilterWrap");
   const folderSel = $("hfFolderFilter");
@@ -2878,10 +2882,40 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "", force = false, u
       body: JSON.stringify({ repo_url: repoUrl }),
     });
     if (reqSeq !== state.hfInspectSeq) return;
+    if (data?.auto_filled_repo_name && Array.isArray(data?.hf_model_repos) && state.config) {
+      state.config.hf_model_repos = data.hf_model_repos;
+      const settingsModalEl = $("settingsModal");
+      const isModalClosed = !settingsModalEl || settingsModalEl.classList.contains("hidden");
+      if (isModalClosed) {
+        initSettingsHfReposDraft();
+      } else {
+        const targetNorm = normalizeHfRepoIdentity(repoUrl);
+        const draftIdx = state.settingsHfReposDraft.findIndex(
+          (it) => it.url === repoUrl || (targetNorm && normalizeHfRepoIdentity(it.url) === targetNorm)
+        );
+        if (
+          draftIdx !== -1
+          && !(state.settingsHfReposDraft[draftIdx].name || "").trim()
+          && state.settingsHfEditIdx !== draftIdx
+          && data.suggested_repo_name
+        ) {
+          state.settingsHfReposDraft[draftIdx].name = data.suggested_repo_name;
+          renderSettingsHfReposList();
+        }
+      }
+      renderHfQuickRepoSelect();
+      syncHfQuickRepoLabel();
+    }
     if (cacheKey) state.hfInspectCache.set(cacheKey, data);
     const inNorm = normalizeHfRepoIdentity(data?.input_url || "");
     if (inNorm && inNorm !== cacheKey) state.hfInspectCache.set(inNorm, data);
-    applyHfInspectData(data, `解析完成，已为你预选推荐模型（共 ${(data.recommended_files || []).length} 个文件）`);
+    const autoNameSuffix = data?.auto_filled_repo_name && data?.suggested_repo_name
+      ? `；已自动识别备注名：${data.suggested_repo_name}`
+      : "";
+    applyHfInspectData(
+      data,
+      `解析完成，已为你预选推荐模型（共 ${(data.recommended_files || []).length} 个文件${autoNameSuffix}）`
+    );
     return data;
   } catch (err) {
     if (reqSeq !== state.hfInspectSeq) return;
@@ -2931,6 +2965,7 @@ async function importHfModels(requireQuickRepo = false) {
         overwrite: $("chkHfOverwrite").checked,
         auto_stop: false,
         save_to_repos: saveToRepos,
+        repo_name: saveToRepos ? String(inspectSnapshot.suggested_repo_name || "").trim() : "",
       }),
     });
     const usedNorm = normalizeHfRepoIdentity(usedUrl);
@@ -3653,6 +3688,44 @@ function initSettingsHfReposDraft() {
   renderSettingsHfReposList();
 }
 
+async function detectHfRepoName(rawUrl, btnEl = null) {
+  const url = String(rawUrl || "").trim();
+  if (!url) {
+    toast("请先填写 Hugging Face 模型仓库地址", "err");
+    return null;
+  }
+  if (!isValidHfRepoUrlFormat(url)) {
+    toast("无法识别的 Hugging Face 仓库地址，请填写如 https://huggingface.co/用户名/仓库名", "err");
+    return null;
+  }
+  const origText = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "识别中...";
+  }
+  try {
+    const res = await api("/api/hf/suggest-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repo_url: url }),
+    });
+    const name = String(res?.suggested_repo_name || "").trim();
+    if (!name) {
+      toast("该仓库暂无可识别的中/英文介绍或标签，请手动填写备注名", "warn");
+      return "";
+    }
+    return name;
+  } catch (err) {
+    toast(err.message, "err");
+    return null;
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origText;
+    }
+  }
+}
+
 function validateSettingsHfRepoFields(rawName, rawUrl, ignoreIdx = -1) {
   const name = String(rawName || "").trim();
   const url = String(rawUrl || "").trim();
@@ -3766,6 +3839,20 @@ function renderSettingsHfReposList() {
 
       const editActs = document.createElement("div");
       editActs.className = "hf-repo-item-actions";
+      const btnAutoEdit = document.createElement("button");
+      btnAutoEdit.type = "button";
+      btnAutoEdit.className = "btn btn-ghost btn-xs";
+      btnAutoEdit.textContent = "自动识别";
+      btnAutoEdit.title = "读取仓库 README 与标签自动识别备注名";
+      btnAutoEdit.onclick = async () => {
+        const targetUrl = urlIn.value.trim();
+        const detected = await detectHfRepoName(targetUrl, btnAutoEdit);
+        if (detected === null || !detected) return;
+        if (state.settingsHfEditIdx !== idx || urlIn.value.trim() !== targetUrl) return;
+        nameIn.value = detected;
+        toast(`已识别备注名：${detected}`);
+      };
+
       const btnSaveEdit = document.createElement("button");
       btnSaveEdit.type = "button";
       btnSaveEdit.className = "btn btn-primary btn-xs";
@@ -3780,6 +3867,7 @@ function renderSettingsHfReposList() {
         state.settingsHfEditIdx = -1;
         renderSettingsHfReposList();
       };
+      editActs.appendChild(btnAutoEdit);
       editActs.appendChild(btnSaveEdit);
       editActs.appendChild(btnCancelEdit);
 
@@ -3826,6 +3914,34 @@ function renderSettingsHfReposList() {
         renderSettingsHfReposList();
       };
       actions.appendChild(btnDef);
+    }
+
+    if (!(item.name || "").trim()) {
+      const btnAutoRow = document.createElement("button");
+      btnAutoRow.type = "button";
+      btnAutoRow.className = "btn btn-ghost btn-xs";
+      btnAutoRow.textContent = "自动识别";
+      btnAutoRow.title = "读取仓库 README 与标签自动识别备注名";
+      btnAutoRow.onclick = async () => {
+        if (state.settingsHfEditIdx !== -1 && !commitActiveSettingsHfEdit()) return;
+        const targetUrl = item.url;
+        const targetNorm = normalizeHfRepoIdentity(targetUrl);
+        const detected = await detectHfRepoName(targetUrl, btnAutoRow);
+        if (detected === null || !detected) return;
+        const matchedIdx = state.settingsHfReposDraft.findIndex(
+          (it) => it.url === targetUrl || (targetNorm && normalizeHfRepoIdentity(it.url) === targetNorm)
+        );
+        if (
+          matchedIdx !== -1
+          && state.settingsHfEditIdx !== matchedIdx
+          && !(state.settingsHfReposDraft[matchedIdx].name || "").trim()
+        ) {
+          state.settingsHfReposDraft[matchedIdx].name = detected;
+          renderSettingsHfReposList();
+          toast(`已识别备注名：${detected}（点击底部「保存设置」后生效）`);
+        }
+      };
+      actions.appendChild(btnAutoRow);
     }
 
     const btnEdit = document.createElement("button");
@@ -4591,6 +4707,18 @@ function bindEvents() {
   });
 
   const closeModal = () => closeSettingsModal();
+  if ($("btnAutoDetectCfgHfRepoName")) {
+    $("btnAutoDetectCfgHfRepoName").onclick = async () => {
+      const urlEl = $("cfgHfRepoNewUrl");
+      const nameEl = $("cfgHfRepoNewName");
+      const targetUrl = (urlEl?.value || "").trim();
+      const detected = await detectHfRepoName(targetUrl, $("btnAutoDetectCfgHfRepoName"));
+      if (detected === null || !detected) return;
+      if (urlEl && urlEl.value.trim() !== targetUrl) return;
+      if (nameEl) nameEl.value = detected;
+      toast(`已识别备注名：${detected}`);
+    };
+  }
   if ($("btnAddCfgHfRepo")) {
     $("btnAddCfgHfRepo").onclick = () => {
       addHfRepoToDraft(
