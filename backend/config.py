@@ -333,3 +333,11 @@ def auto_fill_hf_repo_name(repo_url: str, suggested_name: str) -> tuple[bool, Ap
         if changed:
             _save_config_unlocked(cfg)
         return changed, cfg
+
+
+def update_download_dir(download_dir: str) -> AppConfig:
+    """Atomically updates only download_dir on the latest on-disk config."""
+    with _CONFIG_LOCK:
+        cfg = _load_config_from_disk_unlocked() if CONFIG_PATH.exists() else AppConfig()
+        cfg.download_dir = download_dir
+        return _save_config_unlocked(cfg)

@@ -523,7 +523,7 @@ def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() ->
     assert sem_empty["suggested_repo_name"] == ""
     assert sem_empty["name_source"] == ""
 
-    # 7. Subpath combines with root README title unless from_subpath_readme=True
+    # 7. Subpath combines with root README title (reserving space even for 64-char titles) unless from_subpath_readme=True
     sem_sub = extract_hf_repo_semantics(
         "# 二次元声库合集\n",
         None,
@@ -540,6 +540,15 @@ def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() ->
         from_subpath_readme=True,
     )
     assert sem_sub_own["suggested_repo_name"] == "初音未来专属声库"
+
+    long_root = f"# {'声' * 64}\n"
+    sem_sub_a = extract_hf_repo_semantics(long_root, None, "demo/collection", subpath="singerA", from_subpath_readme=False)
+    sem_sub_b = extract_hf_repo_semantics(long_root, None, "demo/collection", subpath="singerB", from_subpath_readme=False)
+    assert len(sem_sub_a["suggested_repo_name"]) <= 64
+    assert len(sem_sub_b["suggested_repo_name"]) <= 64
+    assert sem_sub_a["suggested_repo_name"].endswith(" - singerA")
+    assert sem_sub_b["suggested_repo_name"].endswith(" - singerB")
+    assert sem_sub_a["suggested_repo_name"] != sem_sub_b["suggested_repo_name"]
 
     # 8. Overlong heading is cleanly bounded <= 64 chars with no newlines
     long_readme = f"# {'超长歌手音色模型介绍名称' * 10}\n"
@@ -645,6 +654,126 @@ def test_inspect_subdirectory_url_falls_back_to_root_readme(monkeypatch: pytest.
     assert fetched_readmes == ["README.md"]
     assert res["suggested_repo_name"] == "二次元声库合集 - 初音未来"
     assert res["name_source"] == "heading"
+
+
+def test_inspect_empty_subpath_readme_falls_back_to_root_and_metadata_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    # 1. Empty subpath README falls back to root README and appends subpath leaf
+    calls_1: list[str] = []
+
+    def fake_tree_1(_cfg, _repo_id, _rev, tree_path="", _api_host="huggingface.co"):
+        return [
+            {"type": "file", "path": "初音未来/README.md", "size": 0},
+            {"type": "file", "path": "初音未来/miku.pth", "size": 50 * 1024 * 1024},
+        ]
+
+    def fake_readme_1(_cfg, _repo_id, _rev, readme_path="README.md", _api_host="huggingface.co"):
+        calls_1.append(readme_path)
+        if readme_path == "初音未来/README.md":
+            return "   \n"
+        if readme_path == "README.md":
+            return "# 根合集名称\n"
+        return ""
+
+    monkeypatch.setattr(hf_mod, "_fetch_tree_sync", fake_tree_1)
+    monkeypatch.setattr(hf_mod, "_fetch_readme_sync", fake_readme_1)
+    res1 = asyncio.run(
+        hf_mod.inspect_hf_repo(AppConfig(), "https://huggingface.co/demo/collection/tree/main/初音未来")
+    )
+    assert calls_1 == ["初音未来/README.md", "README.md"]
+    assert res1["suggested_repo_name"] == "根合集名称 - 初音未来"
+
+    # 2. README without semantic title falls back to model metadata tags in inspect_hf_repo
+    def fake_tree_2(_cfg, _repo_id, _rev, tree_path="", _api_host="huggingface.co"):
+        return [
+            {"type": "file", "path": "README.md", "size": 32},
+            {"type": "file", "path": "ai.pth", "size": 50 * 1024 * 1024},
+        ]
+
+    def fake_readme_2(_cfg, _repo_id, _rev, readme_path="README.md", _api_host="huggingface.co"):
+        return "---\nlicense: mit\n---\n"
+
+    def fake_meta_2(_cfg, _repo_id, _api_host="huggingface.co"):
+        return {"tags": ["license:mit", "region:us", "星野爱 Ai"], "cardData": {}}
+
+    monkeypatch.setattr(hf_mod, "_fetch_tree_sync", fake_tree_2)
+    monkeypatch.setattr(hf_mod, "_fetch_readme_sync", fake_readme_2)
+    monkeypatch.setattr(hf_mod, "_fetch_model_meta_sync", fake_meta_2)
+    res2 = asyncio.run(hf_mod.inspect_hf_repo(AppConfig(), "https://huggingface.co/demo/tag_only/tree/main"))
+    assert res2["suggested_repo_name"] == "星野爱 Ai"
+    assert res2["name_source"] == "tags"
+
+
+def test_inspect_survives_auto_fill_persistence_error_and_pick_folder_preserves_new_name(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url_blank = "https://huggingface.co/singer/ro_repo/tree/main"
+    cfg_mod.save_config(
+        AppConfig(
+            download_dir=str(isolated_env["dl_dir"]),
+            hf_model_repo=url_blank,
+            hf_model_repos=[HFModelRepoItem(name="", url=url_blank)],
+        )
+    )
+
+    monkeypatch.setattr(
+        hf_mod,
+        "_fetch_tree_sync",
+        lambda *_a, **_kw: [
+            {"type": "file", "path": "README.md", "size": 64},
+            {"type": "file", "path": "v.pth", "size": 1024},
+        ],
+    )
+    monkeypatch.setattr(hf_mod, "_fetch_readme_sync", lambda *_a, **_kw: "# 只读目录测试模型\n")
+
+    # 1. Auto-fill write failure must NOT fail /api/hf/inspect with HTTP 500
+    def boom_auto_fill(*_a, **_kw):
+        raise PermissionError("read-only config dir")
+
+    monkeypatch.setattr(srv_mod, "auto_fill_hf_repo_name", boom_auto_fill)
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r_ro = client.post("/api/hf/inspect", json={"repo_url": url_blank}, headers=HDRS)
+        assert r_ro.status_code == 200, r_ro.text
+        body = r_ro.json()
+        assert body["ok"] is True
+        assert body["suggested_repo_name"] == "只读目录测试模型"
+        assert body["auto_filled_repo_name"] is False
+        assert "read-only" in body.get("auto_fill_error", "")
+        assert len(body["files"]) == 1
+
+    # 2. Folder picker saving download_dir after await must NOT overwrite a repo name written meanwhile
+    monkeypatch.setattr(srv_mod, "auto_fill_hf_repo_name", cfg_mod.auto_fill_hf_repo_name)
+    new_dl = isolated_env["tmp_path"] / "picked_downloads"
+    new_dl.mkdir(parents=True, exist_ok=True)
+
+    class FakePickerProc:
+        returncode = 0
+
+        async def communicate(self):
+            # Simulate concurrent auto-fill occurring while native folder dialog is open
+            changed, _ = cfg_mod.auto_fill_hf_repo_name(url_blank, "并发写入的新备注")
+            assert changed is True
+            return json.dumps({"path": str(new_dl)}).encode("utf-8"), b""
+
+    async def fake_create_subproc(*_a, **_kw):
+        return FakePickerProc()
+
+    monkeypatch.setattr(srv_mod.asyncio, "create_subprocess_exec", fake_create_subproc)
+    with TestClient(srv_mod.app, base_url="http://127.0.0.1:8765") as client:
+        r_pick = client.post(
+            "/api/local/pick-folder",
+            json={"initial_dir": str(isolated_env["dl_dir"]), "save_as_default": True},
+            headers=HDRS,
+        )
+        assert r_pick.status_code == 200, r_pick.text
+        assert r_pick.json()["path"] == str(new_dl.resolve())
+
+    final_cfg = cfg_mod.load_config()
+    assert final_cfg.download_dir == str(new_dl.resolve())
+    assert final_cfg.hf_model_repos[0].name == "并发写入的新备注"
 
 
 def test_import_hf_saves_and_backfills_semantic_repo_name_without_overwriting_manual(
@@ -826,6 +955,8 @@ function getEl(id) {
 
 const fetches = [];
 const toasts = [];
+let deferSuggest = false;
+let resolveSuggest = null;
 const sandbox = {
   console,
   setTimeout,
@@ -904,6 +1035,22 @@ const sandbox = {
       };
     }
     if (url === "/api/hf/suggest-name") {
+      if (deferSuggest) {
+        return new Promise((resolve) => {
+          resolveSuggest = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                repo_id: "singer/demo",
+                suggested_repo_name: "延迟识别名称",
+                repo_description: "Vocal model",
+                name_source: "heading",
+              }),
+            });
+        });
+      }
       return {
         ok: true,
         status: 200,
@@ -956,7 +1103,7 @@ sandbox.globalThis = sandbox;
 const ctx = vm.createContext(sandbox);
 const testableSrc = appJs.replace(
   /init\(\);\s*$/,
-  "\nglobalThis.__test = { state, bindEvents, inspectHfRepo, importHfModels, initSettingsHfReposDraft, renderSettingsHfReposList, detectHfRepoName };"
+  "\nglobalThis.__test = { state, bindEvents, inspectHfRepo, importHfModels, initSettingsHfReposDraft, renderSettingsHfReposList, renderSettingsHfReposListPreservingEdit, detectHfRepoName };"
 );
 vm.runInContext(testableSrc, ctx);
 
@@ -1052,6 +1199,60 @@ getEl("settingsModal").classList.add("hidden");
   assert.strictEqual(T.state.settingsHfReposDraft[0].name, "导入回填新备注");
   assert.strictEqual(T.state.settingsHfEditIdx, 1);
   assert.strictEqual(getEl("cfgHfEditName_1").value, "另一行编辑草稿");
+
+  // 7. Open modal editing row 0 itself with blank name: inspect auto-fill fills BOTH draft & live input (and skips if user typed manually)
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  T.state.settingsHfEditIdx = 0;
+  T.renderSettingsHfReposList();
+  assert.strictEqual(getEl("cfgHfEditName_0").value, "");
+  await T.inspectHfRepo("https://huggingface.co/singer/blank_repo/tree/main", "quick", true, false);
+  assert.strictEqual(T.state.settingsHfReposDraft[0].name, "明前奶绿音色模型（RVC v2）");
+  assert.strictEqual(getEl("cfgHfEditName_0").value, "明前奶绿音色模型（RVC v2）");
+
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/blank_repo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  T.state.settingsHfEditIdx = 0;
+  T.renderSettingsHfReposList();
+  getEl("cfgHfEditName_0").value = "用户已手打";
+  await T.inspectHfRepo("https://huggingface.co/singer/blank_repo/tree/main", "quick", true, false);
+  assert.strictEqual(getEl("cfgHfEditName_0").value, "用户已手打");
+
+  // 8. Inline btnAutoEdit resolves NEW live input after a background rerender & preserves manual typing during pending detect
+  T.state.config.hf_model_repos = [
+    { name: "", url: "https://huggingface.co/singer/demo/tree/main" },
+  ];
+  T.initSettingsHfReposDraft();
+  T.state.settingsHfEditIdx = 0;
+  T.renderSettingsHfReposList();
+  const editRowActs = getEl("cfgHfRepoList").children[0].children[0].children[1].children;
+  const btnAutoEdit = editRowActs.find((b) => b.textContent === "自动识别");
+  assert.ok(btnAutoEdit);
+  deferSuggest = true;
+  const pInline = btnAutoEdit.onclick();
+  // Trigger background rerender replacing cfgHfEditName_0 with a fresh DOM node
+  const oldInput = getEl("cfgHfEditName_0");
+  T.renderSettingsHfReposListPreservingEdit();
+  const newInput = getEl("cfgHfEditName_0");
+  assert.notStrictEqual(oldInput, newInput);
+  resolveSuggest();
+  await pInline;
+  assert.strictEqual(newInput.value, "延迟识别名称");
+  assert.strictEqual(oldInput.value, "");
+
+  // 9. Typing a manual name while top-row 自动识别 is pending prevents overwrite
+  getEl("cfgHfRepoNewUrl").value = "https://huggingface.co/singer/demo/tree/main";
+  getEl("cfgHfRepoNewName").value = "";
+  const pTop = getEl("btnAutoDetectCfgHfRepoName").onclick();
+  getEl("cfgHfRepoNewName").value = "中途手动输入";
+  resolveSuggest();
+  await pTop;
+  assert.strictEqual(getEl("cfgHfRepoNewName").value, "中途手动输入");
+  deferSuggest = false;
 
   console.log("FRONTEND_HF_AUTO_NAME_OK");
 })().catch((err) => {

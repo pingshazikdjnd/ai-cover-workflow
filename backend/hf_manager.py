@@ -590,8 +590,16 @@ def extract_hf_repo_semantics(
     clean_subpath = (subpath or "").strip("/")
     if suggested_name and clean_subpath and not from_subpath_readme:
         leaf = clean_subpath.rsplit("/", 1)[-1].strip()
-        if leaf and leaf.lower() not in suggested_name.lower():
-            combined = _sanitize_suggested_repo_name(f"{suggested_name} - {leaf}", max_len=64)
+        leaf_clean = _sanitize_suggested_repo_name(leaf, max_len=24)
+        if leaf_clean and leaf_clean.lower() not in suggested_name.lower():
+            sep = " - "
+            title_budget = max(1, 64 - len(sep) - len(leaf_clean))
+            prefix = (
+                _truncate_clean(suggested_name, title_budget) or suggested_name[:title_budget]
+                if len(suggested_name) > title_budget
+                else suggested_name
+            )
+            combined = _sanitize_suggested_repo_name(f"{prefix}{sep}{leaf_clean}", max_len=64)
             if combined:
                 suggested_name = combined
 
@@ -747,33 +755,43 @@ async def inspect_hf_repo(cfg: AppConfig, raw_url: str) -> dict[str, Any]:
 
     folders = sorted({f["folder"] for f in ordered_files if f["folder"]}, key=str.lower)
 
-    # Best-effort semantic name & summary extraction from README (only fetches when README exists in tree)
-    readme_entry_path = ""
-    from_subpath_readme = False
+    # Best-effort semantic name & summary extraction from README (only fetches when README exists in tree or subpath is queried)
+    subpath_readme_path = ""
+    root_readme_path = ""
     if tree_path:
         sub_target = f"{tree_path.strip('/')}/readme.md".lower()
         for item in entries:
             if item.get("type") == "file" and str(item.get("path") or "").strip("/").lower() == sub_target:
-                readme_entry_path = str(item.get("path") or "").strip("/")
-                from_subpath_readme = True
+                subpath_readme_path = str(item.get("path") or "").strip("/")
                 break
-    if not readme_entry_path:
-        for item in entries:
-            if item.get("type") == "file" and str(item.get("path") or "").strip("/").lower() == "readme.md":
-                readme_entry_path = str(item.get("path") or "").strip("/")
-                break
-        if not readme_entry_path and tree_path:
-            readme_entry_path = "README.md"
+    for item in entries:
+        if item.get("type") == "file" and str(item.get("path") or "").strip("/").lower() == "readme.md":
+            root_readme_path = str(item.get("path") or "").strip("/")
+            break
+    if not root_readme_path and tree_path:
+        root_readme_path = "README.md"
 
     readme_text = ""
-    if readme_entry_path:
-        def _query_readme() -> str:
-            try:
-                return _fetch_readme_sync(cfg, ref.repo_id, actual_rev, readme_entry_path, ref.api_host)
-            except Exception:
-                return ""
+    from_subpath_readme = False
+    if subpath_readme_path or root_readme_path:
+        def _query_readme() -> tuple[str, bool]:
+            if subpath_readme_path:
+                try:
+                    sub_text = _fetch_readme_sync(cfg, ref.repo_id, actual_rev, subpath_readme_path, ref.api_host)
+                except Exception:
+                    sub_text = ""
+                if sub_text.strip():
+                    return sub_text, True
+            if root_readme_path:
+                try:
+                    root_text = _fetch_readme_sync(cfg, ref.repo_id, actual_rev, root_readme_path, ref.api_host)
+                except Exception:
+                    root_text = ""
+                if root_text.strip():
+                    return root_text, False
+            return "", False
 
-        readme_text = await asyncio.to_thread(_query_readme)
+        readme_text, from_subpath_readme = await asyncio.to_thread(_query_readme)
 
     semantics = extract_hf_repo_semantics(
         readme_text,
@@ -782,6 +800,23 @@ async def inspect_hf_repo(cfg: AppConfig, raw_url: str) -> dict[str, Any]:
         subpath=ref.subpath if ref.kind == "tree" else "",
         from_subpath_readme=from_subpath_readme,
     )
+
+    if not semantics["suggested_repo_name"] and (subpath_readme_path or root_readme_path):
+        def _query_meta() -> Optional[dict[str, Any]]:
+            try:
+                return _fetch_model_meta_sync(cfg, ref.repo_id, ref.api_host)
+            except Exception:
+                return None
+
+        model_meta = await asyncio.to_thread(_query_meta)
+        if model_meta:
+            semantics = extract_hf_repo_semantics(
+                readme_text,
+                model_meta,
+                ref.repo_id,
+                subpath=ref.subpath if ref.kind == "tree" else "",
+                from_subpath_readme=from_subpath_readme,
+            )
 
     return {
         "ok": True,

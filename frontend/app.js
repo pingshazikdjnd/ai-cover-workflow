@@ -2889,19 +2889,7 @@ async function inspectHfRepo(explicitRepoUrl = "", source = "", force = false, u
       if (isModalClosed) {
         initSettingsHfReposDraft();
       } else {
-        const targetNorm = normalizeHfRepoIdentity(repoUrl);
-        const draftIdx = state.settingsHfReposDraft.findIndex(
-          (it) => it.url === repoUrl || (targetNorm && normalizeHfRepoIdentity(it.url) === targetNorm)
-        );
-        if (
-          draftIdx !== -1
-          && !(state.settingsHfReposDraft[draftIdx].name || "").trim()
-          && state.settingsHfEditIdx !== draftIdx
-          && data.suggested_repo_name
-        ) {
-          state.settingsHfReposDraft[draftIdx].name = data.suggested_repo_name;
-          renderSettingsHfReposListPreservingEdit();
-        }
+        syncBlankDraftRepoName(repoUrl, data.suggested_repo_name);
       }
       renderHfQuickRepoSelect();
       syncHfQuickRepoLabel();
@@ -3002,15 +2990,8 @@ async function importHfModels(requireQuickRepo = false) {
               state.settingsHfDefaultUrl = state.config.hf_model_repo || savedItem.url || usedUrl;
             }
             renderSettingsHfReposListPreservingEdit();
-          } else if (
-            existingDraftIdx !== -1
-            && res?.repo_name_updated
-            && state.settingsHfEditIdx !== existingDraftIdx
-            && !(state.settingsHfReposDraft[existingDraftIdx].name || "").trim()
-            && (savedItem.name || "").trim()
-          ) {
-            state.settingsHfReposDraft[existingDraftIdx].name = savedItem.name.trim();
-            renderSettingsHfReposListPreservingEdit();
+          } else if (existingDraftIdx !== -1 && res?.repo_name_updated && (savedItem.name || "").trim()) {
+            syncBlankDraftRepoName(usedUrl, savedItem.name);
           }
         }
       }
@@ -3792,6 +3773,29 @@ function commitActiveSettingsHfEdit() {
   return true;
 }
 
+function syncBlankDraftRepoName(targetUrl, newName) {
+  const cleanName = String(newName || "").trim();
+  if (!cleanName) return;
+  const targetNorm = normalizeHfRepoIdentity(targetUrl);
+  const draftIdx = state.settingsHfReposDraft.findIndex(
+    (it) => it.url === targetUrl || (targetNorm && normalizeHfRepoIdentity(it.url) === targetNorm)
+  );
+  if (draftIdx === -1 || (state.settingsHfReposDraft[draftIdx].name || "").trim()) return;
+  if (state.settingsHfEditIdx === draftIdx) {
+    const liveNameEl = $(`cfgHfEditName_${draftIdx}`);
+    const liveUrlEl = $(`cfgHfEditUrl_${draftIdx}`);
+    const liveUrl = liveUrlEl ? liveUrlEl.value.trim() : state.settingsHfReposDraft[draftIdx].url;
+    const sameTarget = liveUrl === targetUrl || (targetNorm && normalizeHfRepoIdentity(liveUrl) === targetNorm);
+    if (sameTarget && liveNameEl && !liveNameEl.value.trim()) {
+      state.settingsHfReposDraft[draftIdx].name = cleanName;
+      liveNameEl.value = cleanName;
+    }
+    return;
+  }
+  state.settingsHfReposDraft[draftIdx].name = cleanName;
+  renderSettingsHfReposListPreservingEdit();
+}
+
 function renderSettingsHfReposListPreservingEdit() {
   const editIdx = state.settingsHfEditIdx;
   const pendingEdit = editIdx !== -1
@@ -3862,11 +3866,24 @@ function renderSettingsHfReposList() {
       btnAutoEdit.textContent = "自动识别";
       btnAutoEdit.title = "读取仓库 README 与标签自动识别备注名";
       btnAutoEdit.onclick = async () => {
-        const targetUrl = urlIn.value.trim();
+        const liveUrlBefore = $(`cfgHfEditUrl_${idx}`) || urlIn;
+        const liveNameBefore = $(`cfgHfEditName_${idx}`) || nameIn;
+        const targetUrl = liveUrlBefore.value.trim();
+        const startName = liveNameBefore.value;
         const detected = await detectHfRepoName(targetUrl, btnAutoEdit);
         if (detected === null || !detected) return;
-        if (state.settingsHfEditIdx !== idx || urlIn.value.trim() !== targetUrl) return;
-        nameIn.value = detected;
+        const liveUrlAfter = $(`cfgHfEditUrl_${idx}`);
+        const liveNameAfter = $(`cfgHfEditName_${idx}`);
+        if (
+          state.settingsHfEditIdx !== idx
+          || !liveUrlAfter
+          || !liveNameAfter
+          || liveUrlAfter.value.trim() !== targetUrl
+          || liveNameAfter.value !== startName
+        ) {
+          return;
+        }
+        liveNameAfter.value = detected;
         toast(`已识别备注名：${detected}`);
       };
 
@@ -4729,9 +4746,11 @@ function bindEvents() {
       const urlEl = $("cfgHfRepoNewUrl");
       const nameEl = $("cfgHfRepoNewName");
       const targetUrl = (urlEl?.value || "").trim();
+      const startName = nameEl ? nameEl.value : "";
       const detected = await detectHfRepoName(targetUrl, $("btnAutoDetectCfgHfRepoName"));
       if (detected === null || !detected) return;
       if (urlEl && urlEl.value.trim() !== targetUrl) return;
+      if (nameEl && nameEl.value !== startName) return;
       if (nameEl) nameEl.value = detected;
       toast(`已识别备注名：${detected}`);
     };

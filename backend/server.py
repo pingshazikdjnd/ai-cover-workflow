@@ -47,6 +47,7 @@ from backend.config import (
     consume_config_warning,
     load_config,
     save_config,
+    update_download_dir,
     validate_uvr_stem_tag,
 )
 from backend.jobs import JobState, LogHub
@@ -2267,10 +2268,15 @@ async def inspect_hf_models(req: HFInspectRequest) -> dict[str, Any]:
     suggested_name = (result.get("suggested_repo_name") or "").strip()
     auto_filled = False
     if suggested_name:
-        auto_filled, updated_cfg = auto_fill_hf_repo_name(req.repo_url, suggested_name)
-        if auto_filled:
-            result["auto_filled_repo_name"] = True
-            result["hf_model_repos"] = [item.model_dump() for item in updated_cfg.hf_model_repos]
+        try:
+            auto_filled, updated_cfg = auto_fill_hf_repo_name(req.repo_url, suggested_name)
+        except Exception as exc:
+            hub.log(f"自动补填仓库备注名保存失败（不影响本次模型解析）：{exc}", level="warn")
+            result["auto_fill_error"] = str(exc)
+        else:
+            if auto_filled:
+                result["auto_filled_repo_name"] = True
+                result["hf_model_repos"] = [item.model_dump() for item in updated_cfg.hf_model_repos]
     if not auto_filled:
         result["auto_filled_repo_name"] = False
     return result
@@ -2537,8 +2543,7 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
                 raise HTTPException(status_code=400, detail=str(exc))
             chosen = str(validated_chosen)
             if req.save_as_default:
-                cfg.download_dir = chosen
-                save_config(cfg)
+                update_download_dir(chosen)
         return {"ok": True, "path": chosen, "cancelled": not bool(chosen)}
 
 
