@@ -550,6 +550,17 @@ def test_extract_hf_repo_semantics_chinese_english_tags_and_empty_fallbacks() ->
     assert sem_sub_b["suggested_repo_name"].endswith(" - singerB")
     assert sem_sub_a["suggested_repo_name"] != sem_sub_b["suggested_repo_name"]
 
+    # Containment check must compare against full leaf, not truncated leaf_clean prefix
+    prefixed_root = "# VocalCollectionPrefixOne\n"
+    sem_pref = extract_hf_repo_semantics(
+        prefixed_root,
+        None,
+        "demo/collection",
+        subpath="VocalCollectionPrefixOne_ExtraSuffix",
+        from_subpath_readme=False,
+    )
+    assert " - " in sem_pref["suggested_repo_name"]
+
     # 8. Overlong heading is cleanly bounded <= 64 chars with no newlines
     long_readme = f"# {'超长歌手音色模型介绍名称' * 10}\n"
     sem_long = extract_hf_repo_semantics(long_readme, None, "demo/long")
@@ -705,6 +716,21 @@ def test_inspect_empty_subpath_readme_falls_back_to_root_and_metadata_tags(
     res2 = asyncio.run(hf_mod.inspect_hf_repo(AppConfig(), "https://huggingface.co/demo/tag_only/tree/main"))
     assert res2["suggested_repo_name"] == "星野爱 Ai"
     assert res2["name_source"] == "tags"
+
+    # 3. Repo with NO README entry at all still queries model metadata tags in inspect_hf_repo
+    monkeypatch.setattr(
+        hf_mod,
+        "_fetch_tree_sync",
+        lambda *_a, **_kw: [{"type": "file", "path": "solo.pth", "size": 50 * 1024 * 1024}],
+    )
+    monkeypatch.setattr(
+        hf_mod,
+        "_fetch_model_meta_sync",
+        lambda *_a, **_kw: {"tags": ["license:mit", "无说明标签歌手"], "cardData": {}},
+    )
+    res3 = asyncio.run(hf_mod.inspect_hf_repo(AppConfig(), "https://huggingface.co/demo/no_readme/tree/main"))
+    assert res3["suggested_repo_name"] == "无说明标签歌手"
+    assert res3["name_source"] == "tags"
 
 
 def test_inspect_survives_auto_fill_persistence_error_and_pick_folder_preserves_new_name(

@@ -529,6 +529,7 @@ def test_p2_1_inspect_hf_repo_dedup_training_weights_and_skip_discriminator(
         {"type": "file", "path": "added.index", "size": 10 * 1024 * 1024},
     ]
     monkeypatch.setattr(hf_mod, "_fetch_tree_sync", lambda *_a, **_kw: entries)
+    monkeypatch.setattr(hf_mod, "_fetch_model_meta_sync", lambda *_a, **_kw: {})
 
     res = asyncio.run(hf_mod.inspect_hf_repo(cfg, "owner/train-only-repo"))
     paths = [f["path"] for f in res["files"]]

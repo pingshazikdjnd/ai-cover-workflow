@@ -591,7 +591,7 @@ def extract_hf_repo_semantics(
     if suggested_name and clean_subpath and not from_subpath_readme:
         leaf = clean_subpath.rsplit("/", 1)[-1].strip()
         leaf_clean = _sanitize_suggested_repo_name(leaf, max_len=24)
-        if leaf_clean and leaf_clean.lower() not in suggested_name.lower():
+        if leaf_clean and leaf.lower() not in suggested_name.lower():
             sep = " - "
             title_budget = max(1, 64 - len(sep) - len(leaf_clean))
             prefix = (
@@ -801,7 +801,7 @@ async def inspect_hf_repo(cfg: AppConfig, raw_url: str) -> dict[str, Any]:
         from_subpath_readme=from_subpath_readme,
     )
 
-    if not semantics["suggested_repo_name"] and (subpath_readme_path or root_readme_path):
+    if not semantics["suggested_repo_name"]:
         def _query_meta() -> Optional[dict[str, Any]]:
             try:
                 return _fetch_model_meta_sync(cfg, ref.repo_id, ref.api_host)
