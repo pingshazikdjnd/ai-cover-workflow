@@ -41,9 +41,23 @@ flowchart LR
 
 ---
 
-## 支持平台与前置依赖
+## 下载桌面版（推荐 · 无需安装 Python / uv）
 
-> 当前一键启动脚本（`start.bat` / `start.ps1`）与原生目录选择弹窗面向 **Windows 10 / 11** 设计；macOS / Linux 可在安装相同依赖后直接运行 `uvicorn backend.server:app --host 127.0.0.1 --port 8765`。
+直接前往 [**GitHub Releases**](https://github.com/pingshazikdjnd/ai-cover-workflow/releases/latest) 下载对应系统的安装包即可运行：
+
+* **选 `full`（完整版，推荐）**：已内置 Python 运行时、`google-colab-cli` 与官方 `rclone`，**无需安装 Python、无需安装 `uv`**，双击即用。
+* **选 `lite`（精简版）**：体积更小，未内置 `colab` 与 `rclone`；首次使用时需本机已有 `uv`（用于网页端一键安装 `google-colab-cli`）或外部 `colab` / `rclone`。
+
+| 平台 | 文件说明 |
+| :--- | :--- |
+| **Windows 64 位** | `*-setup.exe`（标准安装向导，无需管理员权限）或 `*-portable.zip`（解压到任意盘双击 `ai-cover-workflow.exe`） |
+| **macOS (Apple Silicon / Intel)** | 分别对应 `*-macos-arm64.dmg` 与 `*-macos-x64.dmg`；拖入「应用程序」后若提示未签名/已损坏，在终端执行一次 `xattr -cr "/Applications/AI Cover Workflow.app"` 即可打开 |
+
+---
+
+## 源码运行（支持平台与前置依赖）
+
+> 如果你希望直接从源码运行：`start.bat` / `start.ps1` 面向 **Windows 10 / 11** 设计；macOS / Linux 可在安装依赖后运行 `python launcher.py` 或 `uvicorn backend.server:app --host 127.0.0.1 --port 8765`。
 
 使用前仅需手动安装 **`uv`**，其余组件（Python 虚拟环境、官方 `rclone.exe`、`google-colab-cli`）均支持首次启动自动拉取或在网页端一键安装：
 
