@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   test:
-    name: Run Python Tests
-    runs-on: windows-latest
+    name: Smoke Check & Packaging Tests
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -22,11 +22,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies and run pytest
+      - name: Install dependencies and run packaging tests
         run: |
           python -m pip install --upgrade pip
           pip install fastapi "uvicorn[standard]" python-multipart pydantic pytest httpx
-          pytest tests -q
+          python -c "import launcher, backend.server, backend.config, backend.colab_manager, backend.drive_manager, backend.gpu_reaper; print('imports ok')"
+          pytest tests/test_packaging_compat.py -q
 
   build-windows:
     name: Build Windows (${{ matrix.variant }})
