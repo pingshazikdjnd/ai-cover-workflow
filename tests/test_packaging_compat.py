@@ -24,20 +24,29 @@ def test_frozen_resource_and_data_roots(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(cfg_mod.sys, "frozen", True, raising=False)
     monkeypatch.setattr(cfg_mod.sys, "_MEIPASS", str(meipass), raising=False)
     monkeypatch.setattr(cfg_mod.sys, "executable", str(exe_dir / "ai-cover-workflow.exe"))
-    monkeypatch.setattr(cfg_mod.sys, "platform", "win32")
 
     assert cfg_mod.is_frozen() is True
     assert cfg_mod._resolve_resource_root() == meipass.resolve()
-    assert cfg_mod._resolve_data_root() == exe_dir.resolve()
 
-    monkeypatch.setattr(cfg_mod, "_is_dir_writable", lambda _p: False)
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localapp"))
-    assert cfg_mod._resolve_data_root() == (tmp_path / "localapp" / "AICoverWorkflow").resolve()
+    if cfg_mod.os.name == "nt":
+        monkeypatch.setattr(cfg_mod.sys, "platform", "win32")
+        assert cfg_mod._resolve_data_root() == exe_dir.resolve()
+
+        monkeypatch.setattr(cfg_mod, "_is_dir_writable", lambda _p: False)
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localapp"))
+        assert cfg_mod._resolve_data_root() == (tmp_path / "localapp" / "AICoverWorkflow").resolve()
+    else:
+        monkeypatch.setattr(cfg_mod.sys, "platform", "linux")
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+        assert cfg_mod._resolve_data_root() == (tmp_path / "xdg" / "ai-cover-workflow").resolve()
 
     monkeypatch.setattr(cfg_mod.sys, "platform", "darwin")
     assert cfg_mod._resolve_data_root() == (
         Path.home() / "Library" / "Application Support" / "AICoverWorkflow"
     ).resolve()
+
+    monkeypatch.setenv("AI_COVER_DATA_DIR", str(tmp_path / "custom_data"))
+    assert cfg_mod._resolve_data_root() == (tmp_path / "custom_data").resolve()
 
 
 def test_bundled_colab_cli_and_rclone_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
