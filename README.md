@@ -45,8 +45,8 @@ flowchart LR
 
 直接前往 [**GitHub Releases**](https://github.com/pingshazikdjnd/ai-cover-workflow/releases/latest) 下载对应系统的安装包即可运行：
 
-* **选 `full`（完整版，推荐）**：已内置 Python 运行时、`google-colab-cli` 与官方 `rclone`，**无需安装 Python、无需安装 `uv`**，双击即用。
-* **选 `lite`（精简版）**：体积更小，未内置 `colab` 与 `rclone`；首次使用时需本机已有 `uv`（用于网页端一键安装 `google-colab-cli`）或外部 `colab` / `rclone`。
+* **选 `full`（完整版，推荐）**：已内置 Python 运行时、`google-colab-cli` 与官方 `rclone`，**无需安装 Python、无需安装 `uv`、无需单独下载 `rclone`**，真正零依赖双击即用。
+* **选 `lite`（精简版）**：体积更小，不需要装 Python，但未内置 `colab` 与 `rclone`；`rclone` 可在启动后的网页顶部直接一键下载，若本机没有外置 `colab` 命令，点网页端一键安装 `colab-cli` 时需要用到本机 `uv`。
 
 | 平台 | 文件说明 |
 | :--- | :--- |
@@ -57,7 +57,9 @@ flowchart LR
 
 ## 源码运行（支持平台与前置依赖）
 
-> 如果你希望直接从源码运行：`start.bat` / `start.ps1` 面向 **Windows 10 / 11** 设计；macOS / Linux 可在安装依赖后运行 `python launcher.py` 或 `uvicorn backend.server:app --host 127.0.0.1 --port 8765`。
+> **提示**：下载上方 **`full`（完整版）**桌面安装包的用户**无需看本节**（也不用装 `uv`）。仅当你从源码运行，或使用 `lite`（精简版）且需要网页一键安装 `colab-cli` 时，才需要安装 `uv`。
+>
+> `start.bat` / `start.ps1` 面向 **Windows 10 / 11** 设计；macOS / Linux 可在安装依赖后运行 `python launcher.py` 或 `uvicorn backend.server:app --host 127.0.0.1 --port 8765`。
 
 使用前仅需手动安装 **`uv`**，其余组件（Python 虚拟环境、官方 `rclone.exe`、`google-colab-cli`）均支持首次启动自动拉取或在网页端一键安装：
 
