@@ -749,9 +749,19 @@ class DriveManager:
         bin_name = "rclone.exe" if platform.system() == "Windows" else "rclone"
         return RCLONE_BIN.with_name(bin_name)
 
+    def _bundled_rclone_bin(self) -> Path:
+        bin_name = "rclone.exe" if platform.system() == "Windows" else "rclone"
+        return cfg_mod.BUNDLED_BIN_DIR / bin_name
+
     def is_installed(self) -> bool:
         preferred = self._preferred_rclone_bin()
-        return preferred.exists() or RCLONE_BIN.exists() or bool(shutil.which("rclone"))
+        bundled = self._bundled_rclone_bin()
+        return (
+            preferred.exists()
+            or RCLONE_BIN.exists()
+            or bundled.exists()
+            or bool(shutil.which("rclone"))
+        )
 
     def _resolve_rclone(self) -> str:
         preferred = self._preferred_rclone_bin()
@@ -759,6 +769,9 @@ class DriveManager:
             return str(preferred)
         if RCLONE_BIN.exists():
             return str(RCLONE_BIN)
+        bundled = self._bundled_rclone_bin()
+        if bundled.exists():
+            return str(bundled)
         found = shutil.which("rclone")
         if found:
             return found

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import math
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -226,6 +228,73 @@ _CCU_PROBE_SCRIPT = (
 )
 
 
+def has_bundled_colab_cli() -> bool:
+    """Returns True when running frozen with google-colab-cli bundled inside."""
+    return bool(getattr(sys, "frozen", False)) and importlib.util.find_spec("colab_cli") is not None
+
+
+def run_ccu_probe_sync() -> str:
+    """Executes the CCU quota probe in-process using bundled colab_cli & google-auth."""
+    try:
+        from google.auth.transport.requests import AuthorizedSession, Request
+        from google.oauth2.credentials import Credentials
+        from colab_cli import auth, client
+    except (ImportError, ModuleNotFoundError) as exc:
+        return json.dumps(
+            {"ok": False, "reason": "probe_setup_error", "error": _redact_sensitive_text(str(exc))},
+            ensure_ascii=False,
+        )
+    try:
+        creds = None
+        keyring_err = None
+        try:
+            tok_json = auth._get_token_from_keyring()
+            if tok_json:
+                creds = Credentials.from_authorized_user_info(json.loads(tok_json))
+        except Exception as exc:
+            keyring_err = exc
+        if not creds and os.path.exists(auth.LEGACY_TOKEN_PATH):
+            creds = Credentials.from_authorized_user_file(auth.LEGACY_TOKEN_PATH)
+        if not creds:
+            if keyring_err is not None:
+                raise keyring_err
+            return json.dumps(
+                {"ok": False, "reason": "not_logged_in", "error": "尚未登录 Colab 账号"},
+                ensure_ascii=False,
+            )
+        if not creds.valid:
+            if creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            else:
+                return json.dumps(
+                    {"ok": False, "reason": "not_logged_in", "error": "Colab 登录凭据已失效"},
+                    ensure_ascii=False,
+                )
+        sess = AuthorizedSession(creds)
+        env = client.Prod()
+        url = env.domain.rstrip("/") + client.TUN_ENDPOINT + "/ccu-info"
+        resp = sess.get(
+            url,
+            headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
+            params={"authuser": "0"},
+            timeout=15,
+        )
+        if not resp.ok:
+            return json.dumps(
+                {"ok": False, "status_code": resp.status_code, "error": f"HTTP {resp.status_code} {resp.reason}"},
+                ensure_ascii=False,
+            )
+        text = resp.text or ""
+        if text.startswith(")]}'"):
+            text = text.split("\n", 1)[1] if "\n" in text else ""
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("ccu-info response is not a JSON object")
+        return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": _redact_sensitive_text(str(exc))}, ensure_ascii=False)
+
+
 class _ColabNotLoggedInError(RuntimeError):
     pass
 
@@ -441,7 +510,20 @@ class ColabManager:
                 self.invalidate_quota_cache()
             self._quota_account_email = norm_email
 
+    def _is_resolve_colab_bin_overridden(self) -> bool:
+        return (
+            "_resolve_colab_bin" in self.__dict__
+            or getattr(type(self), "_resolve_colab_bin") is not ColabManager._resolve_colab_bin
+        )
+
+    def _resolve_colab_cmd(self) -> list[str]:
+        if not self._is_resolve_colab_bin_overridden() and has_bundled_colab_cli():
+            return [sys.executable, "--colab-cli"]
+        return [self._resolve_colab_bin()]
+
     def is_installed(self) -> bool:
+        if has_bundled_colab_cli():
+            return True
         if shutil.which("colab"):
             return True
         bin_name = "colab.exe" if os.name == "nt" else "colab"
@@ -566,9 +648,9 @@ class ColabManager:
         job_id: Optional[str] = None,
         track_as_job: bool = False,
     ) -> tuple[int, str]:
-        colab_bin = self._resolve_colab_bin()
+        colab_cmd = self._resolve_colab_cmd()
         proc = await asyncio.create_subprocess_exec(
-            colab_bin,
+            *colab_cmd,
             *args,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -1402,15 +1484,21 @@ class ColabManager:
         }
 
     async def _fetch_raw_ccu_info(self, cfg: AppConfig) -> dict[str, Any]:
-        py_exe = await self._resolve_colab_python(cfg)
-        if not py_exe:
-            return await self._fetch_usage_cli_fallback(cfg)
+        py_override = (
+            "_resolve_colab_python" in self.__dict__
+            or getattr(type(self), "_resolve_colab_python") is not ColabManager._resolve_colab_python
+        )
+        if not py_override and has_bundled_colab_cli():
+            probe_cmd = [sys.executable, "--ccu-probe"]
+        else:
+            py_exe = await self._resolve_colab_python(cfg)
+            if not py_exe:
+                return await self._fetch_usage_cli_fallback(cfg)
+            probe_cmd = [py_exe, "-c", _CCU_PROBE_SCRIPT]
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                py_exe,
-                "-c",
-                _CCU_PROBE_SCRIPT,
+                *probe_cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -1757,10 +1845,10 @@ class ColabManager:
                 except Exception:
                     pass
 
-            colab_bin = self._resolve_colab_bin()
+            colab_cmd = self._resolve_colab_cmd()
             self.hub.log("正在启动 Google OAuth2 登录流程...", level="info")
             proc = await asyncio.create_subprocess_exec(
-                colab_bin,
+                *colab_cmd,
                 "whoami",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -2085,7 +2173,7 @@ class ColabManager:
         target_session = self._resolve_running_session_name(cfg)
         was_active = self.gpu_active
         prev_session = self.active_session_name
-        colab_bin = self._resolve_colab_bin()
+        colab_cmd = self._resolve_colab_cmd()
 
         try:
             self._mount_in_progress = True
@@ -2099,7 +2187,7 @@ class ColabManager:
                 )
             self.hub.log(f"正在挂载 Google Drive 到 /content/drive（会话: {target_session}）...", job_id=job_id)
             proc = await asyncio.create_subprocess_exec(
-                colab_bin,
+                *colab_cmd,
                 "drivemount",
                 "-s",
                 target_session,

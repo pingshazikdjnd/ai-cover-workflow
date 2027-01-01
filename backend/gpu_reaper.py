@@ -133,7 +133,10 @@ def spawn_detached_gpu_reaper(session_name: Optional[str] = None) -> Optional[su
         except Exception:
             pass
 
-    cmd = [sys.executable, "-m", "backend.gpu_reaper", "--session", clean_session]
+    if cfg_mod.is_frozen():
+        cmd = [sys.executable, "--gpu-reaper", "--session", clean_session]
+    else:
+        cmd = [sys.executable, "-m", "backend.gpu_reaper", "--session", clean_session]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "close_fds": True,
@@ -191,7 +194,7 @@ def run_reaper(session_name: Optional[str] = None, *, timeout: float = 30.0) -> 
 
     mgr = ColabManager(LogHub())
     try:
-        colab_bin = mgr._resolve_colab_bin()
+        colab_cmd = mgr._resolve_colab_cmd()
         env = mgr._build_env(cfg)
     except FileNotFoundError as exc:
         _append_reaper_log(f"colab binary not found for session={target_session}: {exc}")
@@ -205,7 +208,7 @@ def run_reaper(session_name: Optional[str] = None, *, timeout: float = 30.0) -> 
     _append_reaper_log(f"Executing: colab stop -s {target_session}")
     try:
         res = subprocess.run(
-            [colab_bin, "stop", "-s", target_session],
+            [*colab_cmd, "stop", "-s", target_session],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

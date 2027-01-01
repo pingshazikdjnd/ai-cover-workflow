@@ -7,6 +7,9 @@ __pycache__/
 .pytest_cache/
 dist/
 build/
+desktop-dist/
+packaging/_staged_bin/
+node_modules/
 
 # Bundled binaries, downloads & temp upload staging
 bin/
@@ -14,9 +17,10 @@ downloads/
 .tmp_uploads/
 
 # Personal credentials & local runtime config (NEVER commit!)
-rclone.conf
-config.json
-config.json.bak
+/rclone.conf
+/config.json
+/config.json.bak
+!.changeset/config.json
 .gpu_state.json
 .gpu_reaper.log
 .env

@@ -1,0 +1,13 @@
+{
+  "name": "ai-cover-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.34.5",
+  "scripts": {
+    "changeset": "changeset",
+    "version-packages": "changeset version && node .github/scripts/sync-version.mjs"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.0.3"
+  }
+}

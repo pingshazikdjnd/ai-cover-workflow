@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
 import zipfile
 import zlib
 from contextlib import asynccontextmanager, nullcontext
@@ -141,13 +142,16 @@ async def lifespan(_app: FastAPI):
     # Clean leftover temp uploads from any previous abrupt shutdown
     _cleanup_upload_tmp_dir()
     _idle_reaper_task = asyncio.create_task(_idle_reaper_loop())
-    if os.environ.get("AI_COVER_OPEN_BROWSER") == "1" and os.name == "nt":
+    if os.environ.get("AI_COVER_OPEN_BROWSER") == "1":
         url = os.environ.get("AI_COVER_URL", "http://127.0.0.1:8765")
 
         async def _open_browser_soon() -> None:
             await asyncio.sleep(0.35)
             try:
-                os.startfile(url)
+                if os.name == "nt":
+                    os.startfile(url)
+                else:
+                    webbrowser.open(url)
             except Exception:
                 pass
 
@@ -2492,25 +2496,39 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
             except ValueError:
                 pass
 
-        script = (
-            "import json, sys, tkinter as tk\n"
-            "from tkinter import filedialog\n"
-            "root = tk.Tk()\n"
-            "root.withdraw()\n"
-            "root.attributes('-topmost', True)\n"
-            "root.update()\n"
-            "chosen = filedialog.askdirectory(title='选择翻唱成品保存目录', initialdir=sys.argv[1])\n"
-            "root.destroy()\n"
-            "print(json.dumps({'path': chosen or ''}, ensure_ascii=True))\n"
-        )
         child_env = os.environ.copy()
         child_env["PYTHONUTF8"] = "1"
         child_env["PYTHONIOENCODING"] = "utf-8"
+        if getattr(sys, "frozen", False):
+            picker_cmd = [sys.executable, "--pick-folder", init_dir]
+        elif sys.platform == "darwin":
+            applescript = (
+                'on run argv\n'
+                '  set initDir to POSIX file (item 1 of argv)\n'
+                '  try\n'
+                '    set chosenFolder to choose folder with prompt "选择翻唱成品保存目录" default location initDir\n'
+                '    return POSIX path of chosenFolder\n'
+                '  on error number -128\n'
+                '    return ""\n'
+                '  end try\n'
+                'end run'
+            )
+            picker_cmd = ["osascript", "-e", applescript, init_dir]
+        else:
+            script = (
+                "import json, sys, tkinter as tk\n"
+                "from tkinter import filedialog\n"
+                "root = tk.Tk()\n"
+                "root.withdraw()\n"
+                "root.attributes('-topmost', True)\n"
+                "root.update()\n"
+                "chosen = filedialog.askdirectory(title='选择翻唱成品保存目录', initialdir=sys.argv[1])\n"
+                "root.destroy()\n"
+                "print(json.dumps({'path': chosen or ''}, ensure_ascii=True))\n"
+            )
+            picker_cmd = [sys.executable, "-c", script, init_dir]
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            script,
-            init_dir,
+            *picker_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=child_env,
@@ -2534,8 +2552,12 @@ async def pick_local_folder(req: PickFolderRequest) -> dict[str, Any]:
                 status_code=500,
                 detail=f"无法打开系统文件夹选择框：{err_bytes.decode('utf-8', errors='replace')[:200]}",
             )
-        data = json.loads(out_bytes.decode("utf-8", errors='replace').strip() or "{}")
-        chosen = (data.get("path") or "").strip()
+        raw_out = out_bytes.decode("utf-8", errors="replace").strip()
+        if raw_out.startswith("{"):
+            data = json.loads(raw_out or "{}")
+            chosen = (data.get("path") or "").strip()
+        else:
+            chosen = raw_out
         if chosen:
             try:
                 validated_chosen = validate_local_target_dir(chosen)
@@ -2572,8 +2594,14 @@ async def download_outputs(req: DownloadBatchRequest) -> dict[str, Any]:
         async def _work(job_id: str) -> dict[str, Any]:
             res = await gdrive.download_outputs(cfg, clean_batch, dest_root, job_id=job_id)
             hub.log(f"全部成品已下载到本地（{res['file_count']} 首）：{dest_root}", level="success", job_id=job_id)
-            if req.open_folder and os.name == "nt" and not hub.is_cancelled(job_id):
-                subprocess.Popen(["explorer", str(dest_root.resolve())])
+            if req.open_folder and not hub.is_cancelled(job_id):
+                resolved_dest = str(dest_root.resolve())
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", resolved_dest])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", resolved_dest])
+                else:
+                    subprocess.Popen(["xdg-open", resolved_dest])
             return res
 
         summary = _launch_job("download", f"Google Drive 高速直下成品：{clean_batch}", _work)

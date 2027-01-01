@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -29,16 +30,63 @@ DEFAULT_HF_MODEL_REPOS: tuple[dict[str, str], ...] = (
 )
 MAX_HF_MODEL_REPOS = 50
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = PROJECT_ROOT / "config.json"
-DOWNLOADS_DIR = PROJECT_ROOT / "downloads"
-UPLOAD_TMP_DIR = PROJECT_ROOT / ".tmp_uploads"
-COLAB_SCRIPTS_DIR = PROJECT_ROOT / "colab_scripts"
-FRONTEND_DIR = PROJECT_ROOT / "frontend"
-RCLONE_BIN = PROJECT_ROOT / "bin" / ("rclone.exe" if os.name == "nt" else "rclone")
-RCLONE_CONF = PROJECT_ROOT / "rclone.conf"
-GPU_STATE_PATH = PROJECT_ROOT / ".gpu_state.json"
-GPU_REAPER_LOG_PATH = PROJECT_ROOT / ".gpu_reaper.log"
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write_test_{os.getpid()}_{uuid.uuid4().hex}.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_resource_root() -> Path:
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_data_root() -> Path:
+    override = (os.environ.get("AI_COVER_DATA_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    if not is_frozen():
+        return Path(__file__).resolve().parent.parent
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "Application Support" / "AICoverWorkflow").resolve()
+    if os.name == "nt":
+        exe_dir = Path(sys.executable).resolve().parent
+        if _is_dir_writable(exe_dir):
+            return exe_dir
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return (base / "AICoverWorkflow").resolve()
+    xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+    return (base / "ai-cover-workflow").resolve()
+
+
+RESOURCE_ROOT = _resolve_resource_root()
+DATA_ROOT = _resolve_data_root()
+PROJECT_ROOT = DATA_ROOT
+CONFIG_PATH = DATA_ROOT / "config.json"
+DOWNLOADS_DIR = DATA_ROOT / "downloads"
+UPLOAD_TMP_DIR = DATA_ROOT / ".tmp_uploads"
+COLAB_SCRIPTS_DIR = RESOURCE_ROOT / "colab_scripts"
+FRONTEND_DIR = RESOURCE_ROOT / "frontend"
+BUNDLED_BIN_DIR = RESOURCE_ROOT / "bin"
+RCLONE_BIN = DATA_ROOT / "bin" / ("rclone.exe" if os.name == "nt" else "rclone")
+RCLONE_CONF = DATA_ROOT / "rclone.conf"
+GPU_STATE_PATH = DATA_ROOT / ".gpu_state.json"
+GPU_REAPER_LOG_PATH = DATA_ROOT / ".gpu_reaper.log"
 
 
 class DriveFolderConfig(BaseModel):

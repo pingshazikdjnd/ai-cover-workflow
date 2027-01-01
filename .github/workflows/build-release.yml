@@ -1,0 +1,263 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Python Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and run pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" python-multipart pydantic pytest httpx
+          pytest tests -q
+
+  build-windows:
+    name: Build Windows (${{ matrix.variant }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [lite, full]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Path "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ver = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME.TrimStart("v") } else { [string]$pkg.version }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" python-multipart pydantic pyinstaller
+          if ("${{ matrix.variant }}" -eq "full") {
+            pip install "google-colab-cli>=0.8.1,<0.9.0"
+          }
+
+      - name: Stage official rclone (full variant)
+        if: matrix.variant == 'full'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "packaging/_staged_bin" | Out-Null
+          $tmp = Join-Path $env:RUNNER_TEMP "rclone_win"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $zip = Join-Path $tmp "rclone.zip"
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $tmp -Force
+          $exe = Get-ChildItem -Path $tmp -Filter "rclone.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "rclone.exe not found in archive" }
+          Copy-Item -Force $exe.FullName "packaging/_staged_bin/rclone.exe"
+
+      - name: Build PyInstaller onedir bundle
+        shell: pwsh
+        env:
+          AI_COVER_BUNDLE_VARIANT: ${{ matrix.variant }}
+          AI_COVER_APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: pyinstaller --noconfirm packaging/ai-cover-workflow.spec
+
+      - name: Package portable ZIP and Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $variant = "${{ matrix.variant }}"
+          $variantLabel = if ($variant -eq "full") { "Full" } else { "Lite" }
+          $bundleDir = "dist/ai-cover-workflow-$variant"
+          if (-not (Test-Path $bundleDir)) { throw "Missing bundle directory: $bundleDir" }
+          New-Item -ItemType Directory -Force -Path "desktop-dist" | Out-Null
+
+          $zipName = "ai-cover-workflow-$ver-$variant-windows-x64-portable.zip"
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            Push-Location dist
+            7z a -tzip -mx=7 "../desktop-dist/$zipName" "ai-cover-workflow-$variant"
+            Pop-Location
+          } else {
+            Compress-Archive -Path $bundleDir -DestinationPath "desktop-dist/$zipName" -Force
+          }
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found" }
+
+          $setupBase = "ai-cover-workflow-$ver-$variant-windows-x64-setup"
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DAppVariantLabel=$variantLabel" `
+            "/DBundleDir=..\..\dist\ai-cover-workflow-$variant" `
+            "/DOutputDir=..\..\desktop-dist" `
+            "/DOutputBaseFilename=$setupBase" `
+            "packaging/windows/installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.variant }}
+          if-no-files-found: error
+          path: desktop-dist/
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }} · ${{ matrix.variant }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+            rclone_arch: arm64
+            variant: lite
+          - os: macos-latest
+            arch: arm64
+            rclone_arch: arm64
+            variant: full
+          - os: macos-15-intel
+            arch: x64
+            rclone_arch: amd64
+            variant: lite
+          - os: macos-15-intel
+            arch: x64
+            rclone_arch: amd64
+            variant: full
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolve version
+        id: ver
+        run: |
+          pkg_ver=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$pkg_ver"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" python-multipart pydantic pyinstaller
+          if [ "${{ matrix.variant }}" = "full" ]; then
+            pip install "google-colab-cli>=0.8.1,<0.9.0"
+          fi
+
+      - name: Stage official rclone (full variant)
+        if: matrix.variant == 'full'
+        run: |
+          mkdir -p packaging/_staged_bin "$RUNNER_TEMP/rclone_mac"
+          curl -fsSL "https://downloads.rclone.org/rclone-current-osx-${{ matrix.rclone_arch }}.zip" -o "$RUNNER_TEMP/rclone_mac/rclone.zip"
+          unzip -q "$RUNNER_TEMP/rclone_mac/rclone.zip" -d "$RUNNER_TEMP/rclone_mac"
+          bin_path=$(find "$RUNNER_TEMP/rclone_mac" -type f -name rclone | head -n 1)
+          if [ -z "$bin_path" ]; then
+            echo "rclone binary not found in archive" >&2
+            exit 1
+          fi
+          cp "$bin_path" packaging/_staged_bin/rclone
+          chmod +x packaging/_staged_bin/rclone
+
+      - name: Build PyInstaller app bundle
+        env:
+          AI_COVER_BUNDLE_VARIANT: ${{ matrix.variant }}
+          AI_COVER_APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: pyinstaller --noconfirm packaging/ai-cover-workflow.spec
+
+      - name: Package macOS DMG
+        run: |
+          ver="${{ steps.ver.outputs.version }}"
+          variant="${{ matrix.variant }}"
+          arch="${{ matrix.arch }}"
+          chmod +x packaging/macos/build_dmg.sh
+          bash packaging/macos/build_dmg.sh \
+            "dist/AI Cover Workflow.app" \
+            "desktop-dist/ai-cover-workflow-${ver}-${variant}-macos-${arch}.dmg" \
+            "AI Cover Workflow (${variant})"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-${{ matrix.variant }}
+          if-no-files-found: error
+          path: desktop-dist/
+
+  publish:
+    needs: [test, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Extract release notes
+        run: node .github/scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" CHANGELOG.md > notes.md
+
+      - name: Prepare and verify release assets
+        run: |
+          python3 .github/scripts/label_release_assets.py prepare artifacts "$GITHUB_REF_NAME" > assets.txt
+          for variant in lite full; do
+            find artifacts -maxdepth 1 -type f -name "*-${variant}-windows-x64-portable.zip" | grep -q . || { echo "::error::Missing ${variant} Windows ZIP"; exit 1; }
+            find artifacts -maxdepth 1 -type f -name "*-${variant}-windows-x64-setup.exe" | grep -q . || { echo "::error::Missing ${variant} Windows Setup EXE"; exit 1; }
+            find artifacts -maxdepth 1 -type f -name "*-${variant}-macos-arm64.dmg" | grep -q . || { echo "::error::Missing ${variant} macOS arm64 DMG"; exit 1; }
+            find artifacts -maxdepth 1 -type f -name "*-${variant}-macos-x64.dmg" | grep -q . || { echo "::error::Missing ${variant} macOS x64 DMG"; exit 1; }
+          done
+
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "artifacts/*"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t ASSETS < assets.txt
+          sh .github/scripts/publish-release.sh "$GITHUB_REF_NAME" notes.md "${ASSETS[@]}"
